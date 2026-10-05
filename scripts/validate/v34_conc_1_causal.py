@@ -80,7 +80,7 @@ def load_bars():
 
 
 PGX = dict(host="127.0.0.1", port=5432, user="futures",
-           password="REDACTED_REMOVED_FROM_GIT_HISTORY", dbname="futures")
+           password=os.environ["POSTGRES_PASSWORD"], dbname="futures")
 
 
 def build(bars, p, tag=""):

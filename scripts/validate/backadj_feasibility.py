@@ -19,7 +19,7 @@ sys.argv = ["x"]
 import psycopg2  # noqa: E402
 
 PG = dict(host="127.0.0.1", port=5432, user="futures",
-          password="REDACTED_REMOVED_FROM_GIT_HISTORY", dbname="futures")
+          password=os.environ["POSTGRES_PASSWORD"], dbname="futures")
 OUT = r"E:\Docker\qhyc\docs\_swing_out"
 
 

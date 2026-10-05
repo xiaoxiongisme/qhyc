@@ -23,7 +23,7 @@ OUT = r"E:\Docker\qhyc\docs\_swing_out"
 import psycopg2
 
 PG = dict(host="127.0.0.1", port=5432, user="futures",
-          password="REDACTED_REMOVED_FROM_GIT_HISTORY", dbname="futures")
+          password=os.environ["POSTGRES_PASSWORD"], dbname="futures")
 
 from app.core.config import get_settings
 from app.backtest.fusion_backtest import FusionBacktestParams, _htf_direction

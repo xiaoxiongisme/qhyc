@@ -44,7 +44,7 @@ PG = dict(
     port=int(os.environ.get("PGPORT", "5432")),
     dbname=os.environ.get("PGDATABASE", "futures"),
     user=os.environ.get("PGUSER", "futures"),
-    password=os.environ.get("PGPASSWORD", "REDACTED_REMOVED_FROM_GIT_HISTORY"),
+    password=os.environ["PGPASSWORD"],
 )
 
 # --------------------------------------------------------------- 浏览器
