@@ -39,17 +39,55 @@ class AlertConfig:
     disk_crit_pct: float = 93.0        # 磁盘严重阈值（%）
     load_ratio: float = 1.5            # 负载/核心数 比值告警阈值
     data_lag_days: int = 3             # 数据滞后期告警阈值（自然日，含周末）
+    job_heartbeat_days: int = 4        # 作业心跳阈值：近30天内有过成功的作业，若距上次成功超此天数→告警（覆盖"作业停跑但数据未滞后"盲区）
     push_silence_hours: int = 36       # 预测/推送静默告警阈值（小时）
     db_restart_alert_min: int = 10     # DB uptime < 该分钟数 → 疑似崩溃重启
     cooldown_sec: int = 1800
     notify: bool = True                # False = 只记日志不推送
+    # 新鲜度巡检表（2026-10-08 大幅扩充）。
+    #
+    # ★ 移除 ``fut_kline``：其唯一生产者 `scripts/adjust_bars.py` 已随 fdf 退役停用，
+    #   该表数据永久停在停用日 → `_check_freshness` 必然判 lag 超阈值 →
+    #   **每 30 分钟推一条假告警**（cooldown 1800s）。这类噪音会让运维在几天内
+    #   关闭通知，进而**淹没真告警**（备份失败 / DB 重启 / 采集断供）——
+    #   比单点漏报更危险，故优先移除。
+    #
+    # ★ 扩充理由：原先只有 5 张表，**恰好漏掉了最容易静默失活的那些**——
+    #   ``warehouse_receipt`` 2026-09-30→10-07 曾静默全失 7 天（当时无任何巡检）；
+    #   ``spot_basis`` 是 pipeline readiness 的依赖；``contract_daily`` 是 carry 因子基础。
+    #   原则：**凡是"停了会静默产出错误结果"的表，都要进巡检**。
     freshness_tables: dict = field(default_factory=lambda: {
+        # L0 采集层
         "daily_bar": "trade_date",
         "hourly_bar": "trade_datetime",
-        "fut_kline": "trade_datetime",
-        "factor_value": "trade_date",
+        "minute_bar": "ts",
+        "contract_daily": "trade_date",
         "member_position_rank": "trade_date",
+        "warehouse_receipt": "report_date",
+        "spot_basis": "report_date",
+        "inventory": "report_date",
+        # L1 行情层（fusion 与回测的实际数据源）
+        "bar_60m": "bucket",
+        # L2 因子/参考层
+        "factor_value": "trade_date",
+        "main_contract_map": "trade_date",
     })
+    # 已退役作业的 task_type（_check_job_heartbeat 排除用）。
+    #
+    # ★ 2026-10-09 新增。事故：`adjust` 作业 2026-10-04 随 fdf 模块退役删除
+    #   （commit 380cff3），但 `task_run` 里它 9 条历史 run 还在 30 天窗口内
+    #   （最后成功 2026-09-27）→ `_check_job_heartbeat` 扫描「窗口内所有
+    #   task_type」时无法区分「退役」与「停摆」，连续推送假告警
+    #   「作业 adjust 已 11.7 天无成功运行」。这与 `fut_kline` 从
+    #   `freshness_tables` 移除是**同一类问题**：生产者退役后，巡检把
+    #   「不再产出」误读成「产出中断」。
+    #
+    # 维护约定：作业退役时（scheduler 里取消注册 + 删作业代码），必须：
+    #   1. 把它的 task_type 加进本集合；
+    #   2. 清理 `task_run` 里该 task_type 的历史行（运维动作，见任务台账）。
+    # 只做 1 的话 `_check_job_heartbeat` 不再报，但表里躺着死数据；只做 2 的话
+    # 若代码又意外跑了一次会重新进入窗口。两个都做才闭环。
+    retired_task_types: set = field(default_factory=lambda: {"adjust"})
 
 
 def alert_config_from_env() -> AlertConfig:
@@ -204,6 +242,60 @@ def _check_freshness(session, cfg: AlertConfig) -> list[dict]:
     return out
 
 
+def _check_job_heartbeat(session, cfg: AlertConfig) -> list[dict]:
+    """作业心跳巡检（2026-10-09 新增，对应 inventory 停摆 10 天无人察觉事件）。
+
+    数据新鲜度巡检（_check_freshness）只校验"表最新日期"——当作业刚停 1~2 天、数据滞后
+    还没越过 3 天阈值时它发现不了；本次 inventory 停摆 10 天靠数据滞后间接暴露，正是缺
+    "作业本身是否还在跑"的直监控。本函数查 task_run 成功历史：对近 30 天内有过成功的作业，
+    若距上次成功 > job_heartbeat_days 就告警，能在作业停跑当天即暴露。
+    """
+    days = getattr(cfg, "job_heartbeat_days", 4)
+    if days <= 0:
+        return []
+    now = datetime.now(CST)
+    out: list[dict] = []
+    try:
+        rows = session.execute(text(
+            "SELECT task_type, max(finished_at) FROM task_run "
+            "WHERE status='success' AND finished_at >= now() - interval '30 days' "
+            "GROUP BY task_type"
+        )).fetchall()
+    except Exception as e:
+        return [{"key": "jobhb", "level": "WARN",
+                 "msg": "作业心跳检查失败: {0}".format(str(e)[:120])}]
+    for task, last in rows:
+        if last is None:
+            continue
+        # ★ 2026-10-09：退役作业（如 adjust）的 task_run 历史仍在窗口内，
+        #   不排除会把「已退役」误报成「停摆」——见 AlertConfig.retired_task_types。
+        if str(task) in cfg.retired_task_types:
+            continue
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=CST)
+        # 按作业名推断期望间隔：周频/月频作业在非运行日距上次成功天然偏长，用统一短阈值
+        # 会产生大量假告警（如 backtest_weekly 隔 7 天，第 5 天就超 4 天阈值，且每 30 分钟
+        # 检查+cooldown 刚好每次都推，淹没真告警）。故周频给 12 天、月频给 40 天缓冲，
+        # 其余（日频/高频采集类）用默认 days。
+        t = str(task).lower()
+        if "month" in t:
+            thr = 40
+        elif any(k in t for k in ("week", "backtest", "lstm", "transmission",
+                                  "weights", "retrain", "recalc")):
+            thr = 12
+        else:
+            thr = days
+        lag = (now - last).total_seconds() / 86400.0
+        if lag > thr:
+            out.append({
+                "key": "jobhb_" + str(task),
+                "level": "WARN",
+                "msg": "作业 {0} 已 {1:.1f} 天无成功运行（最近成功 {2}，阈值 {3} 天）—— 采集/调度链路可能停摆".format(
+                    task, lag, last.date(), thr),
+            })
+    return out
+
+
 def _check_db_uptime(session, cfg: AlertConfig) -> list[dict]:
     """DB 进程 uptime 过短 = 疑似崩溃/被 OOM kill 后重启（跨越容器边界的代理指标）。"""
     if cfg.db_restart_alert_min <= 0:
@@ -287,6 +379,7 @@ def check_all(session=None, cfg: AlertConfig | None = None) -> dict:
     try:
         findings += _check_db_uptime(session, cfg)
         findings += _check_freshness(session, cfg)
+        findings += _check_job_heartbeat(session, cfg)
         findings += _check_push_silence(session, cfg)
     finally:
         if owns:

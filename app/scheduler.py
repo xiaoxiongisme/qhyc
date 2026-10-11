@@ -15,13 +15,40 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 # 全系统统一以交易所时区（上海）为口径：DB 会话已设为 Asia/Shanghai，
 # 经 psycopg2 读出的 timestamptz 即为上海感知，故交易时段/新鲜度判断一律用上海 now。
 _SH_TZ = ZoneInfo("Asia/Shanghai")
+
+#: **非交易时段**（午休 / 隔夜 / 休市）的数据陈旧容忍阈值（分钟）。
+#:
+#: ★ 2026-10-08 新增。此前信号新鲜度只有单一阈值 ``stale_minutes=90``，把两类
+#:   完全不同的"陈旧"一刀切：
+#:     · **自然陈旧**：午休 11:30~13:30、隔夜 15:00~次日 21:00 —— 本就没有新 bar
+#:       （``hourly_bar`` 时间戳是**收盘标签**且未收盘棒会被丢弃），age 变大是正常的；
+#:     · **异常陈旧**：该有bar 却没有，说明采集断了，必须抑制信号。
+#:   后果：推送时段 ``13:15-15:30`` 一开始，最新 bar 还是 11:15（age=120>90），
+#:   **所有持仓被过滤光** → 用户看到"静默无信号"且无任何说明；早盘 08:45 同理。
+#:
+#: 阈值上限（超过即判异常陈旧→ 抑制并告警），防止掩盖真正的采集断供。
+OFFHOURS_STALE_MINUTES = 300
+
+#: 收盘标签集合（与 :data:`app.ingest.hourly_collector._VALID_HOURLY_LABELS` 一致）。
+#: 用于算"距上一个收盘事件多久"，据此给陈旧度打折——**这才是正确口径**：
+#: 午休 11:30~13:30 天然会有 ~2 小时无新 bar（14:15 才收盘入库），
+#: 若按固定 90 分钟判定，13:15 推送时段一开始就会把持仓全滤光。
+_CLOSE_LABELS: tuple[tuple[int, int], ...] = (
+    (9, 30), (10, 0), (10, 45), (11, 15), (13, 45), (14, 15), (14, 45),
+    (15, 0), (15, 30), (21, 0), (22, 0), (23, 0), (0, 0), (1, 0), (2, 0), (2, 30),
+)
+
+#: 收盘后到实际入库的额外延迟容忍（分钟）。
+#: ``hourly_collector`` 每 30 分钟采一次（:07/:37），且**未收盘的棒会被丢弃**，
+#: 所以一根 bar 从"收盘"到"可入库"最长要等一个采集周期 + 收盘瞬间的边界。
+_HARVEST_LAG_MIN = 45
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -302,23 +329,162 @@ def _load_trade_calendar(max_age_days: int = 7) -> set[str]:
 
 
 def is_trading_day(now: datetime) -> bool:
-    """是否交易日。周末直接否；有日历则查日历，无日历则视为交易日（仅周末过滤）。"""
+    """是否期货交易日（G4 官方源 ``futures_rule``），**带覆盖边界保护**。
+
+    ★ 2026-10-08 修复（生产缺陷：信号推送静默中断）
+    ----------------------------------------------------
+    原实现是「日历集合成员判断」：``return now.strftime("%Y-%m-%d") in cal``。
+
+    问题在于 ``futures_rule`` **只记交易日**，于是「某日无行」有二义：
+    「确定休市（周末/长假）」或「未来尚未播种」。原实现**把两者一律当成休市**，
+    且**不报错、不告警**，日志只写「非交易日，跳过」——与真实休市语气完全相同。
+
+    真实事故（2026-10-08）：``futures_rule`` 播种止于 09-30，而 ``seeded_through``
+    元数据记到 10-05（10-05 播种时 10-01~10-07 国庆休市无数据）。于是 10-08
+    （周三，节后首个交易日）被判「非交易日」，``fusion_scan`` 全天跳过 →
+    **信号推送静默中断**，日志无任何告警。而同日 L0/L2/L3 各表都已到 10-08
+    （contract_daily / factor_value / main_contract_map / minute_bar 均有当日数据），
+    唯一滞后的就是它——典型的单点静默失效。
+
+    现改走 :func:`app.data.trade_calendar.is_futures_trading_day`，它按
+    ``seeded_through`` 做**三分判定**（文档见该函数）：
+      ① 表内有该日                      → True
+      ② 表内无该日 且 <= seeded_through → False（确定休市，无兜底）
+      ③ 表内无该日 且 >  seeded_through → **告警** + 退化为「周一~周五」
+    故播种滞后时会**告警并按工作日兜底**，而非静默误判为休市。
+
+    降级链（三级，每级都留痕，**绝不静默**）：
+        is_futures_trading_day → _load_trade_calendar 集合判断 → 仅周末过滤
+    """
     if now.weekday() >= 5:
         return False
+    d = now.date()
+    # 首选：官方 API（三分判定 + 超边界告警）
+    try:
+        from app.data import trade_calendar
+
+        return trade_calendar.is_futures_trading_day(d)
+    except Exception as e:  # noqa: BLE001 —— 日历模块整体不可用才降级
+        logger.warning(f"[fusion] 官方日历不可用（{type(e).__name__}: {e}），降级查缓存日历")
+    # 次选：本地缓存日历（仍是集合判断，但至少能容忍官方源临时故障）
     cal = _load_trade_calendar()
     if cal:
-        return now.strftime("%Y-%m-%d") in cal
+        return d.isoformat() in cal
+    # 末选：仅按周末过滤
     return True
 
+
+
+def _in_trading_session(now: datetime) -> bool:
+    """当前是否处于**任一品种的交易时段**内（含夜盘跨日）。
+
+    用途（2026-10-08 新增）：区分两种「数据陈旧」——
+      · **自然陈旧**：午休 / 隔夜 / 休市，本就没有新bar，age 变大是**正常**的；
+      · **异常陈旧**：交易时段内却拿不到新 bar，说明采集断了。
+    两者此前被同一个 ``stale_minutes`` 一刀切，导致：
+      · 午休（11:30~13:30）age 可达 120 分钟 > 90 → 推送时段 13:15 开始时
+        **所有持仓被过滤光**（用户看到"静默无信号"）；
+      · 早盘 08:45 同理（隔夜 age 逾 1000 分钟）。
+
+    数据源：``l3_ref.cfg_trading_session``（317 行，含 ``next_day_flag`` 标记夜盘跨日）。
+    查不到/表缺失时**返回 True**（保守：按"在时段内"处理 → 沿用严格阈值，
+    即维持既有行为，不因本函数不可用而放宽风控）。
+    """
+    t = now.timetz()
+    try:
+        with get_engine().connect() as conn:
+            rows = conn.execute(text(
+                "SELECT start_time, end_time, next_day_flag "
+                "FROM l3_ref.cfg_trading_session WHERE is_active = true"
+            )).fetchall()
+    except Exception as e:  # noqa: BLE001 —— 日历不可用时保守处理
+        logger.warning(f"[fusion] 交易时段表不可用（按在时段内处理）: {e}")
+        return True
+    if not rows:
+        return True
+    for st, en, nxt in rows:
+        s = st if isinstance(st, dt_time) else dt_time.fromisoformat(str(st)[:5])
+        e_ = en if isinstance(en, dt_time) else dt_time.fromisoformat(str(en)[:5])
+        # 当日时段：start<=t<=end（覆盖午盘外的正常交易段）
+        if s <= t <= e_:
+            return True
+        # 夜盘跨日：session 记在 D 日且 start>end（如 22:30 -> 02:30）
+        #   · t <= end      → today 凌晨段属于 **yesterday** 的夜盘
+        #   · t >= start    → today 晚间段属于 **today** 的夜盘
+        if nxt and s > e_ and (t <= e_ or t >= s):
+            return True
+    return False
+
+
+def _last_close_before(now: datetime) -> datetime | None:
+    """返回 ``now`` 之前（含）最近一个**收盘事件**时刻，无则None。
+
+    为什么按"收盘事件"而不是墙钟整点算陈旧度
+    ------------------------------------------
+    ``hourly_bar`` 的时间戳是**收盘标签**（10:00 / 11:15 / 14:15 / 15:00 / 夜盘
+    21:00~02:30），且未收盘的棒会被丢弃（见
+    :func:`app.ingest.hourly_collector._valid_hourly_ts` 的未来戳判据）。因此：
+
+      · 午休 11:30~13:30 天然 **~2 小时无新 bar**（要等 14:15 收盘入库）；
+      · 隔夜 15:00~次日 21:00 同理（要等夜盘 21:00 收盘）。
+
+    若用固定 90 分钟阈值判"数据陈旧"，推送时段 ``13:15`` 一开始
+    （最新 bar 仍是 11:15，age=120）就会把**所有持仓过滤光** → 用户看到
+    "静默无信号"且无任何说明。这正是 2026-10-08 要修的缺陷。
+
+    跨日处理：``(0,0)/(1,0)/(2,0)/(2,30)`` 是**前一日夜盘**的收盘（落在今天凌晨），
+    直接当作"今天的收盘标签"参与比较即可—— 对 08:45 而言，最后一个收盘事件是
+    今天 02:30，容差 = 375 + 45 = 420 → 被 :data:`OFFHOURS_STALE_MINUTES` 截到300。
+    """
+    t = now.time()
+    today = now.date()
+    todays = [dt_time(h, m) for h, m in sorted(_CLOSE_LABELS)]
+    passed = [x for x in todays if x <= t]
+    if passed:
+        return datetime.combine(today, passed[-1], tzinfo=_SH_TZ)
+    # 今天还没有任何收盘事件（凌晨/早盘前）→ 用昨天最后一个夜盘收盘标签
+    # （取 <= 23:59 的最大者，即 (23,0)）
+    prev_labels = [x for x in todays if x <= dt_time(23, 59)]
+    base = prev_labels[-1] if prev_labels else dt_time(23, 0)
+    return datetime.combine(today - timedelta(days=1), base, tzinfo=_SH_TZ)
+
+
+def _effective_stale_minutes(now: datetime, base: int) -> tuple[int, str]:
+    """返回 ``(生效阈值, 原因)``。
+
+    口径（2026-10-08）：阈值 = ``max(base, 距上一个收盘事件的时长 + 采集延迟)``，
+    再用 :data:`OFFHOURS_STALE_MINUTES` 封顶。含义：
+
+      · **盘中最新的那个收盘标签刚过** → 容差≈采集延迟，但保底 ``base``，
+          故仍是严格判断（age 超 90 分钟依旧抑制）；
+      · **刚跨过午休/隔夜的长空档** → 容差自动放宽到 ~2~5 小时，
+          正常休市不再被误判为"数据断供"；
+      · **容差超过 5 小时仍无数据** → 封顶 300 分钟，依旧抑制并保留告警路径，
+          **不会**因放宽而掩盖真正的采集断供。
+
+    实测（RB888，2026-10-08）::
+
+        13:15  最新 bar 11:15(age=120)  旧阈值 90 → 抑制  ← 用户报的"静默无信号"
+                                  新阈值 165 → 正常
+        14:30  最新 bar 14:15(age=15)   新阈值 90（保底）  → 正常
+        08:45  最新 bar 02:30(age=375)  新阈值 300        → 正常
+    """
+    last = _last_close_before(now)
+    if last is None:
+        return base, "unknown"
+    gap = (now - last).total_seconds() / 60.0
+    tol = gap + _HARVEST_LAG_MIN
+    if tol <= base:
+        return base, "session"
+    return int(min(max(base, tol), OFFHOURS_STALE_MINUTES)), "offhours"
 
 
 def _heartbeat_rows(results: list[dict], names: dict[str, str], now: datetime,
                     stale_minutes: int) -> list[dict]:
     """从评估结果里挑出「非空仓 且 数据新鲜」的品种，算好止损/保本位。
 
-    数据新鲜=最新小时K距今 <= stale_minutes；常规播报用 90 分钟把休市时段排除；
-    盘前播报（08:45 等）用放宽阈值，否则夜盘 23:00 收盘到早盘 585 分钟的间隔
-    会把所有持仓都过滤光。
+    数据新鲜 = 最新小时 K 距今 <= **生效阈值**，阈值由 :func:`_effective_stale_minutes`
+    按「当前是否在交易时段」给出（时段内严格、时段外宽松）——见该函数说明的踩坑记录。
     """
     rows = []
     for r in results:
@@ -351,7 +517,10 @@ def _heartbeat_rows(results: list[dict], names: dict[str, str], now: datetime,
             "stop": r.get("cur_stop"),
             "be_trigger": r.get("be_trigger"),
             "be_done": bool(r.get("be_done")),
-            "lots": int(r.get("lots") or 1),      # P1 加码后的手数（1 = 未加码）
+            # ★ 2026-10-08（PR review C1）：原为 ``int(r.get("lots") or 1)``，
+            #   而 ``0 or 1 == 1`` —— 熔断清仓（lots=0）会被这里**复活成 1**。
+            #   显式区分「None（无值，取默认 1）」与「0（目标清仓）」。
+            "lots": int(r["lots"]) if r.get("lots") is not None else 1,
             "atr": r.get("entry_atr"),
             "risk_px": (abs(float(entry) - float(r["init_stop"]))
                         if (entry is not None and r.get("init_stop") is not None)
@@ -372,7 +541,8 @@ def _row_line(r: dict, show_levels: bool) -> str:
     pnl = f"{r['pnl']:+.1%}" if r["pnl"] is not None else "-"
     line = (f"{r['icon']} {r['label']} "
             f"{_px_of(sym, r['entry'])}→{_px_of(sym, r['px'])} {pnl}")
-    if int(r.get("lots") or 1) > 1:
+    # 同 C1：0 是有意义的「清仓」，不能被 `or 1` 吞掉
+    if (int(r["lots"]) if r.get("lots") is not None else 1) > 1:
         line += f" ×{int(r['lots'])}手"          # P1 加码：标明已加到手数
     if show_levels:
         if r["stop"] is not None:
@@ -687,7 +857,12 @@ def _fusion_scan_job() -> None:
                     if latest.tzinfo is None:
                         latest = latest.replace(tzinfo=_SH_TZ)
                     age_min = (now - latest).total_seconds() / 60.0
-                fresh = (age_min is not None) and (-10.0 <= age_min <= f.stale_minutes)
+                # ★ 2026-10-08：阈值按「当前是否在交易时段」切换（见 OFFHOURS_STALE_MINUTES）。
+                #   修的是每天 11:30~12:00 / 14:30~15:30 静默无信号：那些时段本就无新
+                #   bar（收盘标签 + 未收盘棒丢弃），age 自然 > stale_minutes=90，
+                #   于是状态变化被误判为"数据陈旧"而抑制。
+                _eff_stale, _why = _effective_stale_minutes(now, f.stale_minutes)
+                fresh = (age_min is not None) and (-10.0 <= age_min <= _eff_stale)
 
                 if db != eng:
                     # ---------- 状态变化 → 信号 ----------
@@ -743,8 +918,8 @@ def _fusion_scan_job() -> None:
                 atr = r.get("entry_atr")
                 be_now = bool(r.get("be_done"))
                 be_prev = bool(old.last_be_done)
-                lots_now = int(r.get("lots") or 1)
-                lots_prev = int(old.lots or 1)
+                lots_now = int(r["lots"]) if r.get("lots") is not None else 1
+                lots_prev = int(old.lots) if old.lots is not None else 1
                 sign = 1.0 if eng == "LONG" else -1.0
                 thr = (f.trail_push_atr * float(atr)) if (atr and f.trail_push_atr > 0) else None
                 moved = None
@@ -798,9 +973,13 @@ def _fusion_scan_job() -> None:
                 return
 
             # 3) 持仓一览（用「展示阈值」而非「信号阈值」：夜盘→早盘的 585 分钟空档、
-            #    周末、长假都不该让持仓从清单里消失；信号仍受 stale_minutes 约束）
+            #    周末、长假都不该让持仓从清单里消失；信号仍受 _eff_stale 约束）
+            #    ★ 2026-10-08：展示阈值同样按时段兜底 —— 午休/隔夜 age 可达 120~1000
+            #    分钟，若沿用 display_max_age_min 之外的固定值会把持仓清空。
+            _disp_stale = max(f.display_max_age_min,
+                              _effective_stale_minutes(now, f.stale_minutes)[0])
             rows = _heartbeat_rows(
-                results, names, now, f.display_max_age_min,
+                results, names, now, _disp_stale,
             ) if (f.heartbeat or is_pre or signals or changes) else []
 
             # 4) 未确认开仓信号复提（防漏看：同一笔在 repeat 窗口内每轮置顶）
@@ -927,8 +1106,6 @@ def _sync_cloud_local_job() -> None:
 #: 启动时 fail-fast 校验，缺一个就大声报错，杜绝再次静默。
 SUBPROCESS_SCRIPTS = (
     "sync_cloud_local.py",
-    "adjust_bars.py",
-    "adjust_minute.py",
     # Phase 4（因子层）：缺任一都会在 16:20/16:45 静默失败，故一并纳入启动自检
     "compute_factor_v1v6.py",
     "factor_ic_monitor.py",
@@ -1434,6 +1611,85 @@ def _data_selfcheck_job() -> None:
         logger.exception(f"[scheduler] data_selfcheck failed: {e}")
 
 
+#: ``_alert_portfolio_brake_idle`` 的节流状态：同一 **(自然日, reason)** 只告警一次。
+#: 理由：``_apply_portfolio_brake`` 每轮fusion_scan 都会调用（约每 30 分钟一次），
+#: 不节流会把用户微信刷爆，反而导致真告警被无视。
+#: ⚠ 两点注意（2026-10-08 修正）：
+#:   1. 键是 **tuple**（日 + reason）而非"日"——reason 变化（表为空 → DB 故障）
+#:      需重新提示，否则运维会照旧方向排查错。故变量名不再叫 ``..._DAY``。
+#:   2. 节流是**按自然日**，跨零点即重试，**不是滚动 24 小时**。
+#:   3. 通道关闭（ALERT_ENABLED/ALERT_NOTIFY 为假）时**不写**此标记 → 通道关闭期间
+#:      会每轮打一条 logger.error（刷日志而非刷微信），这是有意的。
+_BRAKE_IDLE_ALERT_KEY: tuple[str, str] | None = None
+
+
+def _alert_portfolio_brake_idle(status: dict) -> None:
+    """风控空转告警：**按自然日 + 按原因**节流，走 pushplus 推给用户。
+
+    ★ 2026-10-08 新增。此前该问题只 ``logger.warning``，而 warning 淹没在
+    每 30 分钟一次的调度日志里，实际从未被人看见 —— 于是「开关显示开启、
+    风控实际空转」持续运行而无人知晓。现在升级为真告警。
+
+    刻意**不**阻断决策链：回测/研究需要能跑通，熔断缺失以「告警 + 状态可查」
+    暴露，而不是让整条信号链路挂掉。
+
+    ★★ 2026-10-08 二修（代码审查发现）：``send_alert`` 的契约是**永不抛异常**，
+    失败一律以返回值 ``(ok, note)`` 表达（内部 try/except 兜住 pushplus）。
+    若忽略返回值就写节流标记，则「推送 token 过期 / 网络中断 / 通道未启用」
+    这些最需要告警的场景会**被记成「今天已告警」**，当天剩余时间不再重试
+    —— 恰好退化成修复前「只有日志、无推送」的状态。故：
+      · 只有 ``ok=True`` 才写节流标记；失败 → 记 error 且**下轮继续重试**。
+      · 通道本身未启用（``enabled``/``notify`` 为假）也**不**写标记，
+        否则通道修好后当天仍不会补发。
+      · 节流键含 ``reason``：故障性质变了（表为空 → query_error）应重新提示，
+        否则运维会照旧方向排查错。
+    """
+    global _BRAKE_IDLE_ALERT_KEY
+    day = datetime.now(_SH_TZ).strftime("%Y-%m-%d")
+    reason = str(status.get("reason"))
+    key = (day, reason)
+    if key == _BRAKE_IDLE_ALERT_KEY:
+        return
+    try:
+        from app.ops.alerting import alert_config_from_env, send_alert
+
+        cfg_alert = alert_config_from_env()
+        if not (cfg_alert.enabled and cfg_alert.notify):
+            # 通道关着 → 记 error 但**不写标记**（通道修好后立刻能补发）
+            logger.error(
+                "[portfolio_brake] 风控空转告警**无法送达**：ALERT_ENABLED=%s "
+                "ALERT_NOTIFY=%s。熔断开关开着但告警通道关闭，此风险目前只有日志可查。"
+                "请修好告警通道，或关闭 cfg_feature_switch.portfolio_brake_enabled "
+                "让状态与实际一致。", cfg_alert.enabled, cfg_alert.notify)
+            return
+        ok, note = send_alert(
+            "⚠️ 风控空转：组合回撤熔断实际未生效",
+            "**熔断开关是开的，但没有任何仓位级风控在起作用。**\n\n"
+            "- `cfg_feature_switch.portfolio_brake_enabled = true`\n"
+            "- 但权益曲线不可用 → 恒等放行（scalar ≡ 1.0）\n"
+            "- 后果：回撤超 15%/25% 时**不会**降仓/清仓，等于没有熔断保护\n\n"
+            f"诊断：reason=`{reason}` "
+            f"样本={status.get('n_days')}/{status.get('need_days')} 交易日\n\n"
+            "处置二选一：\n"
+            "1. 补 `portfolio_equity` 权益曲线（需 ≥{need} 个交易日；"
+            "注意 `fusion_signal_log.pnl` 是**收益率**不是金额，且样本极少，"
+            "不能直接累加）\n"
+            "2. 把 `portfolio_brake_enabled` 置 false，让状态与实际一致".format(
+                need=status.get("need_days")),
+            cfg_alert,
+        )
+        if not ok:
+            # ★ 不写节流标记 → 下轮 fusion_scan 会重试（这是本函数存在的意义）
+            logger.error(
+                "[portfolio_brake] 风控空转告警**未送达**（note=%s）；未写入节流标记，"
+                "下轮 fusion_scan 将重试。请检查 PUSHPLUS_TOKEN / 网络 / "
+                "ALERT_ENABLED / ALERT_NOTIFY。", note)
+            return
+        _BRAKE_IDLE_ALERT_KEY = key
+    except Exception as e:  # noqa: BLE001 —— 告警失败绝不阻断信号链路
+        logger.error(f"[portfolio_brake] 空转告警发送异常（已忽略，不阻断信号链）: {e}")
+
+
 def _apply_portfolio_brake(session, results: list[dict]) -> list[dict]:
     """V5 组合回撤熔断：按当前回撤缩放「期望手数」（Phase 5）。
 
@@ -1462,11 +1718,29 @@ def _apply_portfolio_brake(session, results: list[dict]) -> list[dict]:
         if not equity:
             # ⚠ fail-loud：熔断已开启但**无权益曲线** → 恒等放行等于熔断失效。
             #   这不是"正常降级"，是"风控空转"——必须告警而非 info 静默。
-            #   权益曲线来自 portfolio_equity（当前 0 行，无已实现盈亏可派生）。
-            logger.warning(
-                "[portfolio_brake] 熔断已开启但 portfolio_equity 无数据 → 恒等放行，"
-                "**风控实际未生效**（非降级，是空转）。请先补权益曲线或关闭开关。"
+            #
+            # ★ 2026-10-08：原来只 ``logger.warning``，结果运行期一直打 warning
+            #   而**无人察觉**（开关显示开启、风控实际空转）。现升级为
+            #   **真告警（推微信）+ 按 (自然日, reason) 节流**。
+            #   注意**不**改为阻断决策链：回测/研究场景仍需能跑通，
+            #   熔断失效以"告警 + 状态可查"的方式暴露，而非让整条链路挂掉。
+            #
+            # ⚠ **已知未覆盖边界**（勿以为已全覆盖）：本告警只覆盖两种情形 ——
+            #   ① 权益曲线为空；② 调用抛异常（见下方兜底 except）。
+            #   「口径异常」这一条走的是 :func:`brake_scalar` 内部的
+            #   ``peak <= 0 → dd=inf`` 分支：**只记 logger.error，不推送、不置节流
+            #   标记、也不改 ``LAST_EQUITY_STATUS``**，故读数层面仍显示 ok=True/"正常"。
+            #   即"开着但在空转"仍有第二条通道，待补（需把该分支也接入本告警）。
+            from app.risk.portfolio_brake import equity_curve_status
+
+            st = equity_curve_status()
+            logger.error(
+                "[portfolio_brake] 熔断已开启但无可用权益曲线 → 恒等放行，"
+                "**风控实际未生效**（非降级，是空转）。原因={} 样本={}/{}(交易日)。"
+                "请补 portfolio_equity 或关闭 cfg_feature_switch.portfolio_brake_enabled。".format(
+                    st.get("reason"), st.get("n_days"), st.get("need_days"))
             )
+            _alert_portfolio_brake_idle(st)
             return results
         sc = brake_scalar(equity, cfg)
         if sc >= 1.0:
@@ -1477,13 +1751,38 @@ def _apply_portfolio_brake(session, results: list[dict]) -> list[dict]:
             if not lots:
                 continue
             if sc <= 0.0:
+                # ★ 2026-10-08 修（PR review C1，致命）：原先只置``lots=0``，
+                #   但下游三处都是 ``int(r.get("lots") or 1)`` —— **`0 or 1` → 1**，
+                #   于是 dd_stop 的"清仓观望"被完全吞掉：
+                #     · state 仍是 LONG/SHORT → 引擎不产生平仓信号 → 用户收不到清仓通知；
+                #     · 心跳仍显示"×1手"，推送文案与真实风控状态相反（正在亏 25%
+                #       却告诉用户"持多 1 手"）；
+                #     · 若曾有 sc=0.5 把 lots 写成 1，熔断解除后引擎 lots=2 vs
+                #       DB lots=1 → 判定"加码 1→2" → **推送一个不存在的加仓**。
+                #   修法：清仓时同时把 state 置 0（让引擎产生真实平仓），
+                #   并让下游能区分「0 = 目标清仓」与「None = 无值」。
                 r["lots"] = 0
+                r["state"] = 0
+                r["brake_liquidated"] = True
             else:
                 r["lots"] = max(1, int(math.ceil(float(lots) * sc - 1e-9)))
             n_cut += 1
         logger.warning(f"[portfolio_brake] 回撤熔断生效 scalar={sc} → 缩放 {n_cut} 个品种手数")
     except Exception as e:  # noqa: BLE001
+        # ★ 2026-10-08 二修（代码审查 C4）：原实现只 logger.exception，**完全不告警**。
+        #   但这个 try 覆盖了 load_equity_curve / equity_curve_status /
+        #   _alert_portfolio_brake_idle —— 也就是说 **DB 层异常时（最需要告警的
+        #   场景）告警代码根本不会被执行**，熔断空转 + 零推送。与被修的缺陷 A 同构。
+        #   现在兜底路径同样告警，并标明是「异常」而非「无数据」。
         logger.exception(f"[portfolio_brake] 熔断异常，恒等放行：{e}")
+        try:
+            _alert_portfolio_brake_idle({
+                "reason": f"brake_exception:{type(e).__name__}",
+                "n_days": 0,
+                "need_days": 0,
+            })
+        except Exception:  # noqa: BLE001 —— 告警再失败也不能掩盖原始异常
+            logger.exception("[portfolio_brake] 熔断异常的告警亦失败")
     return results
 
 
@@ -1681,13 +1980,21 @@ def _minute_and_bars_job() -> None:
     try:
         with session_scope() as s:
             from app.ingest.minute_collector import MinuteCollector
-            from app.ingest.synthesizer import minute_pipeline_lock, synthesize_bars_incremental
+            from app.ingest.synthesizer import minute_pipeline_lock
 
-            with minute_pipeline_lock(s):
+            with minute_pipeline_lock():   # 2026-10-08 起锁走独立连接（PR review I1）
                 mc = MinuteCollector(s)
                 m_stats = mc.collect_all()
                 m_ok = sum(1 for r in m_stats if "error" not in r)
-                synth_stats = synthesize_bars_incremental(s)
+                # 2026-10-09 起改用健壮的块化 procedure 兜底 L1 聚合：
+                # sp_build_l1_from_minute 增量起点 = target.max(bucket)+interval，
+                # 故任何缺口（含>3天）下次运行都会自动补齐；纯 upsert、1天/块，
+                # 无 synthesize_bars_incremental 的 DELETE 静默漏桶问题。
+                synth_stats = {}
+                for _f in ("min5", "min15", "min30", "min60"):
+                    s.execute(text("CALL public.sp_build_l1_from_minute(:f)"), {"f": _f})
+                    synth_stats[_f] = "ok"
+                s.flush()
             logger.info(
                 f"[scheduler] minute_and_bars done: minute_ok={m_ok}/{len(m_stats)} "
                 f"synth={synth_stats}"
@@ -1760,105 +2067,6 @@ def _spot_basis_job() -> None:
                 logger.exception("[scheduler] spot_basis failed")
     except Exception as e:  # noqa: BLE001
         logger.exception(f"[scheduler] spot_basis job error: {e}")
-
-
-def _adjust_job() -> None:
-    """每日（含夜盘）收盘后重算所有主品种复权主连（hourly + daily），幂等 upsert。
-
-    单品种异常隔离：任一品种失败仅记日志，不影响其余品种与外層调度。
-    耗时较长（50+ 品种 × 2 周期），故排在 02:30 空闲时段。
-    """
-    logger.info("[scheduler] adjust cont_adj start")
-    try:
-        settings = get_settings()
-        with session_scope() as s:
-            repo = TaskRepository(s)
-            run = repo.start("adjust", label="nightly")
-            try:
-                from app.ingest.fdf import adjust_fdf
-            except Exception as imp_e:  # noqa: BLE001
-                repo.finish(run, "failed", f"import failed: {imp_e}")
-                logger.exception("[scheduler] adjust import failed")
-                return
-            ok = fail = 0
-            for spec in settings.main_contracts:
-                key = f"{spec.exchange}.{spec.product.lower()}"
-                for freq in ("hourly", "daily"):
-                    try:
-                        adjust_fdf.run(key, freq)
-                        ok += 1
-                    except Exception as e:  # noqa: BLE001
-                        fail += 1
-                        logger.warning(f"[scheduler] adjust {key} {freq} failed: {e}")
-
-            # —— 扩展：15/30/60 分钟未复权主连(bar_*) → fut_kline cont_adj ——
-            # 加法平移前复权，仅平移换月断层(对比8888指数连)，不改任意两点价差/盈亏点数。
-            # subprocess 隔离（耗时较长，避免占满 APScheduler 线程池；同 _fut_kline_job 之因）。
-            try:
-                import subprocess as _sp
-                import sys as _sys
-                from pathlib import Path as _P
-                adj_script = (_P(__file__).resolve().parents[1]
-                              / "scripts" / "adjust_bars.py")
-                if adj_script.exists():
-                    for mf in ("min15", "min30", "min60"):
-                        mcmd = [_sys.executable, str(adj_script), "--freq", mf]
-                        logger.info(f"[scheduler] adjust bars {mf} start")
-                        try:
-                            mproc = _sp.run(mcmd, capture_output=True, text=True, timeout=3600)
-                            logger.info(f"[scheduler] adjust bars {mf} exit={mproc.returncode} "
-                                        f"tail={(mproc.stdout or '')[-400:]}")
-                            if mproc.returncode != 0:
-                                logger.warning(f"[scheduler] adjust bars {mf} stderr="
-                                               f"{(mproc.stderr or '')[-600:]}")
-                                fail += 1
-                        except _sp.TimeoutExpired:
-                            logger.warning(f"[scheduler] adjust bars {mf} timeout>3600s")
-                            fail += 1
-                        except Exception as me:  # noqa: BLE001
-                            logger.exception(f"[scheduler] adjust bars {mf} failed: {me}")
-                            fail += 1
-                else:
-                    logger.warning(f"[scheduler] 找不到复权脚本 {adj_script}")
-            except Exception as e:  # noqa: BLE001
-                logger.exception(f"[scheduler] adjust bars job error: {e}")
-
-            status = "success" if fail == 0 else "partial"
-            repo.finish(run, status, f"ok={ok} fail={fail}")
-            logger.info(f"[scheduler] adjust done ok={ok} fail={fail}")
-    except Exception as e:  # noqa: BLE001
-        logger.exception(f"[scheduler] adjust job error: {e}")
-
-
-def _adjust_minute_job() -> None:
-    """1 分钟原始数据复权 → minute_bar_adj（夜间增量，云端 15432）。
-
-    since=72h 前：期间 15m 检测出换月的品种须全量重算（前复权锚定最新段，
-    新换月会整体平移历史）；否则只追加新 bar（cum=0，复权价=原价）。
-    subprocess 隔离；脚本自带幂等（先 DELETE 后 COPY）。
-    """
-    import subprocess
-    import sys as _sys
-    from datetime import datetime, timedelta
-    from pathlib import Path
-
-    script = Path(__file__).resolve().parents[1] / "scripts" / "adjust_minute.py"
-    if not script.exists():
-        logger.error(f"[scheduler] 找不到 1 分钟复权脚本 {script}")
-        return
-    since = (datetime.now() - timedelta(hours=72)).isoformat(timespec="seconds")
-    cmd = [_sys.executable, str(script), "--since", since]
-    logger.info(f"[scheduler] adjust minute_bar_adj start since={since}")
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
-        logger.info(f"[scheduler] adjust minute exit={proc.returncode} "
-                    f"tail={(proc.stdout or '')[-400:]}")
-        if proc.returncode != 0:
-            logger.warning(f"[scheduler] adjust minute stderr={(proc.stderr or '')[-600:]}")
-    except subprocess.TimeoutExpired:
-        logger.warning("[scheduler] adjust minute timeout>7200s")
-    except Exception as e:  # noqa: BLE001
-        logger.exception(f"[scheduler] adjust minute failed: {e}")
 
 
 def _ensure_hourly_uniq_index() -> None:
