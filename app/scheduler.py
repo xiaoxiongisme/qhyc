@@ -1139,6 +1139,11 @@ SUBPROCESS_SCRIPTS = (
     "db_apply_migrations.py",
     # R3：仓单日报采集（scrapling 浏览器版，四所）；依赖镜像 WITH_SCRAPLING=1 装好 scrapling+chromium
     "collect_warehouse_receipt.py",
+    # 2026-10-27：futures_rule（保证金率/涨跌停/合约乘数）此前**没有任何调度**，纯靠人工播种；
+    # 最后一次 2026-10-08 人工执行后停更 19 天，导致盘前门"规则过期"判 UNKNOWN 阻塞、
+    # G4 交易日历退化为二义判定。脚本自带 max(trade_date)+1 续跑且按日幂等，故纳入每日调度
+    # + 启动自检，杜绝再次静默停滞。
+    "seed_futures_rule.py",
 )
 
 
@@ -1196,6 +1201,42 @@ def _verify_lookahead_guard() -> None:
         logger.error(
             "[scheduler][GUARD] ⚠️ 前视防护疑似失效：15:00 之后 bar 已泄漏进当日量比！"
             " 请立即检查 compute_factor_v1v6.build_v_factors 的 `hm < DECISION_HM` 过滤。")
+
+
+def _seed_futures_rule_job() -> None:
+    """每日补齐 futures_rule（保证金率 / 涨跌停板 / 合约乘数）。
+
+    事故背景（2026-10-27）：本作业此前**不存在**，播种全靠人工；最后一次人工执行
+    2026-10-08 后停更 19 天，盘前门因此把"规则过期"判为 UNKNOWN 而阻塞，G4 交易日历
+    也退化为二义判定。故补每日调度。
+
+    幂等性：脚本内部先取 `max(trade_date)`，从其后一天续跑到今天；已播种的日期
+    `day_already_seeded()` 直接跳过。因此每日重跑安全、可重复。
+
+    回看窗口：默认 14 天（SEED_RULE_LOOKBACK_DAYS），避免库被清空时从 2015 年全量重扫。
+    """
+    import subprocess
+    import sys as _sys
+    from datetime import date as _date, timedelta as _td
+
+    script = _scripts_dir() / "seed_futures_rule.py"
+    if not script.is_file():
+        logger.error(f"[scheduler][ASSET] 找不到播种脚本 {script}")
+        return
+    lb = int(os.getenv("SEED_RULE_LOOKBACK_DAYS", "14"))
+    since = (_date.today() - _td(days=lb)).isoformat()
+    cmd = [_sys.executable, str(script), "--since", since]
+    logger.info(f"[scheduler] seed_futures_rule start: {' '.join(cmd)}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        logger.info(f"[scheduler] seed_futures_rule exit={proc.returncode} "
+                    f"tail={(proc.stdout or '')[-600:]}")
+        if proc.returncode != 0:
+            logger.warning(f"[scheduler] seed_futures_rule stderr={(proc.stderr or '')[-800:]}")
+    except subprocess.TimeoutExpired:
+        logger.warning("[scheduler] seed_futures_rule timeout>3600s")
+    except Exception as e:  # noqa: BLE001
+        logger.exception("[scheduler] seed_futures_rule failed")
 
 
 def _build_scheduler() -> BlockingScheduler:
@@ -1552,8 +1593,79 @@ def _build_scheduler() -> BlockingScheduler:
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[scheduler] scheduler_resync 注册失败: {e}")
 
+    # ---- P0 盘前作战门（2026-10-27，migrations/044）------------------------
+    # 三个时点对应三段交易：早盘 08:30 / 午盘 12:55 / 夜盘 20:30。
+    # 比既有盘前播报（08:45/13:15/20:45）早 15 分钟，留出"看到红灯还能改单"的时间窗。
+    # 默认关闭（PREOPEN_GATE_ENABLED=1 开启）：未配置 account_equity 时只会判 UNKNOWN，
+    # 开了也刷屏，故必须显式启用。
+    try:
+        from app.risk.preopen_gate import GateConfig as _GateCfg
+        if _GateCfg().enabled:
+            accts = [x.strip() for x in
+                     (os.getenv("PREOPEN_ACCOUNTS", "") or "").split(",") if x.strip()]
+            if not accts:
+                logger.warning("[scheduler] PREOPEN_GATE_ENABLED=1 但 PREOPEN_ACCOUNTS 为空，"
+                               "跳过盘前门注册")
+            else:
+                for _hm, _kind in (("08:30", "day"), ("12:55", "day"), ("20:30", "night")):
+                    _h, _mi = (int(x) for x in _hm.split(":"))
+                    sched.add_job(
+                        _preopen_gate_job,
+                        trigger=CronTrigger(hour=_h, minute=_mi, timezone=settings.env.TZ),
+                        id=f"preopen_gate_{_kind}_{_hm.replace(':', '')}",
+                        args=[accts, _kind],
+                        replace_existing=True,
+                        max_instances=1,
+                        coalesce=True,
+                        misfire_grace_time=600,
+                    )
+                logger.info(f"[scheduler] registered preopen_gate 08:30/12:55/20:30 "
+                            f"for {len(accts)} account(s)")
+        else:
+            logger.info("[scheduler] preopen_gate 停用（PREOPEN_GATE_ENABLED!=1）")
+    except Exception as e:  # noqa: BLE001
+        logger.exception(f"[scheduler] preopen_gate 注册失败: {e}")
+
+    # futures_rule 每日播种（保证金率/涨跌停/合约乘数）。
+    # 时刻必须**早于 08:30 盘前门**：门会校验"规则是否过期"，若本作业晚于门运行，
+    # 门读到的是昨日规则 → 判 UNKNOWN 阻塞。2026-10-27 前此作业根本不存在，
+    # 播种纯靠人工，最后一次 2026-10-08 后停更 19 天。
+    _srh = int(os.getenv("SEED_RULE_CRON_HOUR", "8"))
+    _srm = int(os.getenv("SEED_RULE_CRON_MINUTE", "0"))
+    sched.add_job(
+        _seed_futures_rule_job,
+        trigger=CronTrigger(hour=_srh, minute=_srm, timezone=settings.env.TZ),
+        id="seed_futures_rule",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=1800,
+    )
+    logger.info(f"[scheduler] registered seed_futures_rule at {_srh:02d}:{_srm:02d} "
+                f"(须早于盘前门 08:30)")
+
     _apply_task_registry(sched)
     return sched
+
+
+def _preopen_gate_job(accounts: list[str], session_kind: str) -> None:
+    """盘前门作业：逐账户跑一次并推送。任何异常只记日志（旁路，不拖垮调度）。"""
+    from datetime import date as _date
+
+    from app.core.db import session_scope
+    from app.risk import preopen_gate as _pg
+
+    with session_scope() as s:
+        for acct in accounts:
+            try:
+                res = _pg.run_gate(s, account=acct, trade_date=_date.today(),
+                                   session_kind=session_kind)
+                _pg.persist(s, res)
+                _pg.push(res)
+                _u = f"{res['now'].usage:.1%}" if res["now"] else "n/a"
+                logger.info(f"[preopen] {acct} {session_kind} → {res['verdict']} 占用 {_u}")
+            except Exception as e:  # noqa: BLE001
+                logger.exception(f"[preopen] {acct} 执行失败: {e}")
 
 
 def _apply_task_registry(sched: BlockingScheduler) -> None:
