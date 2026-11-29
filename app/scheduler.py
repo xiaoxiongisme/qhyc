@@ -1675,6 +1675,11 @@ def _five_min_scan_job() -> None:
     logger.info(f"[scheduler] 5m sim scan done ready={n_ready} ordered={n_ordered} blocked={n_blocked}")
 
 
+def _push_on() -> bool:
+    """S2 推送总开关（CL-20261129-16）。关掉后四段推送全静默，交易逻辑不受影响。"""
+    return _switch_on("five_min_s2_push_enabled", "QH_FIVE_MIN_S2_PUSH", default=False)
+
+
 def _five_min_s2_scan_job() -> None:
     """5m S2 夜盘动能模拟盘扫描（CL-20261128-02）：与白盘扫描**完全独立**的作业。
 
@@ -1708,6 +1713,7 @@ def _five_min_s2_scan_job() -> None:
     from app.execution.schemas import ReverseRequest
     from app.execution.service import resolve_signal_to_order
     from app.ingest.trading_window import is_hourly_collection_allowed
+    from app.strategies.five_min import brief
     from app.strategies.five_min.indicators import S2_PRESET, S2_SYMBOLS
     from app.strategies.five_min.runner import scan_once
 
@@ -1717,9 +1723,12 @@ def _five_min_s2_scan_job() -> None:
         return
 
     n_ready = n_ordered = n_blocked = 0
+    # CL-20261129-16 · 接近预警：scan_once 顺带产出条件态（复用已算指标，不额外取数）
+    watch: list[dict] = []
     try:
         with session_scope() as s:
-            intents = scan_once(s, S2_SYMBOLS, cfg=S2_PRESET, pool_id="5m-s2-sim")
+            intents = scan_once(s, S2_SYMBOLS, cfg=S2_PRESET, pool_id="5m-s2-sim",
+                                watch_out=watch)
         for it in intents:
             if it.get("status") != "READY":
                 n_blocked += 1
@@ -1762,6 +1771,16 @@ def _five_min_s2_scan_job() -> None:
                 n_blocked += 1
             logger.info(f"[scheduler] 5m S2 sim order {sym}→{order.real_symbol} "
                         f"lots={order.lots} state={res.get('state')} id={res.get('order_id')}")
+            # CL-20261129-16 · 开仓回执（推送是旁路：失败只记日志，不影响已下发的单）
+            if res.get("state") in ("ACK", "DUPLICATE_BLOCKED") and _push_on():
+                try:
+                    brief.push_entry(
+                        it,
+                        {"real_symbol": order.real_symbol,
+                         "price": req.price, "lots": req.lots},
+                        now=now)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[scheduler] 5m S2 开仓推送失败 {sym}: {e}")
             # 写离场计划：口径取意图 exit_plan payload（1R=3ATR / TP=1.5R，
             # CL-20261128-01）；pool_id=5m-s2-sim 使全局离场作业按池隔离处理。
             if res.get("state") in ("ACK", "DUPLICATE_BLOCKED"):
@@ -1806,6 +1825,21 @@ def _five_min_s2_scan_job() -> None:
                 except Exception as e:  # noqa: BLE001 —— 建计划失败必须 fail-loud
                     logger.exception(f"[scheduler] 5m S2 exit plan write failed {sym}: {e}")
                     raise
+        # CL-20261129-16 · 盘中接近预警（距触发线 ≤0.5ATR；同品种每日至多 1 条）。
+        # 独立开关 five_min_s2_near_enabled，默认开但受日上限约束（防刷屏）。
+        if watch and _push_on() and _switch_on(
+                "five_min_s2_near_enabled", "QH_FIVE_MIN_S2_NEAR", default=False):
+            try:
+                with session_scope() as sn:
+                    res_near = brief.push_near(sn, watch, now=now,
+                                               pool_id="5m-s2-sim")
+                if res_near.get("sent"):
+                    logger.info(f"[scheduler] 5m S2 接近预警已推 "
+                                f"{res_near.get('n')} 个（{res_near.get('via')}）")
+                else:
+                    logger.debug(f"[scheduler] 5m S2 接近预警未推: {res_near.get('skip')}")
+            except Exception as e:  # noqa: BLE001 —— 推送永不影响交易
+                logger.warning(f"[scheduler] 5m S2 接近预警失败: {e}")
     except Exception as e:  # noqa: BLE001
         logger.exception(f"[scheduler] 5m S2 sim scan failed: {e}")
         raise
@@ -1920,10 +1954,90 @@ def _five_min_exit_job() -> None:
                     n_exit += 1
             logger.info(f"[scheduler] 5m exit {sym} kind={kind} "
                         f"state={state} order_id={order_id} price={last_price:g}")
+            # CL-20261129-16 · 离场回执（推送旁路：失败只记日志，绝不影响平仓结果）
+            if state in ("ACK", "DUPLICATE_BLOCKED") and _push_on():
+                try:
+                    from app.strategies.five_min import brief
+                    brief.push_exit(plan, close_kind, last_price, now=now)
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(f"[scheduler] 5m 离场推送失败 {sym}: {e}")
     except Exception as e:  # noqa: BLE001
         logger.exception(f"[scheduler] 5m exit scan failed: {e}")
         raise
     logger.info(f"[scheduler] 5m exit scan done evaluated={n_eval} exited={n_exit}")
+
+
+def _five_min_s2_brief_job() -> None:
+    """08:45 盘前清单（CL-20261129-16，推送时点表第 1 段）。
+
+    为什么是 08:45 而不是 08:30 或 09:00：日盘 09:00 开盘，08:45 留 15 分钟给用户
+    看清单；再早则昨夜 02:30 才收的贵金属 barrel 可能还没合成完，再晚则来不及准备。
+
+    **刻意不给固定点位**：EMA21 日内漂移实测中位 3.20 ATR / 0.69% 价格
+    （58,860 个品种日样本），盘前写死的价位到十点就失效。清单给的是
+    「触发线 = 当时的 EMA21」+ 条件句（5m 收盘上穿且 hist/ATR>0.10 才成立）。
+
+    门控：总开关 five_min_s2_push_enabled + 工作日 + 官方交易日历
+    （``is_trading_day`` 带播种边界保护，不会把节后首日误判休市）。
+    去重：``ops.notify_dedup`` 按日期，跨调度器重启有效。
+    """
+    if not _push_on():
+        logger.debug("[scheduler] five_min_s2_push_enabled=off → 跳过盘前清单")
+        return
+    now = datetime.now(_SH_TZ)
+    if now.weekday() >= 5:
+        logger.debug("[scheduler] 周末 → 跳过盘前清单")
+        return
+    if not is_trading_day(now):
+        logger.info(f"[scheduler] {now:%Y-%m-%d} 非交易日 → 跳过盘前清单")
+        return
+    from app.strategies.five_min import brief
+    from app.strategies.five_min.indicators import S2_PRESET, S2_SYMBOLS
+
+    try:
+        with session_scope() as s:
+            res = brief.push_premarket(s, S2_SYMBOLS, S2_PRESET, now=now)
+    except Exception as e:  # noqa: BLE001 —— 取数/渲染失败要让流水记 failed
+        logger.exception(f"[scheduler] 5m S2 盘前清单失败: {e}")
+        raise
+    logger.info(f"[scheduler] 5m S2 盘前清单 sent={res.get('sent')} "
+                f"via={res.get('via')} n={res.get('n')} "
+                f"candidates={res.get('candidates')} skip={res.get('skip')}")
+    # 既没送达也没落 spool = 彻底丢失，抛出让 OPS-JOB-FAILURE-LOUD 抓到
+    if res.get("sent") is False and not res.get("skip") and res.get("via") == "none":
+        raise RuntimeError("[fail-loud] 5m S2 盘前清单未送达且未落 spool")
+
+
+def _five_min_s2_eod_job() -> None:
+    """14:45 收盘前小结（CL-20261129-16，推送时点表第 4 段）。
+
+    为什么是 14:45：最后一根可入场 bar 是 14:50（15:00 那根按 CL-20261129-09
+    已被时段门排除），14:45 推「在场/浮动/今日成交/未成交挂单」正好在收盘前
+    给用户一次确认窗口，又不与 15:00 后的收盘作业抢数据。
+
+    刻意**不做自动撤单**：S2 入场价 = 信号 bar 收盘价（next_open 近似），不存在
+    跨 bar 挂单，没有可撤对象；只如实报告未成交单数量，避免用户误以为系统会清理。
+    """
+    if not _push_on():
+        logger.debug("[scheduler] five_min_s2_push_enabled=off → 跳过收盘前小结")
+        return
+    now = datetime.now(_SH_TZ)
+    if now.weekday() >= 5 or not is_trading_day(now):
+        logger.info(f"[scheduler] {now:%Y-%m-%d} 非交易日 → 跳过收盘前小结")
+        return
+    from app.strategies.five_min import brief
+
+    try:
+        with session_scope() as s:
+            res = brief.push_eod(s, now=now)
+    except Exception as e:  # noqa: BLE001
+        logger.exception(f"[scheduler] 5m S2 收盘前小结失败: {e}")
+        raise
+    logger.info(f"[scheduler] 5m S2 收盘前小结 sent={res.get('sent')} "
+                f"via={res.get('via')} n_pos={res.get('n_pos')} "
+                f"float={res.get('float_pnl')} skip={res.get('skip')}")
+    if res.get("sent") is False and not res.get("skip") and res.get("via") == "none":
+        raise RuntimeError("[fail-loud] 5m S2 收盘前小结未送达且未落 spool")
 
 
 def _sync_cloud_local_job() -> None:
@@ -2364,13 +2478,17 @@ def _build_scheduler() -> BlockingScheduler:
     # 与白盘作业完全独立（symbols/cfg/pool_id/信号前缀均不同），互不串仓。
     sched.add_job(
         _five_min_s2_scan_job,
-        trigger=CronTrigger(minute="5,35", timezone=settings.env.TZ),
+        trigger=CronTrigger(minute="*/5", timezone=settings.env.TZ),
         id="five_min_s2_scan",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
     )
-    logger.info("[scheduler] registered five_min_s2_scan at :05/:35 (sim, S2, switch-gated)")
+    # CL-20261129-16：:05/:35 → */5。原 30 分钟节奏下，某根 bar 的信号要到 25 分钟后
+    # 才被扫到，入场价取的是「那一轮最新 bar 的收盘」，与回测 next_open 最多差 25 分钟；
+    # 改 */5 后信号在下一轮（≤5 分钟）即被消费，入场价贴近回测口径。
+    # 前提是 bar_5m 也每 5 分钟刷新（minute_and_bars 同步改 */5），否则只是空转。
+    logger.info("[scheduler] registered five_min_s2_scan every 5min (sim, S2, switch-gated)")
 
     # 5m 模拟盘离场扫描（CL-20261124-06）：**每 5 分钟**，与回测的 5m bar 决策粒度对齐
     # （CL-20261129-09 由 :05/:35 改 */5）。原 30 分钟轮询恒早于 minute_and_bars
@@ -2386,6 +2504,39 @@ def _build_scheduler() -> BlockingScheduler:
         coalesce=True,
     )
     logger.info("[scheduler] registered five_min_exit_scan every 5min (sim, switch-gated)")
+
+    # ---- 5m S2 推送两段固定时点（CL-20261129-16）------------------------------
+    #
+    # 08:45 盘前清单：日线门 + 曲线配合 + 距触发线多少 ATR + 预估止损/手数。
+    #   为什么 08:45：09:00 开盘前留 15 分钟阅读；再早则昨夜 02:30 收盘的贵金属
+    #   5m bar 可能尚未合成完，再晚则来不及准备。周末/非交易日由作业内部 gate。
+    # 14:45 收盘前小结：在场/浮动/今日成交/未成交挂单。最后一根可入场 bar 是
+    #   14:50（15:00 那根已被时段门排除），14:45 是收盘前唯一的确认窗口。
+    #
+    # 两段都受总开关 five_min_s2_push_enabled 控制（默认 off），注册 ≠ 会推送。
+    sched.add_job(
+        _five_min_s2_brief_job,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=8, minute=45,
+                            timezone=settings.env.TZ),
+        id="five_min_s2_brief",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=900,
+    )
+    logger.info("[scheduler] registered five_min_s2_brief at 08:45 mon-fri (push-gated)")
+
+    sched.add_job(
+        _five_min_s2_eod_job,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=14, minute=45,
+                            timezone=settings.env.TZ),
+        id="five_min_s2_eod",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=300,
+    )
+    logger.info("[scheduler] registered five_min_s2_eod at 14:45 mon-fri (push-gated)")
 
     # 融合策略实时信号扫描：每个整点后 :05/:35 触发（小时线落盘后再生成信号/推送，
     # 与每小时 :00 的 hourly_collect 错开，避免重叠；与每日三次 ingest 并行，互不影响）
@@ -2575,14 +2726,21 @@ def _build_scheduler() -> BlockingScheduler:
     #   advisory 锁 + 合成后追平校验，彻底消除 bar_* 最新日静默漏桶（见 job 注释）。
     sched.add_job(
         _minute_and_bars_job,
-        trigger=CronTrigger(minute="7,37", timezone=settings.env.TZ),
+        trigger=CronTrigger(minute="*/5", timezone=settings.env.TZ),
         id="minute_and_bars",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
         misfire_grace_time=900,
     )
-    logger.info("[scheduler] registered minute_and_bars at :07/:37 (staggered, minute-first pipeline)")
+    # CL-20261129-16：:07/:37（30 分钟）→ */5。bar_5m 是 l1_mkt 实体表、由本作业从
+    # minute_bar 合成，**它的刷新粒度就是本作业的频率**。原 30 分钟节奏下，
+    # 5m 离场作业（已 */5）与 S2 扫描（已 */5）每轮都在读同一批旧 bar，
+    # 「止损被打穿 30 分钟才发现」的根因在这里而不是在作业频率。
+    # 单轮实测：采集 15s + 合成 10s ≈ 25s（指数层已拆到 :00/:30 两轮，见作业内注释），
+    # 25s < 300s，*/5 有余量。
+    logger.info("[scheduler] registered minute_and_bars every 5min "
+                "(minute-first pipeline; index layer every 30min)")
 
     # ★ CL-20261112-09：L0 全天分钟校验补缺（日盘收盘 +20 分钟）。
     # 实时链路已裁成最近 120 根，超过窗口的长缺口不再靠重放补，由此作业用
@@ -3834,7 +3992,14 @@ def _minute_and_bars_job() -> None:
                     #   ratio 门因为 idx_delta 为 NULL 而**恒不成立**，换月段从此
                     #   静默不再追加（实测卡了 8 天没人发现）。
                     #   失败只告警不抛：它坏了不等于 bar 合成要停摆，但必须看得见。
-                    _extend_index_8888()
+                    #   CL-20261129-16：管线改 */5 后，指数层（subprocess 实测 ≈110s，
+                    #   而采集+合成只有 ≈25s）不再每轮都跑——它是「8888 指数层分钟」，
+                    #   服务对象是换月检测的日级 ratio 门，30 分钟一次都属超额。
+                    #   改为只在 minute%30==0 的两轮（:00/:30）补，维持原有频率，
+                    #   把高频链路的单轮耗时从 140s 压到 25s，避免 12 次/小时 × 110s
+                    #   的无谓 subprocess 与磁盘/CPU 争用。
+                    if datetime.now(_SH_TZ).minute % 30 == 0:
+                        _extend_index_8888()
                     # CL-20261125-04：purge 与 synth 共用同一会话对齐窗口。
                     # 有水位→窗口收缩到 overlap(1.5天)；无水位→逐位回退旧的 4/3 天口径。
                     since_sess, wm_src = resolve_synth_window(s, days_back=3)

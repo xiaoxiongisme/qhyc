@@ -9499,6 +9499,117 @@ def _c_5m_exit_poll_cadence(c: Ctx) -> tuple[bool, str, str, str]:
         ("漂移：" + ",".join(bad) if bad else "")
 
 
+def _c_5m_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261129-16：S2 四段推送必须**真接线**，不只是「模块写了」。
+
+    四段：08:45 盘前清单 / 盘中接近预警 / 开平仓回执 / 14:45 收盘前小结。
+    防的失效模式（本项目真实出现过）：
+      · 模块建了没人调（brief.py 写完但 scheduler 没引用）→ 全静默无人知；
+      · 作业注册了但字典没有 → 心跳不查、resync 之后行为不明；
+      · 字典 schedule 与代码 cron 不一致 → resync 用字典覆盖，实际触发时点漂移；
+      · 开关名与 meta.switch_key 不一致 → 用户关了开关却不知关的是哪一个。
+    故断言分三层：**代码函数/调用点**、**字典行与 schedule**、**开关行**。
+    """
+    sched = _5m_src("app", "scheduler.py")
+    brief = _5m_src("app", "strategies", "five_min", "brief.py")
+
+    def _block(job_id: str) -> str:
+        anchor = sched.find(f'id="{job_id}"')
+        return sched[sched.rfind("sched.add_job(", 0, anchor):anchor] if anchor >= 0 else ""
+
+    b_brief = _block("five_min_s2_brief")
+    b_eod = _block("five_min_s2_eod")
+    checks = {
+        "brief_fn": "def _five_min_s2_brief_job(" in sched,
+        "eod_fn": "def _five_min_s2_eod_job(" in sched,
+        "brief_cron_0845": "hour=8, minute=45" in b_brief,
+        "eod_cron_1445": "hour=14, minute=45" in b_eod,
+        "master_switch": '_switch_on("five_min_s2_push_enabled"' in sched,
+        "near_switch": '"five_min_s2_near_enabled"' in sched,
+        "watch_out_wired": "watch_out=watch" in sched,
+        "near_called": "brief.push_near(" in sched,
+        "entry_called": "brief.push_entry(" in sched,
+        "exit_called": "brief.push_exit(" in sched,
+        "module_four_pushes": all(fn in brief for fn in (
+            "push_premarket", "push_near", "push_entry", "push_exit", "push_eod")),
+        "dedup_table": "ops.notify_dedup" in brief,
+        "near_threshold_05": "NEAR_ATR = 0.5" in brief,
+        "single_source_row": "def watch_row(" in brief_src
+                             and "from app.strategies.five_min.brief import watch_row" in _5m_src(
+                                 "app", "strategies", "five_min", "runner.py"),
+    }
+    try:
+        rows = c.rows(
+            "SELECT task_id, schedule, enabled, coalesce(meta->>'switch_key','') "
+            "FROM ops.scheduled_task "
+            "WHERE task_id IN ('five_min_s2_brief','five_min_s2_eod')")
+        d = {str(r[0]): (str(r[1] or "").strip(), bool(r[2]), str(r[3] or ""))
+             for r in rows}
+        checks["db_brief_row"] = d.get("five_min_s2_brief", ("",))[0] == "45 8 * * 1-5"
+        checks["db_eod_row"] = d.get("five_min_s2_eod", ("",))[0] == "45 14 * * 1-5"
+        checks["db_both_enabled"] = len(d) == 2 and all(v[1] for v in d.values())
+        checks["db_switch_key"] = len(d) == 2 and all(
+            v[2] == "five_min_s2_push_enabled" for v in d.values())
+        sw = c.rows(
+            "SELECT switch_key FROM cfg_feature_switch "
+            "WHERE switch_key IN ('five_min_s2_push_enabled','five_min_s2_near_enabled')")
+        checks["db_switches"] = len({str(r[0]) for r in sw}) == 2
+    except Exception:  # noqa: BLE001
+        checks["db_brief_row"] = checks["db_eod_row"] = False
+        checks["db_both_enabled"] = checks["db_switch_key"] = checks["db_switches"] = False
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return not bad, "5m S2 四段推送接线完整（代码调用+字典行+开关）", obs, \
+        ("漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261129-16：bar_5m 的刷新粒度必须与 5m 决策作业同为 5 分钟。
+
+    这是本轮改造的核心事实：``public.bar_5m`` 是 ``l1_mkt.bar_5m`` 的实体表视图，
+    由 ``minute_and_bars`` 从 ``minute_bar`` 合成 —— **作业频率就是数据刷新粒度**。
+    原 30 分钟节奏下，离场作业与扫描作业即使都改成 */5，读到的仍是同一批 bar，
+    「止损被打穿 30 分钟才发现」依旧成立。故三处必须同频：
+
+      1. 代码 ``minute_and_bars`` 的 ``CronTrigger(minute="*/5")``；
+      2. 字典 ``ops.scheduled_task.minute_and_bars.schedule='*/5 * * * *'``
+         （resync 每 30 分钟用字典覆盖代码）；
+      3. 指数层 ``_extend_index_8888``（subprocess ≈110s，日级需求）**不得**每轮都跑，
+         必须退回 30 分钟一次（``minute % 30 == 0``），否则单轮 140s 逼近 300s 间隔。
+
+    另附：S2 扫描作业同频（*/5），否则「信号在下一轮被消费」不成立。
+    """
+    sched = _5m_src("app", "scheduler.py")
+
+    def _block(job_id: str) -> str:
+        anchor = sched.find(f'id="{job_id}"')
+        return sched[sched.rfind("sched.add_job(", 0, anchor):anchor] if anchor >= 0 else ""
+
+    mb = _block("minute_and_bars")
+    s2 = _block("five_min_s2_scan")
+    checks = {
+        "mb_cron_every5": 'CronTrigger(minute="*/5"' in mb,
+        "mb_no_30min": 'minute="7,37"' not in mb,
+        "index_layer_gated": "minute % 30 == 0" in sched and "_extend_index_8888()" in sched,
+        "s2_cron_every5": 'CronTrigger(minute="*/5"' in s2,
+        "s2_no_30min": 'minute="5,35"' not in s2,
+        "db_mb_every5": False,
+        "db_s2_every5": False,
+    }
+    try:
+        rows = c.rows("SELECT task_id, schedule FROM ops.scheduled_task "
+                      "WHERE task_id IN ('minute_and_bars','five_min_s2_scan')")
+        d = {str(r[0]): str(r[1] or "").strip() for r in rows}
+        checks["db_mb_every5"] = d.get("minute_and_bars") == "*/5 * * * *"
+        checks["db_s2_every5"] = d.get("five_min_s2_scan") == "*/5 * * * *"
+    except Exception:  # noqa: BLE001
+        pass
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return not bad, "数据刷新与 5m 决策同频（*/5），指数层退回 30 分钟", obs, \
+        ("漂移：" + ",".join(bad) if bad else "")
+
+
 def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-02：S2 独立扫描作业真接线（防「预设建了没人扫」与「污染白盘」）。
 
@@ -9521,7 +9632,10 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "s2_job_fn": "def _five_min_s2_scan_job(" in sched,
         "job_spec": 'JobSpec("five_min_s2_scan"' in jobs,
         "cron_register": 'id="five_min_s2_scan"' in sched,
-        "passes_s2_symbols": "scan_once(s, S2_SYMBOLS, cfg=S2_PRESET, pool_id=\"5m-s2-sim\")" in sched,
+        # CL-20261129-16：新增 watch_out 后调用跨两行，改为分两段断言（口径不变）
+        "passes_s2_symbols": ("scan_once(s, S2_SYMBOLS, cfg=S2_PRESET" in sched
+                              and 'pool_id="5m-s2-sim"' in sched),
+        "watch_out_wired": "watch_out=watch" in sched and "brief.push_near(" in sched,
         "imports_s2_preset": "from app.strategies.five_min.indicators import S2_PRESET, S2_SYMBOLS" in sched,
         "reuses_submit_sim": "submit_sim_order(req)" in sched,
         "switch_guard": '_switch_on("five_min_s2_sim_enabled"' in sched,
@@ -10077,6 +10191,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-S2-SCAN-WIRED", "5m S2 独立扫描作业真接线且白盘未污染", "block", _c_5m_s2_scan_wired),
     # CL-20261129-09：离场作业 5 分钟轮询（原 :05/:35 恒早于采集，延迟≈30min）。
     ("5M-EXIT-POLL-CADENCE", "5m 离场作业每 5 分钟轮询且代码/字典一致", "block", _c_5m_exit_poll_cadence),
+    ("5M-PUSH-WIRED", "5m S2 四段推送真接线（08:45/接近/成交/14:45）且开关注册", "block", _c_5m_push_wired),
+    ("5M-DATA-CADENCE", "bar_5m 刷新与 5m 决策作业同为 5 分钟，指数层退回 30 分钟", "block", _c_5m_data_cadence),
     ("5M-LIMIT-ORDER", "限价单 price_type 全链路（API/DB/payload）", "block", _c_5m_limit_order),
     ("5M-EXEC-GATE", "启用时 EXECUTION_ENABLED=1 且 broker 非 sim", "block", _c_5m_exec_gate),
     ("5M-SCHEDULE-PARITY", "5m 扫描作业 DB/代码/函数三处一致", "block", _c_5m_schedule_parity),
