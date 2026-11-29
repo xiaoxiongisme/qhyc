@@ -1,13 +1,15 @@
 -- 095_task_dict_alignment_20261129.sql
 -- CL-20261129-13：任务字典与真实运行态对齐（用户 2026-11-29 要求"字典要对得上"）
 --
--- 背景与实证（不是猜测，逐条来自生产库/宿主实测）：
---   1) 12 条 TimescaleDB 压缩策略（job 1000-1013，schedule 12:00:00）从未登记到
---      字典，字典里只有一条笼统的 crontab 行 cron_compress_chunks；
+-- 背景与实证（逐条来自生产库/宿主实测，不是猜测）：
+--   1) 12 条 TimescaleDB 压缩策略（job 1000-1013，schedule 12:00:00）只登记了
+--      1000/1001/1002/1004/1005/1007 六条（migration 073），**1008-1013 六条
+--      （l1_mkt.bar_15m/30m/60m、l2_adj.bar_15m/30m/60m_ba）完全没登记**；
+--      字典里另有一条笼统的 crontab 行 cron_compress_chunks，看起来像"压缩只有一件事"；
 --   2) 5 条实际由 crontab 驱动的任务被标成 executor='manual'
 --      （cron_git_sync_check / cron_invariant_guard / infer_main_contract_daily /
 --       daily_derived_reconcile），cron_bar_consistency_check 的 schedule 还是
---      'unknown' —— 从字典根本看不出它们在跑；
+--      'unknown' —— 从字典根本看不出它们每天在跑；
 --   3) push_spool_replay 的 target 写成 'runtime/push_spool'（既不是脚本也不是
 --      函数），v5x_hourly_brief / cron_sync_account_equity 的 target 为空；
 --   4) cloud_local_sync 标成 apscheduler/15 3 * * *，但代码里它**只在
@@ -17,41 +19,53 @@
 -- 纪律：本迁移只改字典（ops.scheduled_task），**不碰任何调度行为**——
 --   executor='apscheduler' 的行才会被 _reregister_schedules_from_db 用来覆盖
 --   cron；把它改成 'manual' 只会让字典如实描述，不会改变实际触发。
+--
+-- ⚠ 命名约定：TSDB 行必须叫 ``tsdb_job_<job_id>``。OPS-TASK-STATUS-SOURCE 用
+--   ``regexp_replace(task_id,'^tsdb_job_','')::int`` 反查 jobs 表，换别的名字
+--   会让那条断言直接 ::int 转型报错（本次实操踩过）。
 
 BEGIN;
 
 -- ---------------------------------------------------------------- 1. TSDB 策略
--- 逐条登记 12 条压缩策略 + 3 条系统保留策略（job_id 稳定，故以 meta.tsdb_job_id
--- 作为对账键；task_id 用人可读的名字）。
+-- 只补 1008-1013 六条缺口；1000-1007 与 1/2/3 已由 073 登记，不重复插入。
 INSERT INTO ops.scheduled_task
     (task_id, name, purpose, executor, schedule, schedule_desc, target, location,
      enabled, owner, tags, meta)
 VALUES
-    ('tsdb_compress_l0_daily_bar',       'TimescaleDB 压缩策略 l0_raw.daily_bar',       '压缩日线超表历史 chunk（只读归档仍可查）', 'timescaledb_job', '12:00:00', '每 12 小时', 'l0_raw.daily_bar',       'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1000, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l2_main_continuous', 'TimescaleDB 压缩策略 l2_adj.main_continuous', '压缩主连连续合约超表历史 chunk',           'timescaledb_job', '12:00:00', '每 12 小时', 'l2_adj.main_continuous', 'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1001, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l0_hourly_bar',      'TimescaleDB 压缩策略 l0_raw.hourly_bar',      '压缩小时线超表历史 chunk',                 'timescaledb_job', '12:00:00', '每 12 小时', 'l0_raw.hourly_bar',      'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1002, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l1_bar_5m',          'TimescaleDB 压缩策略 l1_mkt.bar_5m',          '压缩 5m 派生超表历史 chunk',               'timescaledb_job', '12:00:00', '每 12 小时', 'l1_mkt.bar_5m',          'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1004, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l0_minute_bar',      'TimescaleDB 压缩策略 l0_raw.minute_bar',      '压缩分钟线超表历史 chunk（L0 唯一再生源）', 'timescaledb_job', '12:00:00', '每 12 小时', 'l0_raw.minute_bar',      'cloud', true, 'qhyc', ARRAY['tsdb','compression','l0'], '{"tsdb_job_id": 1005, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l2_bar_5m_ba',       'TimescaleDB 压缩策略 l2_adj.bar_5m_ba',       '压缩 5m 后复权超表历史 chunk',             'timescaledb_job', '12:00:00', '每 12 小时', 'l2_adj.bar_5m_ba',       'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1007, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l1_bar_15m',         'TimescaleDB 压缩策略 l1_mkt.bar_15m',         '压缩 15m 派生超表历史 chunk',              'timescaledb_job', '12:00:00', '每 12 小时', 'l1_mkt.bar_15m',         'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1008, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l1_bar_30m',         'TimescaleDB 压缩策略 l1_mkt.bar_30m',         '压缩 30m 派生超表历史 chunk',              'timescaledb_job', '12:00:00', '每 12 小时', 'l1_mkt.bar_30m',         'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1009, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l1_bar_60m',         'TimescaleDB 压缩策略 l1_mkt.bar_60m',         '压缩 60m 派生超表历史 chunk',              'timescaledb_job', '12:00:00', '每 12 小时', 'l1_mkt.bar_60m',         'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1010, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l2_bar_15m_ba',      'TimescaleDB 压缩策略 l2_adj.bar_15m_ba',      '压缩 15m 后复权超表历史 chunk',            'timescaledb_job', '12:00:00', '每 12 小时', 'l2_adj.bar_15m_ba',      'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1011, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l2_bar_30m_ba',      'TimescaleDB 压缩策略 l2_adj.bar_30m_ba',      '压缩 30m 后复权超表历史 chunk',            'timescaledb_job', '12:00:00', '每 12 小时', 'l2_adj.bar_30m_ba',      'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1012, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_compress_l2_bar_60m_ba',      'TimescaleDB 压缩策略 l2_adj.bar_60m_ba',      '压缩 60m 后复权超表历史 chunk',            'timescaledb_job', '12:00:00', '每 12 小时', 'l2_adj.bar_60m_ba',      'cloud', true, 'qhyc', ARRAY['tsdb','compression'], '{"tsdb_job_id": 1013, "proc_name": "policy_compression"}'::jsonb),
-    ('tsdb_job_telemetry',               'TimescaleDB 遥测采集',                        '收集作业/压缩统计到 telemetry 表',         'timescaledb_job', '24:00:00', '每 24 小时', 'policy_telemetry', 'cloud', true, 'qhyc', ARRAY['tsdb','system'], '{"tsdb_job_id": 1, "proc_name": "policy_telemetry"}'::jsonb),
-    ('tsdb_job_error_retention',         'TimescaleDB 作业错误保留策略',                '清理超过 1 个月的作业错误记录（当前停用）', 'timescaledb_job', '1 mon', '每月', 'policy_job_error_retention', 'cloud', false, 'qhyc', ARRAY['tsdb','system'], '{"tsdb_job_id": 2, "proc_name": "policy_job_error_retention"}'::jsonb),
-    ('tsdb_job_stat_history_retention',  'TimescaleDB 作业统计保留策略',                '清理超过 1 个月的作业统计历史',             'timescaledb_job', '1 mon', '每月', 'policy_job_stat_history_retention', 'cloud', true, 'qhyc', ARRAY['tsdb','system'], '{"tsdb_job_id": 3, "proc_name": "policy_job_stat_history_retention"}'::jsonb)
-ON CONFLICT (task_id) DO UPDATE
-    SET executor = EXCLUDED.executor,
-        schedule = EXCLUDED.schedule,
-        target = EXCLUDED.target,
-        enabled = EXCLUDED.enabled,
-        meta = ops.scheduled_task.meta || EXCLUDED.meta,
-        updated_at = now();
+    ('tsdb_job_1008', 'bar_15m 压缩策略',
+     '按 12h 周期压缩 l1_mkt.bar_15m 历史 chunk（只读归档仍可查）',
+     'timescaledb_job', '12:00:00', '每 12 小时', 'hypertable=bar_15m',
+     'cloud', true, 'qhyc', ARRAY['tsdb', 'compression'],
+     '{"status_source": "timescaledb_information.job_stats（TSDB 后台 worker，从不写 ops.scheduled_task_run）"}'::jsonb),
+    ('tsdb_job_1009', 'bar_30m 压缩策略',
+     '按 12h 周期压缩 l1_mkt.bar_30m 历史 chunk（只读归档仍可查）',
+     'timescaledb_job', '12:00:00', '每 12 小时', 'hypertable=bar_30m',
+     'cloud', true, 'qhyc', ARRAY['tsdb', 'compression'],
+     '{"status_source": "timescaledb_information.job_stats（TSDB 后台 worker，从不写 ops.scheduled_task_run）"}'::jsonb),
+    ('tsdb_job_1010', 'bar_60m 压缩策略',
+     '按 12h 周期压缩 l1_mkt.bar_60m 历史 chunk（只读归档仍可查）',
+     'timescaledb_job', '12:00:00', '每 12 小时', 'hypertable=bar_60m',
+     'cloud', true, 'qhyc', ARRAY['tsdb', 'compression'],
+     '{"status_source": "timescaledb_information.job_stats（TSDB 后台 worker，从不写 ops.scheduled_task_run）"}'::jsonb),
+    ('tsdb_job_1011', 'bar_15m_ba 压缩策略',
+     '按 12h 周期压缩 l2_adj.bar_15m_ba 历史 chunk（只读归档仍可查）',
+     'timescaledb_job', '12:00:00', '每 12 小时', 'hypertable=bar_15m_ba',
+     'cloud', true, 'qhyc', ARRAY['tsdb', 'compression'],
+     '{"status_source": "timescaledb_information.job_stats（TSDB 后台 worker，从不写 ops.scheduled_task_run）"}'::jsonb),
+    ('tsdb_job_1012', 'bar_30m_ba 压缩策略',
+     '按 12h 周期压缩 l2_adj.bar_30m_ba 历史 chunk（只读归档仍可查）',
+     'timescaledb_job', '12:00:00', '每 12 小时', 'hypertable=bar_30m_ba',
+     'cloud', true, 'qhyc', ARRAY['tsdb', 'compression'],
+     '{"status_source": "timescaledb_information.job_stats（TSDB 后台 worker，从不写 ops.scheduled_task_run）"}'::jsonb),
+    ('tsdb_job_1013', 'bar_60m_ba 压缩策略',
+     '按 12h 周期压缩 l2_adj.bar_60m_ba 历史 chunk（只读归档仍可查）',
+     'timescaledb_job', '12:00:00', '每 12 小时', 'hypertable=bar_60m_ba',
+     'cloud', true, 'qhyc', ARRAY['tsdb', 'compression'],
+     '{"status_source": "timescaledb_information.job_stats（TSDB 后台 worker，从不写 ops.scheduled_task_run）"}'::jsonb)
+ON CONFLICT (task_id) DO NOTHING;
 
 -- ---------------------------------------------------------------- 2. 失真修正
--- 2.1 实际在 crontab 里跑，却被登记成 manual/unknown 的 5 条（宿主的 crontab 逐行核对）
+-- 2.1 实际在 crontab 里跑，却被登记成 manual/unknown 的 5 条（宿主 crontab 逐行核对）
 UPDATE ops.scheduled_task SET executor = 'crontab', schedule = '0 9 * * *',
        schedule_desc = '每日 09:00（crontab 经 task_runner 包装）',
        target = 'scripts/check_git_prod_sync.py', updated_at = now()

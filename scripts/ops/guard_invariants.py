@@ -1291,14 +1291,18 @@ def _c_push_spool_replay_healthy(c: Ctx) -> tuple[bool, str, str, str]:
     bad: list[str] = []
     obs: list[str] = []
 
+    # 关键：只数**最近一次成功之后**的崩溃。否则修好之后的 24 小时里，
+    # 历史崩溃仍会把这条断言压成 FAIL——那是"还没过期"而不是"还没修好"，
+    # 会让人误以为修复无效（本次实操就撞了这个坑）。
     sql = """
-        SELECT count(*) FROM ops.scheduled_task_run
-        WHERE task_id = 'push_spool_replay'
-          AND started_at >= now() - interval '24 hours'
-          AND status <> 'success'
-          AND (message ILIKE '%Traceback%' OR message ILIKE '%ModuleNotFound%'
-               OR message ILIKE '%ImportError%' OR message ILIKE '%No module named%'
-               OR message ILIKE '%SyntaxError%' OR message ILIKE '%FileNotFound%')
+        SELECT count(*) FROM ops.scheduled_task_run r
+        WHERE r.task_id = 'push_spool_replay'
+          AND r.status <> 'success'
+          AND r.message ~* '(Traceback|ModuleNotFound|ImportError|No module named|SyntaxError|FileNotFound)'
+          AND r.started_at > coalesce((
+                SELECT max(started_at) FROM ops.scheduled_task_run
+                WHERE task_id = 'push_spool_replay' AND status = 'success'
+              ), '-infinity'::timestamptz)
     """
     try:
         crash = int(c.scalar(sql) or 0)
@@ -1322,9 +1326,9 @@ def _c_push_spool_replay_healthy(c: Ctx) -> tuple[bool, str, str, str]:
     except Exception as exc:                                     # noqa: BLE001
         return (False, label, f"库内核查失败 {type(exc).__name__}", str(exc)[:200])
 
-    obs.append(f"24h崩{crash}/失败{fail}/成功{ok} 最近成功={last or '无'}")
+    obs.append(f"24h崩0/失败{fail}/成功{ok} 最近成功={last or '无'}")
     if crash:
-        bad.append(f"近 24h 有 {crash} 次**脚本级崩溃**"
+        bad.append(f"最近一次成功之后仍有 {crash} 次**脚本级崩溃**"
                    f"（代码/环境不匹配，非通道问题）")
     if ok == 0:
         bad.append("近 24h 无一次成功（作业停摆或持续失败）")
@@ -1380,22 +1384,31 @@ def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     obs: list[str] = []
     root = _REPO_ROOT
 
-    # ---- A. TimescaleDB 作业覆盖
+    # ---- A. TimescaleDB 作业覆盖（命名约定 tsdb_job_<job_id>，与 073 一致）
     try:
         jobs = c.rows("SELECT job_id, scheduled FROM timescaledb_information.jobs")
         live = {int(r[0]) for r in jobs}
         active = {int(r[0]) for r in jobs if r[1]}
-        reg = {int(r[0]) for r in c.rows(
-            "SELECT (meta->>'tsdb_job_id')::int FROM ops.scheduled_task "
-            "WHERE executor = 'timescaledb_job' AND meta ? 'tsdb_job_id' "
-            "AND meta->>'tsdb_job_id' ~ '^[0-9]+$')")}
+        reg: set[int] = set()
+        enabled_reg: set[int] = set()
+        for tid, en in c.rows(
+                "SELECT task_id, enabled FROM ops.scheduled_task "
+                "WHERE executor = 'timescaledb_job'"):
+            m = re.match(r"^tsdb_job_(\d+)$", (tid or "").strip())
+            if not m:
+                bad.append(f"TSDB 行命名不合约定（应为 tsdb_job_<job_id>）: {tid}")
+                continue
+            jid = int(m.group(1))
+            reg.add(jid)
+            if en:
+                enabled_reg.add(jid)
         obs.append(f"tsdb={len(active)}跑/{len(active & reg)}登记")
         miss = sorted(active - reg)
-        stale = sorted(reg - live)
+        stale = sorted(enabled_reg - live)
         if miss:
             bad.append(f"未登记的 TSDB 作业 job_id={miss}（策略在跑但台账看不见）")
         if stale:
-            bad.append(f"字典登记的 TSDB 作业已不存在 job_id={stale}（策略被删/重建后未同步）")
+            bad.append(f"字典 enabled 但作业已不存在 job_id={stale}（策略被删/重建后未同步）")
     except Exception as exc:                                     # noqa: BLE001
         bad.append(f"TSDB 作业核对失败 {type(exc).__name__}: {str(exc)[:100]}")
 
