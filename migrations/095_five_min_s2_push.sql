@@ -92,7 +92,7 @@ VALUES
      || '距触发线(EMA21)多少 ATR/预估止损/手数，推一条 markdown 清单；'
      || '盘前只给条件句不给固定点位（EMA21 日内漂移中位 3.2ATR）。'
      || '总开关 five_min_s2_push_enabled，去重 ops.notify_dedup(kind=five_min_s2_premarket)',
-     'apscheduler', '45 8 * * 1-5', '工作日 08:45（开盘前 15 分钟）',
+     'apscheduler', '45 8 * * 0-4', '工作日 08:45（开盘前 15 分钟）',
      'app.scheduler:_five_min_s2_brief_job', 'cloud', true, 3, 'qhyc',
      ARRAY['5m', 'strategy', 's2', 'push'],
      '{"switch_key": "five_min_s2_push_enabled", "push_kind": "five_min_s2_premarket",'
@@ -118,7 +118,7 @@ VALUES
      || '（15:00 那根已被时段门排除），14:45 是收盘前唯一确认窗口。'
      || '刻意不做自动撤单（S2 无跨 bar 挂单，无可撤对象）。'
      || '总开关 five_min_s2_push_enabled，去重 ops.notify_dedup(kind=five_min_s2_eod)',
-     'apscheduler', '45 14 * * 1-5', '工作日 14:45（收盘前 15 分钟）',
+     'apscheduler', '45 14 * * 0-4', '工作日 14:45（收盘前 15 分钟）',
      'app.scheduler:_five_min_s2_eod_job', 'cloud', true, 3, 'qhyc',
      ARRAY['5m', 'strategy', 's2', 'push'],
      '{"switch_key": "five_min_s2_push_enabled", "push_kind": "five_min_s2_eod",'

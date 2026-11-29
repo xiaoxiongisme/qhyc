@@ -1544,6 +1544,11 @@ EXPECTED_CRON_DOW: dict[str, str] = {
     "lstm_weekly_retrain": "sat",
     "transmission_weekly_recalc": "sat",
     "backtest_weekly": "sat",
+    # CL-20261129-16：S2 两段固定时点推送（工作日）。注意 DB 必须写 0-4：
+    # CronTrigger.from_crontab 的 0=周一…6=周日，1-5 是**周二~周六**，
+    # 写成 1-5 会让周一整天不推（2026-11-29 首次落地即踩，由本守卫拦下）。
+    "five_min_s2_brief": "mon-fri",
+    "five_min_s2_eod": "mon-fri",
 }
 
 
@@ -9534,7 +9539,7 @@ def _c_5m_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
             "push_premarket", "push_near", "push_entry", "push_exit", "push_eod")),
         "dedup_table": "ops.notify_dedup" in brief,
         "near_threshold_05": "NEAR_ATR = 0.5" in brief,
-        "single_source_row": "def watch_row(" in brief_src
+        "single_source_row": "def watch_row(" in brief
                              and "from app.strategies.five_min.brief import watch_row" in _5m_src(
                                  "app", "strategies", "five_min", "runner.py"),
     }
@@ -9545,8 +9550,8 @@ def _c_5m_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
             "WHERE task_id IN ('five_min_s2_brief','five_min_s2_eod')")
         d = {str(r[0]): (str(r[1] or "").strip(), bool(r[2]), str(r[3] or ""))
              for r in rows}
-        checks["db_brief_row"] = d.get("five_min_s2_brief", ("",))[0] == "45 8 * * 1-5"
-        checks["db_eod_row"] = d.get("five_min_s2_eod", ("",))[0] == "45 14 * * 1-5"
+        checks["db_brief_row"] = d.get("five_min_s2_brief", ("",))[0] == "45 8 * * 0-4"
+        checks["db_eod_row"] = d.get("five_min_s2_eod", ("",))[0] == "45 14 * * 0-4"
         checks["db_both_enabled"] = len(d) == 2 and all(v[1] for v in d.values())
         checks["db_switch_key"] = len(d) == 2 and all(
             v[2] == "five_min_s2_push_enabled" for v in d.values())
