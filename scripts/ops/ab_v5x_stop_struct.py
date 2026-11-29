@@ -87,6 +87,10 @@ def _stats(trades: list[dict]) -> dict:
     rs = [float(t["r"]) for t in trades
           if t.get("r") is not None and abs(float(t["r"])) < 100]
     stops = [t for t in trades if str(t.get("reason")) == "stop"]
+    kinds: dict[str, int] = {}
+    for t in trades:
+        k = t.get("stop_kind") or "-"
+        kinds[k] = kinds.get(k, 0) + 1
     return {
         "n": len(trades),
         "net": round(net, 2),
@@ -99,6 +103,7 @@ def _stats(trades: list[dict]) -> dict:
         "avg_win": round(pos / len(wins), 2) if wins else None,
         "avg_loss": round(-neg / len(losses), 2) if losses else None,
         "n_stop": len(stops),
+        "kinds": kinds,
         "n_risk_ok": r_ok,
     }
 
@@ -136,6 +141,16 @@ def _print_row(name: str, st: dict, base: dict | None) -> None:
           f"{_fmt(st.get('n_stop')):>7}")
 
 
+def _print_kinds(name: str, st: dict) -> None:
+    k = st.get("kinds") or {}
+    if not k:
+        return
+    tot = sum(k.values()) or 1
+    part = "  ".join(f"{kk}={v}({v / tot * 100:.0f}%)"
+                     for kk, v in sorted(k.items(), key=lambda x: -x[1]))
+    print(f"    离场构成 {name}: {part}")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", default="exp")
@@ -147,6 +162,8 @@ def main() -> int:
                     help="结构回看根数，可给多个做敏感性")
     ap.add_argument("--buf", type=float, default=0.25, help="结构位外缓冲（×ATR）")
     ap.add_argument("--cap", type=float, default=4.0, help="结构止损距均价上限（×ATR）")
+    ap.add_argument("--design", default="basic", choices=["basic", "be2x2"],
+                    help="basic=仅结构止损；be2x2=结构止损 × 去掉保本 的 2×2 拆解")
     args = ap.parse_args()
 
     start = date.fromisoformat(args.start)
@@ -167,6 +184,20 @@ def main() -> int:
                 {"STOP_MODE": "struct", "STRUCT_LB": int(lb),
                  "STRUCT_BUF_ATR": float(args.buf), "STRUCT_MAX_ATR": float(args.cap)},
             ))
+        if args.design == "be2x2":
+            # 2×2：结构止损 × 去掉保本。
+            # 为什么要拆这一维：BE_R=1.0 在浮盈 1ATR 就把止损抬到入场价，初始止损
+            # 的作用窗口被压到极短，结构位几乎没有施展空间（pilot 实测 Δ净 仅 +2.2%）。
+            # 而 Q7 的原话是「只要这个位置不破，就不改变偏见」——它与「1ATR 就保本」
+            # 在逻辑上直接冲突。必须把两维拆开，否则归因不清。
+            no_be = {"BE_R": 99.0}
+            variants = [("A base", {}), ("C 去保本(对照)", dict(no_be))]
+            for lb in args.lb:
+                ov = {"STOP_MODE": "struct", "STRUCT_LB": int(lb),
+                      "STRUCT_BUF_ATR": float(args.buf),
+                      "STRUCT_MAX_ATR": float(args.cap)}
+                variants.append((f"B struct lb={lb}", dict(ov)))
+                variants.append((f"D struct+去保本 lb={lb}", {**ov, **no_be}))
 
         print()
         print(f"{'变体':<22}{'笔数':>7}{'净收益':>13}{'Δ净':>9}{'胜率':>8}"
@@ -182,6 +213,10 @@ def main() -> int:
             if base_st is None:
                 base_st = st
             _print_row(name, st, base_st)
+
+        print()
+        for name, st in out.items():
+            _print_kinds(name, st)
 
         print()
         if base_st and base_st.get("per_symbol"):
