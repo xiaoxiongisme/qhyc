@@ -6,7 +6,8 @@
 * macd_cross     : DIF 上穿 DEA 且 EMA21>EMA60（空头镜像）；
 * 两族均要求日线方向一致（daily_dir，已由 indicators 做 t-1 门）；
 * 事件化：只在条件**首次出现**的那根 bar 记候选，连续状态不重复入场；
-* hist_atr = sd*hist/ATR > 0.10（sd=+1 多 / -1 空）；白盘 9–15。
+* hist_atr = sd*hist/ATR > 0.10（sd=+1 多 / -1 空）；白盘 [9,15) 半开区间
+  （CL-20261129-09：bar 是收盘标签，15:00 那根属当日最后一根，不入场）。
 """
 from __future__ import annotations
 
@@ -148,7 +149,15 @@ def scan_signals(ctx: pd.DataFrame, cfg: dict[str, Any] | None = None) -> list[S
     atr = ctx["atr"].to_numpy(float)
     hours = pd.to_datetime(ctx["dt"]).dt.hour.to_numpy()
     lo, hi = p["session"]
-    white = (hours >= lo) & (hours <= hi)
+    # CL-20261129-09 · 半开区间 [lo, hi)：bar_5m 的 bucket 是**收盘标签**
+    # （日盘首根 09:05、末根 15:00，实测无 09:00 桶），所以 hour==15 就是
+    # 14:55–15:00 那根当日最后 bar。它的 next_open 落到夜盘 21:05（或节后首根），
+    # 等于把「白盘 9–15」策略偷偷变成跨夜入场：
+    #   · 实测 15:00 信号 40 笔合计 −1,919 元（W_TREND|NO|EVX 全样本）；
+    #   · 排除后入场延迟>10min 的笔数 81 → 59（剩下的都是午休 11:30 跨 13:35，
+    #     那是同交易日内的真实可成交价，实测净贡献 +8,861，保留）。
+    # 原写法 ``hours <= hi`` 是闭区间，属口径错误（CL-20261129-09 修正）。
+    white = (hours >= lo) & (hours < hi)
     valid = np.isfinite(atr) & (atr > 0) & white
     le_ev = le_any & ~np.r_[False, le_any[:-1]]
     se_ev = se_any & ~np.r_[False, se_any[:-1]]

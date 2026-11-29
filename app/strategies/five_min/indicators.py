@@ -17,13 +17,17 @@ import pandas as pd
 
 DEFAULT_CFG: dict[str, Any] = {
     "ema_fast": 21, "ema_slow": 60,
-    # CL-20261128-01：默认（白盘两族）保持 MACD12/27；S2 预设显式用 12/26
-    # 复现研究 labeled_features 口径，互不污染。
+    # MACD 12/27/9：两族统一口径。研究侧 prod_combo_research 的
+    # attach_indicators 用的就是 12/27，S2_PRESET 亦为 12/27；
+    # 早期注释里「S2 用 12/26」是 hist_momentum 方案（CL-20261128-01）的残留，
+    # 该方案已由 CL-20261129-02 废弃，CL-20261129-09 更正注释。
     "macd_fast": 12, "macd_slow": 27, "macd_signal": 9,
     "atr_n": 14, "daily_ema_fast": 20, "daily_ema_slow": 60,
     "hist_th": 0.10, "session": (9, 15),
     "risk_r": 500.0, "sl_atr": 3.0, "tp_atr": 4.5,  # CL-20261128-01：TP 2.5R→1.5R
     "families": ("trend_pullback", "macd_cross"),
+    # CL-20261129-09 · 全池并发上限（None=不限）。白盘作业不设限，行为逐字不变。
+    "max_open": None,
     # opt-in S2 能力：默认关闭，仅 S2_PRESET 打开。
     "atr_rank_min": None,       # >0 时启用 atr_pct_rank 高波动门
     "limit_off_atr": 0.0,       # >0 时限价单挂 close-dir*off*atr（研究 off=0.3）
@@ -48,6 +52,15 @@ S2_PRESET: dict[str, Any] = {
     "trail_atr": 2.0, "be_atr": 1.0, "exit_mode": "evx",
     "limit_off_atr": 0.0, "limit_wait": 1,
     "atr_rank_min": None,
+    # CL-20261129-09 · 全池并发上限：同时在场 ≤ 10 笔。
+    # 依据（生产库只读回放 2020-01~2026-11）：无上限时峰值并发 9 笔、
+    # 峰值保证金 173,421 元；cap=10 历史零扣减（2068/2068 笔、100.0% 净利），
+    # cap=8 损失 869 元（99.6%）。故 10 是「不牺牲历史收益的最坏情形硬边界」：
+    # 单笔 R=500，10 笔同向全损 = 5,000 元 ≈ 0.83% 权益；38 品种静态保证金
+    # 29.7 万的风险敞口被压到实测 17.3 万量级。
+    # 前情：唯一既有池闸 five_min_pool_position_enabled 语义是「整池 1 笔」，
+    # 与 38 品种并行直接冲突，故长期关闭 ⇒ 此前实际无任何上界。
+    "max_open": 10,
 }
 
 # CL-20261129-02 · S2 品种门：白名单全 38 品种（888 主连）。

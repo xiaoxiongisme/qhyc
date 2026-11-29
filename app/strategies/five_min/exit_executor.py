@@ -250,6 +250,22 @@ def open_plans(session: Session) -> list[dict[str, Any]]:
     return [dict(r) for r in rows]
 
 
+def count_open_plans(session: Session, pool_id: str | None = None) -> int:
+    """CL-20261129-09 · 当前在场计划数（按池统计），供全池并发上限使用。
+
+    以 ``five_min_exit_plan.status='OPEN'`` 为在场真源：入场作业「先下单再落计划」，
+    计划关闭与平仓单同一事务提交，故它与订单账本同源且不会漏计。
+    """
+    if pool_id:
+        n = session.execute(text(
+            "SELECT count(*) FROM five_min_exit_plan "
+            "WHERE status='OPEN' AND pool_id=:p"), {"p": pool_id}).scalar()
+    else:
+        n = session.execute(text(
+            "SELECT count(*) FROM five_min_exit_plan WHERE status='OPEN'")).scalar()
+    return int(n or 0)
+
+
 def record_action(session: Session, plan_id: int, kind: str, lots: int,
                   price_ref: float, order_id: int | None, state: str,
                   note: str = "") -> None:
