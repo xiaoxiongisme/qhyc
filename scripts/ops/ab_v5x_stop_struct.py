@@ -10,6 +10,11 @@
 ``bar_60m_ba`` / ``gate_lag=1`` / ``regime_mode=strict`` / ``fill_mode=next_open``
 + 1tick 滑点 + 0.5ATR 跳空拒绝。三道上下文门全开。
 
+CL-20261130-01：本脚本已接入 ``app.research.ab_framework`` 的**四关框架**。
+跑完会额外产出 bundle（metrics/gates/report/manifest），四关缺一不可；
+结论必须以 bundle 的 ``verdict`` 为准，不能只看屏幕上某一列 Δ。
+手工触发，不注册调度：``python scripts/ops/ab_v5x_stop_struct.py --tag full``。
+
 ⚠ ``STOP_MODE`` 默认 ``'atr'``，即本脚本不改动任何生产行为；结构模式只在
 ``overrides`` 里显式打开。守卫 ``V5X-STOP-MODE-DEFAULT-ATR`` 钉住这一点。
 
@@ -27,13 +32,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
+
+from sqlalchemy import text
 
 from app.backtest.v5x_backtest import V5XBacktestParams, run_v5x_backtest
 from app.core.db import session_scope
 from app.data.tradable_scope import load_tradable_pool
+from app.research.ab_framework import (
+    REQUIRED_GATES,
+    VariantRun,
+    evaluate,
+    summarize_trades,
+    write_bundle,
+)
 
 OUT_DIR = Path("/app/output/ab")
 
@@ -51,61 +67,8 @@ def _live_like(overrides: dict | None = None) -> V5XBacktestParams:
 
 
 def _stats(trades: list[dict]) -> dict:
-    """净收益 / 胜率 / 盈亏比 / 最大回撤 / 每单位风险收益。"""
-    if not trades:
-        return {"n": 0}
-    net = sum(float(t["net"]) for t in trades)
-    wins = [t for t in trades if float(t["net"]) > 0]
-    losses = [t for t in trades if float(t["net"]) <= 0]
-    pos = sum(float(t["net"]) for t in wins)
-    neg = -sum(float(t["net"]) for t in losses)
-
-    eq = 0.0
-    peak = 0.0
-    dd = 0.0
-    for t in sorted(trades, key=lambda x: str(x.get("xdt"))):
-        eq += float(t["net"])
-        peak = max(peak, eq)
-        dd = max(dd, peak - eq)
-
-    # 每笔实际风险额 = lots × (r0×mult)；由 r = net/(r0×mult) 反解：
-    # r0×mult = net/r → risk = lots × net/r。这样不必给 trades 加乘数字段。
-    risk = 0.0
-    r_ok = 0
-    for t in trades:
-        r = t.get("r")
-        n = float(t["net"])
-        lots = float(t.get("lots") or 1.0)
-        try:
-            if r is None or abs(float(r)) < 1e-9 or abs(n) < 1e-9:
-                continue
-            risk += lots * abs(n / float(r))
-            r_ok += 1
-        except (TypeError, ValueError):
-            continue
-
-    rs = [float(t["r"]) for t in trades
-          if t.get("r") is not None and abs(float(t["r"])) < 100]
-    stops = [t for t in trades if str(t.get("reason")) == "stop"]
-    kinds: dict[str, int] = {}
-    for t in trades:
-        k = t.get("stop_kind") or "-"
-        kinds[k] = kinds.get(k, 0) + 1
-    return {
-        "n": len(trades),
-        "net": round(net, 2),
-        "win": round(len(wins) / len(trades), 4),
-        "pf": round(pos / neg, 4) if neg > 0 else None,
-        "dd": round(dd, 2),
-        "risk": round(risk, 2),
-        "net_per_risk": round(net / risk, 4) if risk > 0 else None,
-        "avg_r": round(sum(rs) / len(rs), 4) if rs else None,
-        "avg_win": round(pos / len(wins), 2) if wins else None,
-        "avg_loss": round(-neg / len(losses), 2) if losses else None,
-        "n_stop": len(stops),
-        "kinds": kinds,
-        "n_risk_ok": r_ok,
-    }
+    """逐笔统计统一走 A/B 框架，避免脚本与框架两套口径漂移。"""
+    return dict(summarize_trades(trades))
 
 
 def run_one(session, symbols, start: date, end: date, overrides: dict) -> dict:
@@ -119,6 +82,45 @@ def run_one(session, symbols, start: date, end: date, overrides: dict) -> dict:
     st["fill_stats"] = res.get("fill_stats") or {}
     st["overrides"] = overrides
     return st
+
+
+def _data_version(session, end: date, source: str = "bar_60m_ba") -> dict:
+    """数据版本。没有它就不能和历史锚点对拍（数据层演进会静默改数字）。"""
+    root = Path(__file__).resolve().parents[2]
+    sha = os.getenv("QHYC_GIT_SHA", "")
+    # 容器里没有 git 命令，也没有 .git；部署标记是唯一可信的运行态 sha。
+    if not sha:
+        for cand in (Path("/Docker/qhyc/.deployed_sha"),
+                     root / ".deployed_sha", Path("/app/.deployed_sha")):
+            if cand.exists():
+                try:
+                    lines = cand.read_text(encoding="utf-8").splitlines()
+                    if lines:
+                        sha = lines[0].split()[0]
+                        break
+                except OSError:
+                    pass
+    if not sha:
+        try:
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(root),
+                                 capture_output=True, text=True,
+                                 timeout=5).stdout.strip()
+        except Exception:                                   # noqa: BLE001
+            sha = ""
+    try:
+        asof = session.execute(
+            text("SELECT max(bucket) FROM l2_adj.bar_60m_ba WHERE bucket <= :end"),
+            {"end": end},
+        ).scalar()
+    except Exception:                                       # noqa: BLE001
+        asof = None
+    return {
+        "git_sha": sha or "unknown",
+        "data_asof": str(asof) if asof is not None else "",
+        "source": source,
+        "generated_by": "ab_v5x_stop_struct.py",
+        "generated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
 
 
 def _fmt(v, nd=2) -> str:
@@ -172,10 +174,15 @@ def main() -> int:
                     help="sweep 用：保本触发阈值（×ATR，>=50 视为关闭）")
     ap.add_argument("--show-yearly", action="store_true",
                     help="打印分年净收益（改策略前必看：防 2022 单年依赖）")
+    ap.add_argument("--out-dir", default=str(OUT_DIR), help="结果输出目录")
+    ap.add_argument("--tuned-param", default="",
+                    help="本次扫描的单一参数；basic/be2x2 默认 STRUCT_LB，sweep 默认 BE_R")
     args = ap.parse_args()
 
     start = date.fromisoformat(args.start)
     end = date.fromisoformat(args.end)
+    out_dir = Path(args.out_dir)
+    tuned = args.tuned_param or ("BE_R" if args.design == "sweep" else "STRUCT_LB")
 
     with session_scope() as s:
         pool = sorted(load_tradable_pool(s))
@@ -261,23 +268,50 @@ def main() -> int:
                 print(f"{name}: 分品种改善 {better}/{len(common)}"
                       f"（净收益 {_fmt(st.get('net'))} vs 基线 {_fmt(base_st.get('net'))}）")
 
-        OUT_DIR.mkdir(parents=True, exist_ok=True)
-        path = OUT_DIR / f"v5x_stop_struct_{args.tag}.json"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        path = out_dir / f"v5x_stop_struct_{args.tag}.json"
         path.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=str),
                         encoding="utf-8")
         print(f"\n结果已写 {path}")
 
-        # 结论提示（不自动下判断，只把阈值摆出来）
-        b = base_st or {}
-        for name, st in out.items():
-            if name.startswith("base"):
-                continue
-            dn = st.get("net", 0) - b.get("net", 0)
-            dpr = (st.get("net_per_risk") or 0) - (b.get("net_per_risk") or 0)
-            dd_better = (st.get("dd") or 0) <= (b.get("dd") or 0) * 1.0
-            print(f"[判据] {name}: Δ净={_fmt(dn)} Δ收益/风险={dpr:+.3f} "
-                  f"回撤{'不劣于' if dd_better else '劣于'}基线 "
-                  f"→ {'值得深挖' if (dn > 0 and dpr > 0) else '不成立'}")
+        # —— CL-20261130-01：统一走 A/B 四关框架，结论只认 bundle.verdict ——
+        params_by_name = dict(variants)
+        base_name = variants[0][0]
+
+        def _run(name: str) -> VariantRun:
+            st = out[name]
+            return VariantRun(
+                name=name,
+                params=dict(params_by_name[name]),
+                stats=dict(st),
+                per_symbol={k: float(v) for k, v in (st.get("per_symbol") or {}).items()
+                            if v is not None},
+                yearly=dict(st.get("yearly") or {}),
+            )
+
+        notes = [f"design={args.design}", f"tuned_param={tuned}"]
+        if args.symbols > 0:
+            notes.append(f"pilot={args.symbols}品种（不满足全池关，仅用于跑通流程）")
+        report = evaluate(
+            study=f"v5x_stop_struct_{args.tag}",
+            window={"start": args.start, "end": args.end,
+                    "pool": str(len(symbols))},
+            data_version=_data_version(s, end),
+            baseline=_run(base_name),
+            candidates=[_run(n) for n in out if n != base_name],
+            tuned_param=tuned,
+            pool_size=len(symbols),
+            notes=notes,
+        )
+        bundle = write_bundle(report, out_dir / "bundles" / args.tag)
+        print("\n四关判据（详见 report.md）：")
+        for name, row in report.gates.items():
+            marks = " ".join(f"{k}={row[k].status}" for k in REQUIRED_GATES)
+            print(f"  {name:<22} {marks}")
+        print(f"\n[结论] {report.verdict} → {bundle}")
+        if report.verdict != "PASS":
+            print("  不得据此改生产口径；复核命令："
+                  "python -m app.research.ab_framework verify --bundle <bundle>")
     return 0
 
 
