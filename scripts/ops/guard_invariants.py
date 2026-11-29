@@ -1426,37 +1426,59 @@ def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     for tid, ex, target, sched in rows:
         if ex == "crontab" and len((sched or "").split()) != 5:
             bad.append(f"{tid} executor=crontab 但 schedule={sched!r}（拿不到真实节奏）")
-        hits = re.findall(r"[\w./\\-]+\.(?:py|sh)", target or "")
-        if not hits:
-            bad.append(f"{tid} target 无法定位脚本：{target or '（空）'}")
+        tgt = (target or "").strip()
+        if not tgt:
+            bad.append(f"{tid} target 为空（查不到真实入口）")
             continue
-        for frag in hits:
-            p = _resolve_repo_path(root, frag)
-            if p.is_absolute() and root not in p.parents:
-                skipped += 1          # 宿主运维资产（/opt/qhyc-ops、/home/ubuntu）
+        # 三套历史写法都要认：`path.py::func`、`a.b.module:func`（点号模块 +
+        # 单冒号，five_min_* 三条就是这么写的）、命令串里的 `scripts/xx.py`。
+        frag, fn = "", ""
+        if "::" in tgt:
+            frag, fn = tgt.split("::", 1)
+            fn = fn.split("(")[0].strip()
+            frag = frag.strip()
+        elif re.match(r"^[\w.]+\.py:[A-Za-z_]\w*", tgt):
+            mod, fn = tgt.split(":", 1)
+            fn = fn.split("(")[0].strip()
+            frag = mod
+        elif re.match(r"^[\w.]+:[A-Za-z_]\w*$", tgt):
+            mod, fn = tgt.split(":", 1)
+            frag = mod.replace(".", "/") + ".py"
+        else:
+            hits = re.findall(r"[\w./\\-]+\.(?:py|sh)", tgt)
+            if hits:
+                frag = hits[0]
+            else:
+                # 形如 /Docker/qhyc_archive/nontradable 的**输出目录**不是脚本，
+                # 不能当失真报（真实入口在 meta/nearby 字段里另行固定）。
+                if tgt.startswith("/") or "/" in tgt:
+                    skipped += 1
+                else:
+                    bad.append(f"{tid} target 无法定位脚本：{tgt}")
                 continue
-            if not p.is_file():
-                bad.append(f"{tid} target 指向不存在的文件 {frag}")
-                continue
-            checked += 1
-            # file.py::func(...) → 静态确认函数存在（不执行、不 import）
-            if "::" in target:
-                fn = target.split("::", 1)[1].split("(")[0].strip()
-                if fn.isidentifier() and p.suffix == ".py":
-                    try:
-                        tree = ast.parse(p.read_text(encoding="utf-8",
-                                                     errors="ignore"))
-                        names = {n.name for n in ast.walk(tree)
-                                 if isinstance(n, (ast.FunctionDef,
-                                                   ast.AsyncFunctionDef))}
-                        names |= {t.id for n in ast.walk(tree)
-                                  if isinstance(n, ast.Assign)
-                                  for t in n.targets if isinstance(t, ast.Name)}
-                        if fn not in names:
-                            bad.append(f"{tid} target 函数 {fn} 在 {frag} 中不存在")
-                    except SyntaxError:
-                        bad.append(f"{tid} target 文件语法错误 {frag}")
-    obs.append(f"target 校验 {checked} 条/宿主侧跳过 {skipped}")
+
+        p = _resolve_repo_path(root, frag.strip())
+        if p.is_absolute() and root not in p.parents:
+            skipped += 1              # 宿主运维资产（/opt/qhyc-ops、/home/ubuntu）
+            continue
+        if not p.is_file():
+            bad.append(f"{tid} target 指向不存在的文件 {frag}")
+            continue
+        checked += 1
+        # 静态确认函数/常量存在（不执行、不 import）
+        if fn and fn.isidentifier() and p.suffix == ".py":
+            try:
+                tree = ast.parse(p.read_text(encoding="utf-8", errors="ignore"))
+                names = {n.name for n in ast.walk(tree)
+                         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+                names |= {t.id for n in ast.walk(tree)
+                          if isinstance(n, ast.Assign)
+                          for t in n.targets if isinstance(t, ast.Name)}
+                if fn not in names:
+                    bad.append(f"{tid} target 符号 {fn} 在 {frag} 中不存在")
+            except SyntaxError:
+                bad.append(f"{tid} target 文件语法错误 {frag}")
+    obs.append(f"target 校验 {checked} 条/跳过 {skipped}（仓外资产或输出目录）")
 
     return (not bad), label, " ".join(obs), (
         "" if not bad else "；".join(bad)
@@ -6942,6 +6964,11 @@ def _c_task_status_source(c: Ctx) -> tuple[bool, str, str, str]:
         "tsdb_job_1003", "tsdb_job_1", "tsdb_job_3", "tsdb_job_1000",
         "tsdb_job_1001", "tsdb_job_1002", "tsdb_job_1004",
         "tsdb_job_1005", "tsdb_job_1007",
+        # CL-20261129-13：补齐 1008-1013 六条压缩策略——它们与 1000-1007 完全同类
+        # （TSDB 后台 worker，从不写 ops.scheduled_task_run，状态只能取自
+        # job_stats）。此前漏登记连 status_source 都没有，等于"跑着但看不见"。
+        "tsdb_job_1008", "tsdb_job_1009", "tsdb_job_1010",
+        "tsdb_job_1011", "tsdb_job_1012", "tsdb_job_1013",
     }
     try:
         rows = c.rows("""
