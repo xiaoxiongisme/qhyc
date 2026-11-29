@@ -38,6 +38,9 @@ EXPECTED_KEYS = {
     "5M-S2-SCAN-WIRED",
     # CL-20261129-09：离场作业 5 分钟轮询（原 :05/:35 恒早于采集，延迟≈30min）
     "5M-EXIT-POLL-CADENCE",
+    # CL-20261129-16：四段推送真接线 + 数据/决策同频
+    "5M-PUSH-WIRED",
+    "5M-DATA-CADENCE",
 }
 
 

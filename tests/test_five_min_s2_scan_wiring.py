@@ -33,7 +33,9 @@ def test_s2_job_is_switch_gated_off_by_default():
 
 def test_s2_job_passes_exact_s2_caliber():
     src = _fn_src("_five_min_s2_scan_job")
-    assert "scan_once(s, S2_SYMBOLS, cfg=S2_PRESET, pool_id=\"5m-s2-sim\")" in src
+    # CL-20261129-16：调用新增 watch_out 后跨两行，分两段断言（口径不变）
+    assert "scan_once(s, S2_SYMBOLS, cfg=S2_PRESET" in src
+    assert 'pool_id="5m-s2-sim"' in src
     assert "from app.strategies.five_min.indicators import S2_PRESET, S2_SYMBOLS" in src
 
 

@@ -119,6 +119,10 @@ def build_job_registry() -> list[JobSpec]:
         JobSpec("five_min_s2_scan", "five_min_s2_scan", "sim", _GAP_DAILY, True, False),
         # CL-20261124-06：5m 离场扫描，开关默认 off，注册 ≠ 会平仓。
         JobSpec("five_min_exit_scan", "five_min_exit_scan", "exit", _GAP_DAILY, True, False),
+        # CL-20261129-16：S2 两段固定时点推送（08:45 盘前清单 / 14:45 收盘前小结）。
+        # 总开关 five_min_s2_push_enabled 默认 off；作业常驻注册表但整轮 return。
+        JobSpec("five_min_s2_brief", "five_min_s2_brief", "brief", _GAP_DAILY, True, False),
+        JobSpec("five_min_s2_eod", "five_min_s2_eod", "eod", _GAP_DAILY, True, False),
         JobSpec("hourly_collect", "hourly_collect", "collect", _GAP_DAILY, hourly_on, False),
         JobSpec("minute_and_bars", "minute_and_bars", "pipeline", _GAP_DAILY, True, False),
         JobSpec("back_adjusted_rebuild", "back_adjusted", "rebuild", _GAP_DAILY, True, False),

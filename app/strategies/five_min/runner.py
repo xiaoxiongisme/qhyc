@@ -108,8 +108,14 @@ def scan_once(
     max_age_min: int | None = 90,
     lookback_bars: int = 1200,
     meta: dict[str, dict[str, Any]] | None = None,
+    watch_out: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """产出意图列表；每个意图含离场计划与 R500 手数，status ∈ READY/BLOCKED。"""
+    """产出意图列表；每个意图含离场计划与 R500 手数，status ∈ READY/BLOCKED。
+
+    ``watch_out``（CL-20261129-16）：传入列表时，顺带把每个品种的「条件态」
+    （方向候选 / 距触发线多少 ATR / 形态）追加进去，供盘中接近预警复用**同一份**
+    已加载的指标，避免为推送再跑一遍 38 品种取数。传 None 时行为与本改动前逐字一致。
+    """
     from app.data import barstore
     from app.strategies.five_min.pool_position import PoolPositionGuard
 
@@ -141,6 +147,8 @@ def scan_once(
         meta = load_contract_meta(session, syms)
     guard = PoolPositionGuard() if pool_id else None
     out: list[dict[str, Any]] = []
+    if watch_out is not None:
+        from app.strategies.five_min.brief import watch_row
     for sym in syms:
         m = meta.get(sym)
         if not m or not m.get("mult") or not m.get("tick"):
@@ -153,6 +161,12 @@ def scan_once(
         if "ts" in daily:
             daily = daily.rename(columns={"ts": "dt"})
         ctx = attach_indicators(bars, daily, p)
+        if watch_out is not None:
+            # CL-20261129-16：条件态与盘前清单同源（brief.watch_row），
+            # 只复用已算好的 ctx，不额外取数。
+            w = watch_row(sym, ctx, float(m["mult"]), p)
+            if w is not None:
+                watch_out.append(w)
         sigs = scan_signals(ctx, p)
         if not sigs:
             continue
