@@ -256,3 +256,30 @@ def test_scheduler_declares_every5_and_index_gate():
     assert 'CronTrigger(minute="*/5"' in src
     assert "minute % 30 == 0" in src
     assert "watch_out=watch" in src
+
+
+def test_workday_cron_in_db_must_be_0_4_not_1_5():
+    """apscheduler 的 from_crontab：0=周一…6=周日。写 1-5 是「周二~周六」，
+    每个周一整天不触发且无任何报错（与 CL-20261109-21 的 inventory 事故同型）。"""
+    from datetime import timezone
+
+    from apscheduler.triggers.cron import CronTrigger
+
+    tz = timezone(timedelta(hours=8))
+
+    def weekdays(expr):
+        t = CronTrigger.from_crontab(expr, timezone=tz)
+        cur = datetime(2026, 11, 30, 0, 0, tzinfo=tz)      # 周一
+        out = set()
+        for _ in range(12):
+            cur = t.get_next_fire_time(None, cur)
+            out.add(cur.weekday())
+            cur = cur + timedelta(minutes=1)
+        return out
+
+    assert weekdays("45 8 * * 1-5") == {1, 2, 3, 4, 5}     # 周二~周六（错）
+    assert weekdays("45 8 * * 0-4") == {0, 1, 2, 3, 4}     # 周一~周五（对）
+
+    from scripts.ops import guard_invariants as gi
+    assert gi.EXPECTED_CRON_DOW["five_min_s2_brief"] == "mon-fri"
+    assert gi.EXPECTED_CRON_DOW["five_min_s2_eod"] == "mon-fri"
