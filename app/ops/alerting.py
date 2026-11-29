@@ -32,6 +32,14 @@ from app.core.logging import logger
 
 CST = timezone(timedelta(hours=8))
 
+#: CL-20261129-08：池化门控模型方向准确率漂移监控参数。
+#: 只做告警、不自动切换交易行为（作为交易开关未过成本闸门，见 CL-20261129-05）。
+GATE_DRIFT_MODEL = "xgb_pool"
+GATE_DRIFT_MIN_ACC = 0.50        # 随机水平线；低于即"不如抛硬币"
+GATE_DRIFT_MIN_SAMPLES = 200     # 样本不足不下结论
+GATE_DRIFT_MAX_RUNS = 4          # 只看最近 4 次周更 run
+GATE_DRIFT_STALE_DAYS = 21       # 最新 run 超期则不判定（交给作业心跳去报）
+
 # 冷却：同一告警键在窗口内只推送一次，避免刷屏
 _LAST_SENT: dict[str, float] = {}
 
@@ -1205,6 +1213,115 @@ def _render_digest(findings: list[dict]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def _check_gate_model_drift(session, cfg: AlertConfig) -> list[dict]:
+    """池化门控模型方向准确率持续低于随机水平（CL-20261129-08）。
+
+    背景：``xgb_pool`` 在 config 中以 ``0.0`` 权重仅注册、不投票（CL-20261129-06
+    修复了 DB 月更把它静默提权的问题）。CL-20261129-04/05 的归因显示，该模型在
+    2025 年方向校准失效（corr(p_up, up) 由 +0.0104 转 -0.0059），滚动命中率跌破
+    50% 是可提前观测的先兆；但把它当交易开关未过成本闸门（2bp 净 edge 由
+    +0.0065 转 -0.0017）。因此**只做监控告警，不自动切换交易行为**。
+
+    数据源：``backtest_result``（周更回测已按品种落 ``by_state.recent60_dir_acc``），
+    零新增算力、零生产表变更；不读大表、不做全表聚合。
+
+    判据（任一不满足即静默，避免噪声）：
+      * 最近一次 run 距今 ≤ ``GATE_DRIFT_STALE_DAYS``（陈旧数据不判定）；
+      * 最近一次加权准确率 < 50%；
+      * 最近 3 次 run 中至少 2 次 < 50%（"持续"而非单周抖动）；
+      * 样本合计 ≥ ``GATE_DRIFT_MIN_SAMPLES``（小样本不下结论）。
+    """
+    model = GATE_DRIFT_MODEL
+    try:
+        rows = session.execute(
+            text(
+                """
+                SELECT run_id, symbol, sample_n, dir_acc,
+                       (by_state ->> 'recent60_dir_acc') AS recent60,
+                       created_at
+                FROM public.backtest_result
+                WHERE model = :model
+                  AND run_id IN (
+                      SELECT run_id FROM public.backtest_result
+                      WHERE model = :model
+                      GROUP BY run_id
+                      ORDER BY max(created_at) DESC
+                      LIMIT :n_runs
+                  )
+                """
+            ),
+            {"model": model, "n_runs": GATE_DRIFT_MAX_RUNS},
+        ).all()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug(f"[alert] 门控漂移检查跳过（查询失败）: {exc}")
+        return []
+
+    if not rows:
+        return []
+
+    # 按 run 聚合加权准确率（acc 优先 recent60，回落整窗 dir_acc）
+    per_run: dict[str, dict] = {}
+    for run_id, _symbol, sample_n, dir_acc, recent60, created_at in rows:
+        acc = recent60 if recent60 is not None else dir_acc
+        if acc is None:
+            continue
+        n = int(sample_n or 0)
+        if n <= 0:
+            continue
+        agg = per_run.setdefault(run_id, {"num": 0.0, "den": 0, "ts": created_at})
+        agg["num"] += float(acc) * n
+        agg["den"] += n
+        if created_at is not None and (agg["ts"] is None or created_at > agg["ts"]):
+            agg["ts"] = created_at
+
+    series = [
+        (rid, agg["num"] / agg["den"], agg["den"], agg["ts"])
+        for rid, agg in per_run.items()
+        if agg["den"] > 0
+    ]
+    series.sort(key=lambda x: (x[3] or datetime.min.replace(tzinfo=CST)), reverse=True)
+    if not series:
+        return []
+
+    latest_run, latest_acc, latest_n, latest_ts = series[0]
+    if latest_ts is not None:
+        age_days = (datetime.now(CST) - latest_ts.astimezone(CST)).total_seconds() / 86400.0
+        if age_days > GATE_DRIFT_STALE_DAYS:
+            return []  # 回测已停更，问题归 _check_job_heartbeat 管，不重复报警
+
+    total_n = sum(n for _, _, n, _ in series)
+    window = series[:3]
+    bad_runs = sum(1 for _, acc, _, _ in window if acc < GATE_DRIFT_MIN_ACC)
+
+    if latest_acc >= GATE_DRIFT_MIN_ACC:
+        return []
+    if bad_runs < max(2, min(2, len(window))):
+        return []
+    if total_n < GATE_DRIFT_MIN_SAMPLES:
+        return []
+
+    return [
+        {
+            "key": "gate_drift",
+            "level": "WARN",
+            "msg": (
+                "池化模型 {0} 方向准确率持续偏低：最新 {1:.4f}（run {2}），"
+                "近 {3} 次 run 中 {4} 次 < {5:.2f}，合计样本 {6}。"
+                "该模型当前权重应保持 0（不投票）；请复核是否发生 regime 切换，"
+                "详见 CL-20261129-04/05。"
+            ).format(
+                model,
+                latest_acc,
+                latest_run,
+                len(window),
+                bad_runs,
+                GATE_DRIFT_MIN_ACC,
+                total_n,
+            ),
+        }
+    ]
+
+
 def check_all(session=None, cfg: AlertConfig | None = None) -> dict:
     """跑一遍全部检查，返回 findings / alerts / summary。"""
     cfg = cfg or alert_config_from_env()
@@ -1232,6 +1349,8 @@ def check_all(session=None, cfg: AlertConfig | None = None) -> dict:
         # CL-20261112-06 P1：备用通道单点与备份容量炸弹，从无声改为可告警。
         findings += _check_push_fallback(session, cfg)
         findings += _check_backup_capacity(session, cfg)
+        # CL-20261129-08：池化门控模型方向准确率漂移（监控告警，不干预交易）
+        findings += _check_gate_model_drift(session, cfg)
     finally:
         if owns:
             try:

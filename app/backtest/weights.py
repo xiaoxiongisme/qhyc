@@ -4,17 +4,34 @@
 - 更新公式：w = clip((acc − 0.5) × 8 + 0.3, 0.1, 2.0)
   （acc=0.51 → 0.38、0.52 → 0.46、0.53 → 0.54；随机水平附近几乎无票权）
 - 来源：backtest_result 最新 run 的 by_state.recent60_dir_acc
-- engine 权重优先级：model_weights 表 → config.predict.weights 回落
+- 权重优先级：model_weights 表 → config.predict.weights 回落，
+  **但 config 显式 <=0 具否决权**（CL-20261129-06，DB 不得提权研究者模型）
 """
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.logging import logger
 from app.models import BacktestResult, ModelWeight
+
+
+def vetoed_models() -> set[str]:
+    """config 中显式声明 <=0 权重的模型（CL-20261129-06）。
+
+    语义：``weights: {xgb_pool: 0.0}`` 是"仅注册、不参与投票"的**否决声明**，
+    不是"待月更填入初值"。因此：
+      * 月更不得为这些模型回写权重（否则 config 声明被静默推翻）；
+      * 若表内已存在历史脏值，一并清除（engine 侧另有 veto 兜底）。
+    """
+    try:
+        w = get_settings().yaml.predict.weights or {}
+        return {str(k) for k, v in w.items() if v is not None and float(v) <= 0.0}
+    except Exception as e:  # 配置不可读时退回空集，不阻断月更
+        logger.debug(f"[weights] vetoed_models 读取失败（跳过否决）: {e}")
+        return set()
 
 
 def update_model_weights(session: Session, run_id: str | None = None) -> dict:
@@ -89,7 +106,20 @@ def update_model_weights(session: Session, run_id: str | None = None) -> dict:
         by_model.setdefault(r.model, []).append((float(acc), int(r.sample_n)))
 
     updated = 0
+    vetoed = vetoed_models()
+    purged = 0
+    if vetoed:
+        # CL-20261129-06：清除历史脏值（实测 xgb_pool 曾被写成 0.2333 并参与投票）
+        res = session.execute(
+            delete(ModelWeight).where(ModelWeight.model.in_(sorted(vetoed)))
+        )
+        purged = int(res.rowcount or 0)
+        if purged:
+            logger.info(f"[weights] 清除 config 否决模型的历史权重行: {purged} ({sorted(vetoed)})")
     for model, lst in by_model.items():
+        if model in vetoed:
+            skipped += 1
+            continue
         total_n = sum(n for _, n in lst)
         acc_agg = sum(a * n for a, n in lst) / total_n if total_n else 0.0
         # P1-1 LSTM 冻结：M4.1 泄漏根治后默认解除（null）；配置数值则冻结
@@ -125,8 +155,8 @@ def update_model_weights(session: Session, run_id: str | None = None) -> dict:
         session.execute(stmt)
         updated += 1
     session.commit()
-    logger.info(f"[weights] model_weights updated {updated} (skipped {skipped}) from run {run_id}")
-    return {"updated": updated, "skipped": skipped, "run_id": run_id, "symbols_in_run": cnt}
+    logger.info(f"[weights] model_weights updated {updated} (skipped {skipped}, purged {purged}) from run {run_id}")
+    return {"updated": updated, "skipped": skipped, "purged": purged, "run_id": run_id, "symbols_in_run": cnt}
 
 
 def get_model_weights(session: Session) -> dict[str, float] | None:

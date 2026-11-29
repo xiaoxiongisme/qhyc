@@ -97,13 +97,16 @@ def backtest_symbol(
             return {"symbol": symbol, "skipped": "already in run (resume)"}
 
     # P2 权重来源统一：与线上一致（model_weights 表优先，回落 config）
+    # CL-20261129-06：合并规则与 engine 同源（config <=0 具否决权），否则回测会把
+    # 线上不投票的模型算进来，破坏"回测实盘同源"
     weights = dict(cfg.weights)
     try:
         from app.backtest.weights import get_model_weights
+        from app.engine.service import merge_model_weights
 
         db_w = get_model_weights(session)
         if db_w:
-            weights.update(db_w)
+            weights = merge_model_weights(weights, db_w)
     except Exception as e:
         logger.debug(f"[backtest] DB 权重读取失败（回落 config）: {e}")
 
