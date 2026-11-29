@@ -41,8 +41,12 @@ from app.core.logging import logger
 
 _ENDPOINT = "https://www.pushplus.plus/send"
 
-#: spool 目录。容器内工作目录是 /app，故默认 /app/runtime/push_spool。
-SPOOL_DIR = Path(os.getenv("PUSH_SPOOL_DIR", "runtime/push_spool"))
+#: 仓库根（容器内 /app）。**必须用绝对路径**：``send_notify`` 在调度器
+#: 子进程、API 请求、运维脚本三种上下文都会被调用，cwd 不保证一致——
+#: 用相对路径会让 spool 落到不同目录，重放作业扫不到，"降级"变成"分头丢弃"。
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+#: spool 目录（宿主持久化挂载：/app/runtime → share/runtime，重启不丢）。
+SPOOL_DIR = Path(os.getenv("PUSH_SPOOL_DIR") or (_REPO_ROOT / "runtime" / "push_spool"))
 #: 积压上限：超过则丢弃最旧（防止磁盘被无界写满，但会在日志里明确记数）。
 SPOOL_MAX_PENDING = int(os.getenv("PUSH_SPOOL_MAX_PENDING", "500"))
 #: 单条最长保留时长；超期移入 dead/ 留证，不再重放。
