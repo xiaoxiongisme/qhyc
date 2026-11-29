@@ -205,6 +205,9 @@ class PooledClassifierModel(BaseModel):
             ret_low=meta["fwd_lo"],        # 经验 |收益| 分位区间（符号无关）
             ret_high=meta["fwd_hi"],
             signaled=True,
+            # CL-20261129-10：原始 P(up)。``prob`` 被钳在 [0.5, 0.999]，
+            # 由它反推 down 方向会丢精度，影子预测表用这个原值。
+            p_up=p_up,
         )
 
 

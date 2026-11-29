@@ -38,7 +38,14 @@ GATE_DRIFT_MODEL = "xgb_pool"
 GATE_DRIFT_MIN_ACC = 0.50        # 随机水平线；低于即"不如抛硬币"
 GATE_DRIFT_MIN_SAMPLES = 200     # 样本不足不下结论
 GATE_DRIFT_MAX_RUNS = 4          # 只看最近 4 次周更 run
-GATE_DRIFT_STALE_DAYS = 21       # 最新 run 超期则不判定（交给作业心跳去报）
+GATE_DRIFT_STALE_DAYS = 21       # 最新数据超期则不判定（交给作业心跳去报）
+
+#: CL-20261129-10：日频真 OOS 源（ops.model_shadow_pred）参数。
+#: 周更源最迟滞后 7 天且衡量的是"回测窗口准确率"；日频源衡量"部署模型当时的
+#: 真实 OOS 表现"。样本不足（表刚接线）时自动回落周更源，两源口径不混用。
+GATE_DRIFT_WINDOW_DAYS = 60      # 日频滚动窗口（交易日）
+GATE_DRIFT_SUBWIN_DAYS = 20      # "持续"判据的子窗口（60 日 = 3 段）
+GATE_DRIFT_LOOKBACK_DAYS = 200   # 日频源读取回看（自然日）
 
 # 冷却：同一告警键在窗口内只推送一次，避免刷屏
 _LAST_SENT: dict[str, float] = {}
@@ -1213,8 +1220,12 @@ def _render_digest(findings: list[dict]) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
-def _check_gate_model_drift(session, cfg: AlertConfig) -> list[dict]:
-    """池化门控模型方向准确率持续低于随机水平（CL-20261129-08）。
+def _judge_gate_drift_weekly(session, cfg: AlertConfig) -> list[dict]:
+    """池化门控模型方向准确率持续低于随机水平——**周更回测源**（CL-20261129-08）。
+
+    本函数是 CL-20261129-10 之后的**次源**：日频影子表样本足够时优先用
+    :func:`_judge_gate_drift_daily`，本函数只在冷启动期（影子表刚接线、样本
+    未达 ``GATE_DRIFT_WINDOW_DAYS`` 个交易日）或影子表停更时兜底。
 
     背景：``xgb_pool`` 在 config 中以 ``0.0`` 权重仅注册、不投票（CL-20261129-06
     修复了 DB 月更把它静默提权的问题）。CL-20261129-04/05 的归因显示，该模型在
@@ -1223,7 +1234,9 @@ def _check_gate_model_drift(session, cfg: AlertConfig) -> list[dict]:
     +0.0065 转 -0.0017）。因此**只做监控告警，不自动切换交易行为**。
 
     数据源：``backtest_result``（周更回测已按品种落 ``by_state.recent60_dir_acc``），
-    零新增算力、零生产表变更；不读大表、不做全表聚合。
+    零新增算力、零生产表变更；不读大表、不做全表聚合。缺陷是**最迟滞后 7 天**，
+    且衡量的是"回测窗口内准确率"而非部署模型的真实 OOS——这正是 CL-20261129-10
+    引入日频源的原因。
 
     判据（任一不满足即静默，避免噪声）：
       * 最近一次 run 距今 ≤ ``GATE_DRIFT_STALE_DAYS``（陈旧数据不判定）；
@@ -1305,8 +1318,8 @@ def _check_gate_model_drift(session, cfg: AlertConfig) -> list[dict]:
             "key": "gate_drift",
             "level": "WARN",
             "msg": (
-                "池化模型 {0} 方向准确率持续偏低：最新 {1:.4f}（run {2}），"
-                "近 {3} 次 run 中 {4} 次 < {5:.2f}，合计样本 {6}。"
+                "池化模型 {0} 方向准确率持续偏低［源=周更回测］：最新 {1:.4f}"
+                "（run {2}），近 {3} 次 run 中 {4} 次 < {5:.2f}，合计样本 {6}。"
                 "该模型当前权重应保持 0（不投票）；请复核是否发生 regime 切换，"
                 "详见 CL-20261129-04/05。"
             ).format(
@@ -1322,8 +1335,165 @@ def _check_gate_model_drift(session, cfg: AlertConfig) -> list[dict]:
     ]
 
 
+def _gate_drift_daily_series(session, model: str) -> list[tuple]:
+    """从 ``ops.model_shadow_pred`` 取日频结算序列（CL-20261129-10）。
+
+    返回 ``[(as_of_date, n, hits), ...]``，按 as_of_date **倒序**。
+    ``n`` 只统计"收盘确有变化"的样本（涨跌持平既不算对也不算错，剔除而非记错）；
+    ``hits`` 是方向与 ``as_of_date → target_date`` 实际收盘变动一致的数量。
+
+    为什么不用 ``prediction_result``：那里只有融合后的结果，零权重模型的
+    p_up 从未落库（CL-20261129-07 起它被排除出 ``voting``）。
+
+    为什么用 ``ret_close`` 单侧 join 而不是比两侧 close：口径等价（``target_date``
+    的前一有效交易日就是 ``as_of_date``，写入点用 ``snap.last_date`` 保证有数据），
+    但实测双侧 join 在压缩 chunk 上退化为 join filter（全表扫、372ms），单侧
+    走 ``ret_close`` 是 204ms。告警巡检每 10 分钟一轮，这个差别有意义。
+    """
+    rows = session.execute(
+        text(
+            """
+            SELECT s.as_of_date,
+                   count(*) FILTER (WHERE b2.ret_close <> 0)::int AS n,
+                   sum(CASE WHEN (s.pred_dir = 'up'   AND b2.ret_close > 0)
+                              OR (s.pred_dir = 'down' AND b2.ret_close < 0)
+                            THEN 1 ELSE 0 END)
+                       FILTER (WHERE b2.ret_close <> 0)::int       AS hits
+              FROM ops.model_shadow_pred s
+              JOIN l0_raw.daily_bar b2
+                ON b2.symbol = s.symbol AND b2.trade_date = s.target_date
+             WHERE s.model = :m
+               AND s.as_of_date >= current_date - :days
+             GROUP BY s.as_of_date
+             ORDER BY s.as_of_date DESC
+            """
+        ),
+        {"m": model, "days": GATE_DRIFT_LOOKBACK_DAYS},
+    ).all()
+    return [(r[0], int(r[1] or 0), int(r[2] or 0)) for r in rows]
+
+
+def _judge_gate_drift_daily(model: str, series: list[tuple]) -> list[dict]:
+    """日频真 OOS 判据（CL-20261129-10）。
+
+    与周更源的区别不只是频率：周更源衡量"回测窗口内准确率"，本函数衡量
+    "部署权重在**当时**做出的预测、事后用真实收盘结算"——无训练集重叠、
+    无回测窗口选择，是唯一能直接回答"这个模型现在还行不行"的口径。
+
+    判据（三条同时满足才报，宁漏不误）：
+      1. 最近一个 20 日段准确率 < ``GATE_DRIFT_MIN_ACC``（当前仍在劣化）；
+      2. 60 日窗口整体准确率 < ``GATE_DRIFT_MIN_ACC``（不是短窗噪声）；
+      3. 3 个 20 日段中 ≥2 段 < 阈值（"持续"而非单段抖动）；
+      4. 窗口样本合计 ≥ ``GATE_DRIFT_MIN_SAMPLES``。
+    """
+    if len(series) < GATE_DRIFT_WINDOW_DAYS:
+        return []
+
+    latest_date = series[0][0]
+    age_days = (datetime.now(CST).date() - latest_date).days
+    if age_days > GATE_DRIFT_STALE_DAYS:
+        # 影子表停更：predict 链路本身的问题归 _check_job_heartbeat 管，不重复报警
+        return []
+
+    window = series[:GATE_DRIFT_WINDOW_DAYS]
+    n_win = sum(n for _, n, _ in window)
+    hits_win = sum(h for _, _, h in window)
+    if n_win < GATE_DRIFT_MIN_SAMPLES:
+        return []
+    acc_win = hits_win / n_win
+
+    segs = [
+        window[i:i + GATE_DRIFT_SUBWIN_DAYS]
+        for i in range(0, GATE_DRIFT_WINDOW_DAYS, GATE_DRIFT_SUBWIN_DAYS)
+    ]
+    seg_stats = []
+    for seg in segs:
+        n = sum(x[1] for x in seg)
+        h = sum(x[2] for x in seg)
+        if n > 0:
+            seg_stats.append((n, h / n))
+    if not seg_stats:
+        return []
+
+    acc_recent = seg_stats[0][1]
+    bad_segs = sum(1 for _, a in seg_stats if a < GATE_DRIFT_MIN_ACC)
+
+    if acc_recent >= GATE_DRIFT_MIN_ACC:
+        return []
+    if acc_win >= GATE_DRIFT_MIN_ACC:
+        return []
+    if bad_segs < 2:
+        return []
+
+    return [
+        {
+            "key": "gate_drift",
+            "level": "WARN",
+            "msg": (
+                "池化模型 {0} 方向准确率持续偏低［源=日频影子OOS］："
+                "近 {1} 日 {2:.4f}、最近 {3} 日 {4:.4f}，"
+                "{5} 个 {3} 日段中 {6} 段 < {7:.2f}，结算样本 {8}（截至 {9}）。"
+                "该模型权重应保持 0（不投票）；请复核是否发生 regime 切换，"
+                "详见 CL-20261129-04/05/09。"
+            ).format(
+                model,
+                GATE_DRIFT_WINDOW_DAYS,
+                acc_win,
+                GATE_DRIFT_SUBWIN_DAYS,
+                acc_recent,
+                len(seg_stats),
+                bad_segs,
+                GATE_DRIFT_MIN_ACC,
+                n_win,
+                latest_date.isoformat(),
+            ),
+        }
+    ]
+
+
+def _check_gate_model_drift(session, cfg: AlertConfig) -> list[dict]:
+    """门控模型漂移判定——双源调度（CL-20261129-08 → -09 升级）。
+
+    源选择顺序：
+      1. **日频真 OOS**（``ops.model_shadow_pred``）：样本达 60 个交易日且未超期
+         → 用它判定。这是"部署模型当时的表现"，最贴近实盘。
+      2. **周更回测**（``backtest_result``）：冷启动期或影子表停更时兜底。
+
+    两源口径在告警文案里显式标注，避免把"回测窗口准确率"和"真实 OOS"混为一谈。
+    """
+    model = GATE_DRIFT_MODEL
+
+    try:
+        daily = _gate_drift_daily_series(session, model)
+    except Exception as exc:  # noqa: BLE001 —— 影子表不可用不应阻断周更源判定
+        logger.debug(f"[alert] 影子预测序列读取失败（回落周更源）: {exc}")
+        daily = []
+
+    if len(daily) >= GATE_DRIFT_WINDOW_DAYS:
+        age_days = (datetime.now(CST).date() - daily[0][0]).days
+        if age_days <= GATE_DRIFT_STALE_DAYS:
+            findings = _judge_gate_drift_daily(model, daily)
+            logger.info(
+                f"[alert] 门控漂移用日频源判定：{len(daily)} 个交易日，"
+                f"最新 {daily[0][0]}，findings={len(findings)}"
+            )
+            return findings
+        logger.info(
+            f"[alert] 影子预测最新 {daily[0][0]} 已超 {GATE_DRIFT_STALE_DAYS} 天，"
+            f"回落周更源判定"
+        )
+    elif daily:
+        logger.info(
+            f"[alert] 影子预测仅 {len(daily)} 个交易日（< {GATE_DRIFT_WINDOW_DAYS}），"
+            f"冷启动期回落周更源"
+        )
+
+    return _judge_gate_drift_weekly(session, cfg)
+
+
 def check_all(session=None, cfg: AlertConfig | None = None) -> dict:
     """跑一遍全部检查，返回 findings / alerts / summary。"""
+
     cfg = cfg or alert_config_from_env()
     if not cfg.enabled:
         return {"enabled": False, "findings": [], "alerts": [], "summary": "告警已停用"}

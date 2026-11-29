@@ -32,6 +32,10 @@ class ModelOutput:
     vol_forecast: float | None = None
     vol_low: float | None = None
     vol_high: float | None = None
+    # CL-20261129-10：原始涨概率（P(up)），仅二分类模型填充。
+    # ``prob`` 是"方向置信度" = max(p_up, 1-p_up)，反推 p_up 只有一位小数的
+    # 舍入损失；影子预测表要长期累积做漂移判定，保留原始值更干净。
+    p_up: float | None = None
 
 
 class BaseModel(ABC):

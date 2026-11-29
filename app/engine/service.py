@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -67,6 +67,80 @@ def merge_model_weights(
     return merged
 
 
+def _log_shadow_predictions(
+    session: Session,
+    *,
+    data_as_of: date | None,
+    target_date: date,
+    symbol: str,
+    run_id: str,
+    outputs: list[ModelOutput],
+) -> list[str]:
+    """把「有信号但不投票」模型的当日预测落 ``ops.model_shadow_pred``（CL-20261129-10）。
+
+    为什么需要这张表：``xgb_pool`` 在 config 中以 ``0.0`` 仅注册（CL-20261129-06），
+    ``_ensemble`` 已按 veto 把它排除出 ``voting``（CL-20261129-07），但它在
+    ``_run_models`` 里**仍然真的算出了 p_up**。此前这份每日预测落库时被丢弃，
+    「零权重模型是否在漂移」只能靠周更回测间接推断（最迟滞后 7 天）。
+
+    这里只做一件事：把已经在内存里的结果留下来，供次日用真实收盘结算。
+    **不回填历史**——用当前部署权重回打历史含训练集重叠，准确率系统性虚高，
+    恰好会掩盖漂移（告警失效方向最坏的一种）。
+
+    旁路语义：任何异常只记日志并回滚影子语句，绝不影响已提交的预测主记录。
+    """
+    if not outputs or data_as_of is None or session is None:
+        return []
+    rows = []
+    for o in outputs:
+        # p_up 优先用模型原始值；缺失时由 direction/prob 反推（精度略降但可用）
+        p_up = o.p_up if o.p_up is not None else (
+            float(o.prob) if o.direction == "up" else 1.0 - float(o.prob))
+        rows.append({
+            "as_of_date": data_as_of,
+            "target_date": target_date,
+            "symbol": symbol,
+            "model": o.name,
+            "p_up": round(float(p_up), 4),
+            "pred_dir": o.direction,
+            "run_id": run_id,
+            "caliber": get_settings().yaml.backtest.label_metric,
+        })
+    try:
+        session.execute(
+            text(
+                """
+                INSERT INTO ops.model_shadow_pred
+                    (as_of_date, target_date, symbol, model,
+                     p_up, pred_dir, run_id, caliber)
+                VALUES
+                    (:as_of_date, :target_date, :symbol, :model,
+                     :p_up, :pred_dir, :run_id, :caliber)
+                ON CONFLICT (as_of_date, symbol, model) DO UPDATE
+                   SET target_date = EXCLUDED.target_date,
+                       p_up        = EXCLUDED.p_up,
+                       pred_dir    = EXCLUDED.pred_dir,
+                       run_id      = EXCLUDED.run_id,
+                       caliber     = EXCLUDED.caliber,
+                       created_at  = now()
+                """
+            ),
+            rows,
+        )
+        session.commit()
+        return [r["model"] for r in rows]
+    except Exception as exc:  # noqa: BLE001 —— 监控旁路，不得影响预测主链路
+        try:
+            session.rollback()
+        except Exception:  # noqa: BLE001, S110
+            pass
+        logger.warning(
+            f"[predict] 影子预测落库失败（不影响预测）: "
+            f"{type(exc).__name__}: {str(exc)[:200]}"
+        )
+        return []
+
+
 def _ensemble(
     symbol: str,
     state: str,
@@ -82,8 +156,15 @@ def _ensemble(
     model_errors: list[str],
     save: bool,
     session: Session | None,
+    data_as_of: date | None = None,
 ) -> dict:
-    """加权投票 + 分位融合 → §5.3 契约"""
+    """加权投票 + 分位融合 → §5.3 契约
+
+    ``data_as_of``：预测所依据数据的**截止交易日**（= 特征快照最后一日）。
+    与 ``as_of_ts.date()`` 不同——后者是"跑计算的墙钟日"，盘后或周末运行时会
+    比数据截止日大 1~3 天。影子预测表按数据截止日结算，故必须显式传入；
+    为 None 时跳过影子落库（宁缺不错）。
+    """
     # §18.2（v1.3）：未发信号模型（如 reversal 门控内）不参与投票与幅度融合
     active = [o for o in outputs if o.signaled]
     if not active:
@@ -168,6 +249,7 @@ def _ensemble(
             "sample_entropy": round(sampen, 4) if sampen is not None else None,
             "model_errors": model_errors,
             "features": features,
+            "shadow_logged": [],   # CL-20261129-10：实际写入影子表的模型（无则空）
         },
     }
 
@@ -207,6 +289,17 @@ def _ensemble(
         )
         session.execute(stmt)
         session.commit()
+
+        # CL-20261129-10：影子预测（零权重但有信号的模型）。主记录已提交，
+        # 这里失败只回滚影子语句，绝不连累预测落库。
+        out["_meta"]["shadow_logged"] = _log_shadow_predictions(
+            session,
+            data_as_of=data_as_of,
+            target_date=target_date,
+            symbol=symbol,
+            run_id=run_id,
+            outputs=[o for o in active if o.name in zero_weight],
+        )
     return out
 
 
@@ -336,6 +429,7 @@ def predict_symbol(
         model_errors=errors,
         save=save,
         session=session,
+        data_as_of=as_of_date,   # CL-20261129-10：影子表按数据截止日结算
     )
     # §16.6 v2 预留 drivers 字段（契约 v1 不变，向后兼容）
     result["drivers"] = tmeta
@@ -478,6 +572,7 @@ def predict_sector_indices(session: Session, as_of_date: date | None = None) -> 
             model_errors=errors,
             save=True,
             session=session,
+            data_as_of=dates[-1],   # CL-20261129-10：指数层同样按数据截止日结算
         )
         outputs_all.append(result)
         logger.info(

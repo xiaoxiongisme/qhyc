@@ -1166,7 +1166,7 @@ def _c_v5x_push_failure_loud(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_v5x_push_single_channel(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261109-06：`fusion.fallback_webhook` 为空 = 推送单通道，是已知单点。
+    """CL-20261109-06 / CL-20261129-11：推送必须有**有效降级路径**。
 
     不是假想风险，2026-11-06 真实发生过：当天 `[alert]` 逐条推送 206 条，
     击穿 pushplus 账号额度后返回 `code=900 用户账号使用受限`，把**共用同一
@@ -1174,28 +1174,97 @@ def _c_v5x_push_single_channel(c: Ctx) -> tuple[bool, str, str, str]:
     连续 7 条 `delivered=f via=none`，直到 11-08 才恢复。用户侧看到的是
     「这两天没信号」，实际是「信号发不出去」。
 
-    告警刷屏已在 CL-20261108-23 修掉（单条 digest + max_per_day=80），
-    但「信号与告警共用额度、且只有一条通道」这个结构没变。V5X 现在是**唯一**
-    推送源，配一个企业微信/钉钉/飞书群机器人 URL 就能消掉这个单点。
+    判据演进（CL-20261129-11，用户 2026-11-29 拍板）：
+      旧判据 = `fusion.fallback_webhook` 非空。生产实测为空且用户决定不引入
+      外部 webhook，若继续按旧判据则永远 FAIL，等于把"已知缺陷"变成"永久噪声"。
+      新判据 = **存在任一有效的非 pushplus 送达路径**，满足其一即 PASS：
+        ① `fallback_webhook` 已配置（真·双通道，最优）；
+        ② spool 信箱降级已**真接线**：`send_notify` 失败落盘 + 重放脚本存在
+           + 调度器注册了 `push_spool_replay` 作业 + 积压未超期。
 
-    定 warn 而非 block：这是配置选择，不是代码缺陷；空值不阻断发布，
-    但要在每轮守卫报告里持续可见，直到配上为止。
+    ⚠️ 必须说清的边界：②只把「静默丢失」降级为「延迟送达」，**防不了账号级
+    封禁期间的持续失败**（封禁期重放同样失败，消息积压到恢复后一起补发）。
+    真消除单点只有 ①。因此 observed 里始终标注 `webhook=empty`，不掩饰。
+
+    定 warn 而非 block：这是配置/降级能力选择，不是代码缺陷。
     """
-    label = "推送有降级通道（fusion.fallback_webhook 已配置）"
+    label = "推送存在有效降级路径（webhook 双通道 或 spool 信箱）"
     bad: list[str] = []
     observed: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+
+    fb = ""
     try:
         from app.core.config import get_settings
 
         fb = getattr(get_settings().fusion, "fallback_webhook", "") or ""
-        observed.append(f"fallback={'set' if fb else 'empty'}")
-        if not fb:
-            bad.append(
-                "fusion.fallback_webhook 为空 → pushplus 是唯一通道，且与告警共用额度。"
-                "11-06 就因告警刷爆额度导致交易信号静默 2.5 天。"
-                "配一个企业微信/钉钉/飞书群机器人 URL 即可消除")
+        observed.append(f"webhook={'set' if fb else 'empty'}")
     except Exception as exc:                                    # noqa: BLE001
         bad.append(f"读取配置失败 {type(exc).__name__}: {exc}")
+
+    # ---- ① 最优解：真·双通道
+    if fb:
+        observed.append("降级路径=webhook（独立于 pushplus 额度）")
+        return True, label, " ".join(observed), ""
+
+    # ---- ② 退一步：spool 信箱。必须三处都真接线，只改注释不算
+    try:
+        nt = (root / "app" / "notify" / "pushplus.py").read_text(
+            encoding="utf-8", errors="ignore")
+        if "spool_write(" not in nt or "SPOOL_DIR" not in nt:
+            bad.append("send_notify 未接线 spool 落盘（失败消息仍直接丢弃）")
+        else:
+            observed.append("spool 落盘已接线")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"pushplus.py 检查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    try:
+        rp = root / "scripts" / "ops" / "push_spool_replay.py"
+        if not rp.exists():
+            bad.append("缺 scripts/ops/push_spool_replay.py（落盘了没人重放 = 变相丢弃）")
+        else:
+            src = rp.read_text(encoding="utf-8", errors="ignore")
+            if "send_notify(" not in src:
+                bad.append("重放脚本未调用 send_notify（不会真的发出去）")
+            else:
+                observed.append("重放脚本已接线")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"重放脚本检查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    try:
+        sc = (root / "app" / "scheduler.py").read_text(
+            encoding="utf-8", errors="ignore")
+        if 'id="push_spool_replay"' not in sc:
+            bad.append("调度器未注册 push_spool_replay 作业（脚本永不被调用）")
+        else:
+            observed.append("调度作业已注册")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"scheduler.py 检查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    # ---- 积压健康：重放真的在跑才叫"有效"
+    try:
+        from app.notify.pushplus import (
+            SPOOL_MAX_AGE_HOURS,
+            SPOOL_MAX_PENDING,
+            spool_stats,
+        )
+
+        st = spool_stats()
+        pending = int(st.get("pending", 0))
+        oldest = float(st.get("oldest_hours", 0) or 0)
+        observed.append(f"spool 积压={pending} 最旧={oldest:.1f}h dead={st.get('dead')}")
+        if pending < 0:
+            bad.append(f"spool 目录不可读: {st.get('error')}")
+        elif pending > SPOOL_MAX_PENDING:
+            bad.append(f"spool 积压 {pending} 超上限 {SPOOL_MAX_PENDING}"
+                       f"（推送持续不通或重放未跑）")
+        elif pending and oldest > SPOOL_MAX_AGE_HOURS:
+            bad.append(f"spool 最旧消息已积压 {oldest:.1f}h > {SPOOL_MAX_AGE_HOURS:.0f}h"
+                       f"（重放未生效 = 降级路径实际失效）")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"spool 状态读取失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    observed.append("注意：spool 只防丢失不防账号封禁，配 webhook 才消除单点")
     return (not bad), label, " ".join(observed), ("" if not bad else "；".join(bad))
 
 
@@ -9113,6 +9182,7 @@ def _c_5m_s2_caliber(c: Ctx) -> tuple[bool, str, str, str]:
     eng = _5m_src("app", "strategies", "five_min", "engine.py")
     runner = _5m_src("app", "strategies", "five_min", "runner.py")
     executor = _5m_src("app", "strategies", "five_min", "exit_executor.py")
+    signals = _5m_src("app", "strategies", "five_min", "signals.py")
     # 提取 S2_PRESET 与 S2_SYMBOLS 定义体做字面断言
     preset = ind[ind.find("S2_PRESET"):ind.find("S2_SYMBOLS")] if "S2_PRESET" in ind else ""
     syms = ind[ind.find("S2_SYMBOLS"):] if "S2_SYMBOLS" in ind else ""
@@ -9132,6 +9202,15 @@ def _c_5m_s2_caliber(c: Ctx) -> tuple[bool, str, str, str]:
         "engine_evx_branch": 'exit_mode == "evx"' in eng,
         "runner_evx_payload": 'exit_mode = str(p.get("exit_mode"' in runner,
         "executor_evx_update": "update_evx_stop" in executor and "decide_evx" in executor,
+        # CL-20261129-09 · 白盘时段门必须是半开区间 [9,15)：bar 是收盘标签，
+        # 15:00 那根是当日最后一根，其 next_open 落到夜盘 21:05（跨夜跳空）。
+        "session_half_open": ("(hours >= lo) & (hours < hi)" in signals
+                              and "(hours <= hi)" not in signals),
+        # CL-20261129-09 · 全池并发上限 10（历史峰值 9，cap=10 零扣减）。
+        "max_open_10": '"max_open": 10' in preset,
+        "runner_cap_wired": ("apply_open_cap" in runner
+                             and "count_open_plans" in runner),
+        "executor_count_open": "def count_open_plans" in executor,
         # 默认两族不被污染：仍含 macd_cross
         "default_unpolluted": '"families": ("trend_pullback", "macd_cross")' in ind,
     }
@@ -9139,6 +9218,46 @@ def _c_5m_s2_caliber(c: Ctx) -> tuple[bool, str, str, str]:
     obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
     return not bad, "5m S2 口径（W_TREND+EVX+38品种）真接线且默认两族未污染", obs, \
         ("缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_exit_poll_cadence(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261129-09：离场作业每 5 分钟轮询，与回测的 5m bar 决策粒度对齐。
+
+    实证（2026-11-29）：离场作业原 cron 为 ``5,35 * * * *``，而分钟管线
+    ``minute_and_bars`` 在 ``:07/:37`` 才落库（akshare 1min → bar_5m 视图）。
+    作业恒**早于**当轮采集触发，于是每轮都在消费上一批数据，止损/吊灯的实际
+    决策延迟≈30 分钟；回测里同一信号是按每根 5m bar 收盘判定离场。
+
+    本守卫钉三处（缺一即漂移）：
+      1. 代码 ``CronTrigger(minute="*/5")``，且不再出现 30 分钟写法；
+      2. 任务字典 ``ops.scheduled_task.schedule='*/5 * * * *'``（频率单一真相，
+         ``scheduler_resync`` 每 30 分钟用字典覆盖代码）；
+      3. 字典 ``meta.switch_key`` 指向真实开关名 ``five_min_exit_sim_enabled``
+         （087 旧名 ``five_min_exit_scan_enabled`` 已被 088 改名，历史漂移）。
+    """
+    sched = _5m_src("app", "scheduler.py")
+    anchor = sched.find('id="five_min_exit_scan"')
+    # 只取本作业自己的 add_job(...) 块：固定窗口会把上一个作业的 :05/:35 写法带进来
+    block = sched[sched.rfind("sched.add_job(", 0, anchor):anchor] if anchor >= 0 else ""
+    checks = {
+        "job_block_found": bool(block),
+        "cron_every5": 'CronTrigger(minute="*/5"' in block,
+        "no_30min_cron": 'minute="5,35"' not in block,
+        "db_schedule": False,
+        "db_switch_key": False,
+    }
+    try:
+        rows = c.rows("SELECT schedule, coalesce(meta->>'switch_key','') "
+                      "FROM ops.scheduled_task WHERE task_id='five_min_exit_scan'")
+        if rows:
+            checks["db_schedule"] = str(rows[0][0] or "").strip() == "*/5 * * * *"
+            checks["db_switch_key"] = str(rows[0][1] or "") == "five_min_exit_sim_enabled"
+    except Exception:  # noqa: BLE001
+        checks["db_schedule"] = checks["db_switch_key"] = False
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return not bad, "5m 离场作业每 5 分钟轮询（代码/字典一致，开关名对齐）", obs, \
+        ("漂移：" + ",".join(bad) if bad else "")
 
 
 def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
@@ -9606,11 +9725,106 @@ def _c_ml_gate_monitor_params(c: Ctx) -> tuple[bool, str, str, str]:
         ("" if ok else "异常：" + ";".join(bad))
 
 
+def _c_ml_shadow_logged(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261129-10：零权重模型的每日预测必须真的落到 ops.model_shadow_pred。
+
+    为什么值得一条 block 守卫：``xgb_pool`` 权重为 0、被排除出 ``voting``，
+    它的 p_up 只在内存里出现过一次。若哪天有人"顺手"把 ``_log_shadow_predictions``
+    的调用删掉（或忘了传 ``data_as_of``），日频监控会**静默退回周更源**——
+    告警仍然能报，但滞后一周，而且没人知道源换了。这正是本项目头号缺陷类型：
+    代码看起来在，实际没接线。
+
+    冷启动豁免：表刚建、还没有成交日样本时只观察不阻断（predict 是否在跑由
+    ``OPS-TASK-STATUS-SOURCE`` / 心跳守卫负责，不在这里重复判定）。
+    但表非空却停更超过 ``GATE_DRIFT_STALE_DAYS`` → 说明接线后断了，必须报。
+    """
+    label = "零权重模型每日预测已落 ops.model_shadow_pred（日频真 OOS 源）"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+
+    try:
+        svc = (root / "app" / "engine" / "service.py").read_text(
+            encoding="utf-8", errors="ignore")
+        if "ops.model_shadow_pred" not in svc:
+            bad.append("service.py 未写入 ops.model_shadow_pred（影子源不存在）")
+        elif "_log_shadow_predictions" not in svc:
+            bad.append("缺 _log_shadow_predictions 函数体")
+        elif "data_as_of" not in svc:
+            bad.append("未传 data_as_of（会按墙钟日结算，周末/盘后错位）")
+        else:
+            obs.append("_ensemble 影子写入已接线")
+        if "p_up" not in svc:
+            bad.append("影子写入未用原始 p_up（反推会丢精度）")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"service.py 检查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    try:
+        if not c.scalar("SELECT to_regclass('ops.model_shadow_pred')::text"):
+            bad.append("缺 ops.model_shadow_pred（migration 093 未执行）")
+            return False, label, " ".join(obs), "；".join(bad)
+        obs.append("表已建")
+        n, latest = c.rows(
+            "SELECT count(*)::int, max(as_of_date) FROM ops.model_shadow_pred"
+        )[0]
+        if int(n or 0) == 0:
+            obs.append("冷启动：尚无成交日样本（predict 下次运行后开始累积）")
+        else:
+            age = c.scalar(
+                "SELECT (current_date - max(as_of_date))::int "
+                "FROM ops.model_shadow_pred")
+            obs.append(f"样本={int(n)} 最新={latest} 滞后={age}天")
+            if age is not None and int(age) > 21:
+                bad.append(f"影子预测已停更 {age} 天（接线后中断，日频源失效）")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"影子表数据检查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
+
+
+def _c_ml_gate_drift_daily_source(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261129-10：门控漂移告警必须真读日频源，且保留周更兜底。
+
+    只锁"接线的形状"：日频判定函数存在、周更判定函数存在、调度器真的先日频再
+    周更。判据阈值本身由 ``ML-XGB-GATE-MONITOR-PARAMS``（info）覆盖，避免两处
+    重复维护同一组常量。
+    """
+    label = "门控漂移告警真读日频影子源且保留周更兜底"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+    try:
+        al = (root / "app" / "ops" / "alerting.py").read_text(
+            encoding="utf-8", errors="ignore")
+        if "ops.model_shadow_pred" not in al:
+            bad.append("alerting 未读 ops.model_shadow_pred（仍是纯周更口径）")
+        else:
+            obs.append("日频源已接线")
+        for fn in ("_gate_drift_daily_series", "_judge_gate_drift_daily",
+                   "_judge_gate_drift_weekly", "_check_gate_model_drift"):
+            if f"def {fn}(" not in al:
+                bad.append(f"缺 {fn}")
+        if "_judge_gate_drift_daily(model, daily)" not in al:
+            bad.append("调度器未调用日频判定")
+        if "_judge_gate_drift_weekly(session, cfg)" not in al:
+            bad.append("周更兜底未接线（冷启动期会无判定）")
+        if "源=日频影子OOS" not in al or "源=周更回测" not in al:
+            bad.append("告警文案未标注数据源（两口径会被混读）")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"alerting.py 检查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-06/07/08：模型权重口径与门控监控（生产缺陷修复，block）。
     ("ML-WEIGHT-DB-NO-OVERRIDE-ZERO", "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", "block", _c_ml_weight_db_no_override_zero),
     ("ML-ZERO-WEIGHT-INERT", "零权重模型不参与融合（幅度/波动/参与名单一致）", "block", _c_ml_zero_weight_inert),
     ("ML-XGB-GATE-MONITOR-PARAMS", "门控漂移监控已接线且参数合规（只告警不干预交易）", "info", _c_ml_gate_monitor_params),
+    # CL-20261129-10：门控漂移监控数据源从周更回测升级为日频真 OOS。
+    # 只锁"影子预测有没有真的在记"与"告警有没有真的读它"，判据参数仍由上面 info 守卫覆盖。
+    ("ML-XGB-SHADOW-LOGGED", "零权重模型每日预测已落 ops.model_shadow_pred（日频真 OOS 源）", "block", _c_ml_shadow_logged),
+    ("ML-GATE-DRIFT-DAILY-SOURCE", "门控漂移告警真读日频影子源且保留周更兜底", "block", _c_ml_gate_drift_daily_source),
     # CL-20261121-04/05/06：5m 策略九条守卫。开关未开时只钉"接线存在+默认兼容"，
     # 真正的行为断言在开关打开后生效；避免研究代码提前污染现网。
     ("5M-BAR-FRESH", "策略池逐品种 bar_5m 追平已收完桶", "block", _c_5m_bar_fresh),
@@ -9621,6 +9835,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-S2-CALIBER", "S2口径（W_TREND+EVX+38品种）真接线且默认两族未污染", "block", _c_5m_s2_caliber),
     # CL-20261128-02：S2 独立扫描入口真接线，白盘扫描链路逐位不动。
     ("5M-S2-SCAN-WIRED", "5m S2 独立扫描作业真接线且白盘未污染", "block", _c_5m_s2_scan_wired),
+    # CL-20261129-09：离场作业 5 分钟轮询（原 :05/:35 恒早于采集，延迟≈30min）。
+    ("5M-EXIT-POLL-CADENCE", "5m 离场作业每 5 分钟轮询且代码/字典一致", "block", _c_5m_exit_poll_cadence),
     ("5M-LIMIT-ORDER", "限价单 price_type 全链路（API/DB/payload）", "block", _c_5m_limit_order),
     ("5M-EXEC-GATE", "启用时 EXECUTION_ENABLED=1 且 broker 非 sim", "block", _c_5m_exec_gate),
     ("5M-SCHEDULE-PARITY", "5m 扫描作业 DB/代码/函数三处一致", "block", _c_5m_schedule_parity),
@@ -9984,7 +10200,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("V5X-PUSH-FAILURE-LOUD", "V5X 推送失败必须升级为任务失败",
      "block", _c_v5x_push_failure_loud),
     # 配置态：空值不阻断发布，但要让「单通道」在每轮报告里持续可见。
-    ("V5X-PUSH-SINGLE-CHANNEL", "推送有降级通道（fallback_webhook 非空）",
+    ("V5X-PUSH-SINGLE-CHANNEL", "推送存在有效降级路径（webhook 或 spool 信箱）",
      "warn", _c_v5x_push_single_channel),
     # CL-20261110-05：11-09 总行数 -26% 只有 DCE 一个所塌陷，旧新鲜度断言
     # 被「其它三所有数据」掩盖。按交易所各自中位数比，才看得见单所静默断档。
