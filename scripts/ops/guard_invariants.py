@@ -10293,8 +10293,12 @@ def _c_res_ab_gates_enforced(c: Ctx) -> tuple[bool, str, str, str]:
             for fn in ("evaluate", "verify_bundle", "write_bundle", "summarize_trades"):
                 if fn not in funcs:
                     bad.append(f"框架缺函数 {fn}")
-            assigns = {t.id for n in ast.walk(tree) if isinstance(n, ast.Assign)
+            assigns = {t.id for n in ast.walk(tree)
+                       if isinstance(n, ast.Assign)
                        for t in n.targets if isinstance(t, ast.Name)}
+            assigns |= {n.target.id for n in ast.walk(tree)
+                        if isinstance(n, ast.AnnAssign)
+                        and isinstance(n.target, ast.Name)}
             if "REQUIRED_GATES" not in assigns:
                 bad.append("REQUIRED_GATES 未定义（四关可被悄悄少做一关）")
         except SyntaxError as exc:
@@ -10326,9 +10330,11 @@ def _c_res_ab_gates_enforced(c: Ctx) -> tuple[bool, str, str, str]:
         except SyntaxError as exc:
             bad.append(f"适配器语法错误 {exc}")
 
-    doc = root / "docs" / "research" / "ab_protocol.md"
+    # 协议放 app/research 而不是 docs/：容器只 bind mount app/scripts/tests，
+    # 文档放 docs/ 时守卫在容器内看不到（本轮真实踩过）。
+    doc = root / "app" / "research" / "AB_PROTOCOL.md"
     if not doc.exists():
-        bad.append("缺 docs/research/ab_protocol.md（研究纪律没有落文档）")
+        bad.append("缺 app/research/AB_PROTOCOL.md（研究纪律没有落文档）")
     else:
         txt = doc.read_text(encoding="utf-8", errors="ignore")
         miss = [k for k in required if k not in txt]
