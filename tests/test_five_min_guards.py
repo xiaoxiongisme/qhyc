@@ -85,7 +85,14 @@ def test_s2_scan_wired_guard_passes_with_db_rows():
 def test_s2_scan_wired_guard_catches_polluted_white_job():
     """白盘作业被改成 S2_SYMBOLS 时必须拦截（防污染白盘链路）。"""
     sched_path = _REPO / "app" / "scheduler.py"
-    orig = sched_path.read_text(encoding="utf-8")
+    # 容器内 /app/app 是只读 bind mount（宿主 /Docker/qhyc/app），源码变异测试
+    # 无法写回。这是环境限制而不是守卫失效：在可写工作树里仍然真跑变异。
+    # 不静默 pass —— 显式 skip 并说明原因，否则"变异没跑"会被误读成"守卫生效"。
+    try:
+        orig = sched_path.read_text(encoding="utf-8")
+        sched_path.write_text(orig, encoding="utf-8")
+    except OSError:
+        pytest.skip("app/ 只读挂载（容器内），跳过源码变异测试；改用可写工作树跑")
     try:
         polluted = orig.replace('scan_once(s, DEFAULT_SYMBOLS, pool_id="5m-sim")',
                                 'scan_once(s, S2_SYMBOLS, cfg=S2_PRESET, pool_id="5m-sim")')
