@@ -9482,7 +9482,135 @@ def _c_contract_intraday_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         ("；".join(problems) if problems else "")
 
 
+# ------------------------------------------------ 模型权重口径（CL-20261129-06/07/08）
+def _weights_src(*parts: str) -> str:
+    """读仓库内文件源码（缺失返回空串，由调用方判 FAIL）。"""
+    try:
+        f = Path(__file__).resolve().parents[2].joinpath(*parts)
+        return f.read_text(encoding="utf-8", errors="replace") if f.exists() else ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _vetoed_weight_models() -> set[str]:
+    """config 中显式 <=0 权重的模型（语义：仅注册、不投票）。"""
+    try:
+        from app.core.config import get_settings  # noqa: PLC0415
+
+        w = get_settings().yaml.predict.weights or {}
+        return {str(k) for k, v in w.items() if v is not None and float(v) <= 0.0}
+    except Exception:  # noqa: BLE001
+        return set()
+
+
+def _c_ml_weight_db_no_override_zero(c: Ctx) -> tuple[bool, str, str, str]:
+    """DB 月更不得把 config 明示 <=0 的模型提权（实证 xgb_pool 曾被写成 0.2333）。
+
+    两层断言：
+      1) 源码：engine/backtest 走 ``merge_model_weights``（config 否决），月更跳过 veto 模型；
+      2) 状态：``public.model_weights`` 不得存在 veto 模型的行（历史脏值）。
+    """
+    svc = _weights_src("app", "engine", "service.py")
+    bte = _weights_src("app", "backtest", "engine.py")
+    wts = _weights_src("app", "backtest", "weights.py")
+    if not svc or not wts:
+        return False, "DB 权重不得提权 config 否决模型", "源码缺失", "service.py 或 weights.py 不存在"
+
+    checks = {
+        "merge_fn": "def merge_model_weights(" in svc,
+        "svc_uses_merge": "weights = merge_model_weights(weights, db_w)" in svc,
+        "bt_uses_merge": "merge_model_weights(weights, db_w)" in bte,
+        "veto_fn": "def vetoed_models(" in wts,
+        "monthly_skips": "if model in vetoed:" in wts,
+        "monthly_purges": "delete(ModelWeight).where(ModelWeight.model.in_" in wts,
+    }
+    bad = [k for k, v in checks.items() if not v]
+
+    vetoed = sorted(_vetoed_weight_models())
+    state = "config 不可读（跳过状态断言）"
+    try:
+        rows = c.rows(
+            "SELECT model, weight FROM public.model_weights WHERE model = ANY(:ms)",
+            ms=vetoed,
+        )
+        if vetoed:
+            dirty = [f"{m}={w}" for m, w in rows]
+            state = f"veto={vetoed} 表内行={len(rows)}"
+            if dirty:
+                bad.append("db_rows:" + ",".join(dirty))
+        else:
+            state = "无 veto 模型"
+    except Exception as e:  # noqa: BLE001
+        state = f"状态查询失败({type(e).__name__})"
+
+    ok = not bad
+    return ok, "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()) + " | " + state, \
+        ("" if ok else "违规：" + ";".join(bad))
+
+
+def _c_ml_zero_weight_inert(c: Ctx) -> tuple[bool, str, str, str]:
+    """权重 <=0 的模型不得参与任何融合（幅度/波动中位数、participated_models）。
+
+    实证：``active`` 曾只按 ``signaled`` 过滤，权重 0 仅在方向投票里乘 0，
+    但 still 以中位数污染 ``ret_point/ret_low/ret_high``（pooled 分类器恒返回 0.0）。
+    """
+    svc = _weights_src("app", "engine", "service.py")
+    if not svc:
+        return False, "零权重模型不参与融合", "service.py 缺失", "无法判定"
+    checks = {
+        "voting_set": "voting = [o for o in active if float(weights.get(o.name, 1.0)) > 0.0]" in svc,
+        "median_uses_voting": "points = sorted(o.ret_point for o in voting)" in svc,
+        "vol_uses_voting": "vols = [o for o in voting if o.vol_forecast is not None]" in svc,
+        "participated_voting": '"participated_models": [o.name for o in voting]' in svc,
+        "empty_raises": "无正权重模型可融合" in svc,
+        "diag_field": "zero_weight_signaled" in svc,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    ok = not bad
+    return ok, "零权重模型不参与融合（幅度/波动/参与名单一致）", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
+        ("" if ok else "缺失：" + ",".join(bad))
+
+
+def _c_ml_gate_monitor_params(c: Ctx) -> tuple[bool, str, str, str]:
+    """门控漂移监控参数与接线（只告警、不干预交易；CL-20261129-08）。"""
+    src = _weights_src("app", "ops", "alerting.py")
+    if not src:
+        return False, "门控漂移监控已接线且参数合规", "alerting.py 缺失", "无法判定"
+    try:
+        from app.ops import alerting  # noqa: PLC0415
+    except Exception as e:  # noqa: BLE001
+        return False, "门控漂移监控已接线且参数合规", "导入失败", f"{type(e).__name__}: {e}"
+
+    want = {
+        "GATE_DRIFT_MODEL": "xgb_pool",
+        "GATE_DRIFT_MIN_ACC": 0.50,
+        "GATE_DRIFT_MIN_SAMPLES": 200,
+        "GATE_DRIFT_MAX_RUNS": 4,
+        "GATE_DRIFT_STALE_DAYS": 21,
+    }
+    got = {}
+    bad = []
+    for k, v in want.items():
+        val = getattr(alerting, k, None)
+        got[k] = val
+        if val != v:
+            bad.append(f"{k}={val}!={v}")
+    wired = "_check_gate_model_drift(session, cfg)" in src
+    if not wired:
+        bad.append("未注册进 check_all")
+    ok = not bad
+    return ok, "门控漂移监控已接线且参数合规", \
+        " ".join(f"{k}={v}" for k, v in got.items()) + f" wired={wired}", \
+        ("" if ok else "异常：" + ";".join(bad))
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
+    # CL-20261129-06/07/08：模型权重口径与门控监控（生产缺陷修复，block）。
+    ("ML-WEIGHT-DB-NO-OVERRIDE-ZERO", "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", "block", _c_ml_weight_db_no_override_zero),
+    ("ML-ZERO-WEIGHT-INERT", "零权重模型不参与融合（幅度/波动/参与名单一致）", "block", _c_ml_zero_weight_inert),
+    ("ML-XGB-GATE-MONITOR-PARAMS", "门控漂移监控已接线且参数合规（只告警不干预交易）", "info", _c_ml_gate_monitor_params),
     # CL-20261121-04/05/06：5m 策略九条守卫。开关未开时只钉"接线存在+默认兼容"，
     # 真正的行为断言在开关打开后生效；避免研究代码提前污染现网。
     ("5M-BAR-FRESH", "策略池逐品种 bar_5m 追平已收完桶", "block", _c_5m_bar_fresh),

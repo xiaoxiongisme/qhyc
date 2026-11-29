@@ -45,6 +45,28 @@ def next_trade_date(session: Session, after: date) -> date:
     return d
 
 
+def merge_model_weights(
+    cfg_weights: dict[str, float],
+    db_weights: dict[str, float] | None,
+) -> dict[str, float]:
+    """权重合并（CL-20261129-06）：DB 月更优先，但**不得给 config 明示 <=0 的模型提权**。
+
+    背景：``config/cloud.yaml`` 用 ``xgb_pool: 0.0`` 表达"仅注册、不给权重"，
+    但 ``model_weights`` 月更会对回测中出现过的每个模型回写权重（实测 xgb_pool=0.2333），
+    而旧实现是无条件 ``weights.update(db_w)``，于是 config 的 0.0 被静默覆盖——
+    "不给权重"的声明在生产上从未生效。
+
+    规则：config 显式声明 ``<=0`` 视为**否决权（veto）**，DB 不得推翻；其余仍以 DB 为准。
+    """
+    merged = {k: float(v) for k, v in (cfg_weights or {}).items()}
+    for name, w in (db_weights or {}).items():
+        base = merged.get(name)
+        if base is not None and float(base) <= 0.0:
+            continue  # config 否决：保持 <=0，不采纳 DB 值
+        merged[name] = float(w)
+    return merged
+
+
 def _ensemble(
     symbol: str,
     state: str,
@@ -67,10 +89,21 @@ def _ensemble(
     if not active:
         raise ValueError(f"{symbol} 无可用模型输出: {model_errors}")
 
+    # CL-20261129-07：权重 <=0 的模型不得参与**任何**融合。
+    # 旧实现只按 signaled 过滤，权重 0 仅在方向投票里乘 0 失效，但仍以中位数
+    # 污染 ret_point/ret_low/ret_high 与 vol 三件套（pooled 分类器恒返回
+    # ret_point=0.0，会把幅度中位数系统性拉向 0）。
+    voting = [o for o in active if float(weights.get(o.name, 1.0)) > 0.0]
+    if not voting:
+        raise ValueError(
+            f"{symbol} 无正权重模型可融合: signaled={[o.name for o in active]}"
+        )
+    zero_weight = [o.name for o in active if o not in voting]
+
     # 方向加权投票（⑫ 涨/跌二分类）
     up_w = 0.0
     total_w = 0.0
-    for o in active:
+    for o in voting:
         w = float(weights.get(o.name, 1.0))
         total_w += w
         up_w += w * (o.prob if o.direction == "up" else 1 - o.prob)
@@ -78,16 +111,16 @@ def _ensemble(
     direction = "up" if p_up >= 0.5 else "down"
     direction_prob = p_up if direction == "up" else 1 - p_up
 
-    # 幅度分位融合：中位数点估计 + 中位数 P5/P95（仅 signaled 模型）
-    points = sorted(o.ret_point for o in active)
-    lows = sorted(o.ret_low for o in active)
-    highs = sorted(o.ret_high for o in active)
+    # 幅度分位融合：中位数点估计 + 中位数 P5/P95（仅 signaled 且正权重模型）
+    points = sorted(o.ret_point for o in voting)
+    lows = sorted(o.ret_low for o in voting)
+    highs = sorted(o.ret_high for o in voting)
     ret_point = points[len(points) // 2]
     ret_low = lows[len(lows) // 2]
     ret_high = highs[len(highs) // 2]
 
     # §18.7（v1.3.2）M6c：波动率三件套——取有 vol_forecast 的模型中位数
-    vols = [o for o in active if o.vol_forecast is not None]
+    vols = [o for o in voting if o.vol_forecast is not None]
     vol_point = vol_low = vol_high = None
     if vols:
         vol_point = float(sorted(o.vol_forecast for o in vols)[len(vols) // 2])
@@ -124,12 +157,13 @@ def _ensemble(
         "vol_point": round(vol_point, 4) if vol_point is not None else None,
         "vol_low": round(vol_low, 4) if vol_low is not None else None,
         "vol_high": round(vol_high, 4) if vol_high is not None else None,
-        "participated_models": [o.name for o in active],
+        "participated_models": [o.name for o in voting],
         "signaled": {o.name: o.signaled for o in outputs if not o.signaled},  # §18.2 门控留痕
         "state": state,
         # 附加诊断（非契约字段，便于看板/排查）
         "_meta": {
             "source": source,
+            "zero_weight_signaled": zero_weight,  # CL-20261129-07：信号有效但权重<=0，未参与融合
             "hurst": round(hurst, 4) if hurst is not None else None,
             "sample_entropy": round(sampen, 4) if sampen is not None else None,
             "model_errors": model_errors,
@@ -157,7 +191,7 @@ def _ensemble(
             "vol_low": round(vol_low, 4) if vol_low is not None else None,
             "vol_high": round(vol_high, 4) if vol_high is not None else None,
             "state": state,
-            "participated_models": [o.name for o in outputs],
+            "participated_models": [o.name for o in voting],
             "schema_version": 1,
             "caliber": get_settings().yaml.backtest.label_metric,  # §17 工单①
         }
@@ -217,7 +251,9 @@ def _run_models(
 def _ensemble_output(outputs: list[ModelOutput], weights: dict[str, float]) -> ModelOutput | None:
     """融合策略输出（与 §5.3 集成同规则），供回测作为 ensemble 基准"""
     # §18.2（v1.3）：仅 signaled 模型参与（reversal 门控内"无观点"被排除）
+    # CL-20261129-07：权重 <=0 的模型同样排除，避免污染幅度中位数
     active = [o for o in outputs if o.signaled]
+    active = [o for o in active if float(weights.get(o.name, 1.0)) > 0.0]
     if not active:
         return None
     up_w = total_w = 0.0
@@ -264,7 +300,9 @@ def predict_symbol(
 
         db_w = get_model_weights(session)
         if db_w:
-            weights.update(db_w)
+            # CL-20261129-06：DB 月更不得推翻 config 的 <=0 否决（xgb_pool 曾因此
+            # 被静默提权至 0.2333 并参与方向投票）
+            weights = merge_model_weights(weights, db_w)
     except Exception as e:
         logger.debug(f"[predict] DB 权重读取失败（回落 config）: {e}")
 
