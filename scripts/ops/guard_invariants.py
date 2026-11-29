@@ -1331,6 +1331,125 @@ def _c_push_spool_replay_healthy(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
 
 
+def _resolve_repo_path(root: Path, s: str) -> Path:
+    """把字典里的 target 片段转成仓库内路径。
+
+    字典里的历史写法混了三种前缀：容器内 ``/app/...``、宿主绝对
+    ``/Docker/qhyc/...``、以及仓内相对路径。三者都映射到同一个仓根，
+    否则守卫在容器里跑会把宿主路径判成"文件不存在"。
+    """
+    for prefix in ("/Docker/qhyc/", "/app/"):
+        if s.startswith(prefix):
+            return root / s[len(prefix):]
+    p = Path(s)
+    return p if p.is_absolute() else root / s
+
+
+def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261129-13：任务字典必须如实描述真实运行态。
+
+    2026-11-29 实测（用户问"字典还能不能信"）：字典对 **46 个 apscheduler 行、
+    13 个 crontab 行**里至少 8 条说谎——
+      · 12 条 TimescaleDB 压缩策略（job 1000-1013，每 12h 真在跑）**一条都没登记**，
+        字典里只有一条笼统的 ``cron_compress_chunks``，看起来像"压缩只有一件事"；
+      · 5 条 crontab 任务标成 ``executor='manual'``（cron_git_sync_check /
+        cron_invariant_guard / infer_main_contract_daily / daily_derived_reconcile /
+        cron_bar_consistency_check），从字典根本看不出它们每天在跑；
+      · ``push_spool_replay`` 的 target 写成 ``runtime/push_spool``（既非脚本也非
+        函数），``v5x_hourly_brief`` / ``cron_sync_account_equity`` target 为空；
+      · ``cloud_local_sync`` 标成 apscheduler/``15 3 * * *``，但代码里它**只在
+        CLOUD_SYNC_ENABLED=1 的同步专用实例注册**，云端永不启用。
+
+    断言三面：
+      A. TSDB 作业覆盖：每个 scheduled 的 TimescaleDB 作业必须有 ``meta.tsdb_job_id``
+         对应的字典行（策略能跑但台账看不见 = 下次"这是谁在跑"又查不出来）；
+         反向：字典里登记了但作业已不存在 → 陈旧行同样报出。
+      B. target 可解析：apscheduler/crontab 行的 target 至少要能定位到一个真实存在的
+         脚本；``file.py::func`` 形式还要能查到该函数（AST 静态查，不执行）。
+         仓外路径（/opt/qhyc-ops/*、/home/ubuntu/*）属宿主运维资产，跳过不判。
+      C. crontab 行必须带 5 段 cron：``'unknown'`` 等于"不知道什么时候跑"，
+         正是当年 v5x_scan 被误判的直接原因（CL-20261109-07）。
+
+    定 warn 而非 block：字典是描述层，错描述不会直接让链路停摆；但它必须每轮
+    出现在报告里，否则"台账不可信"就永远修不掉。
+    """
+    import ast  # noqa: PLC0415
+
+    label = "任务字典如实描述运行态（TSDB 覆盖 / target 可解析 / crontab 有真节奏）"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = _REPO_ROOT
+
+    # ---- A. TimescaleDB 作业覆盖
+    try:
+        jobs = c.rows("SELECT job_id, scheduled FROM timescaledb_information.jobs")
+        live = {int(r[0]) for r in jobs}
+        active = {int(r[0]) for r in jobs if r[1]}
+        reg = {int(r[0]) for r in c.rows(
+            "SELECT (meta->>'tsdb_job_id')::int FROM ops.scheduled_task "
+            "WHERE executor = 'timescaledb_job' AND meta ? 'tsdb_job_id' "
+            "AND meta->>'tsdb_job_id' ~ '^[0-9]+$')")}
+        obs.append(f"tsdb={len(active)}跑/{len(active & reg)}登记")
+        miss = sorted(active - reg)
+        stale = sorted(reg - live)
+        if miss:
+            bad.append(f"未登记的 TSDB 作业 job_id={miss}（策略在跑但台账看不见）")
+        if stale:
+            bad.append(f"字典登记的 TSDB 作业已不存在 job_id={stale}（策略被删/重建后未同步）")
+    except Exception as exc:                                     # noqa: BLE001
+        bad.append(f"TSDB 作业核对失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    # ---- B/C. target 可解析 + crontab 节奏
+    try:
+        rows = c.rows(
+            "SELECT task_id, executor, coalesce(target, ''), coalesce(schedule, '') "
+            "FROM ops.scheduled_task "
+            "WHERE executor IN ('apscheduler', 'crontab') ORDER BY task_id")
+    except Exception as exc:                                     # noqa: BLE001
+        return (not bad, label, " ".join(obs),
+                "；".join(bad + [f"字典读取失败 {type(exc).__name__}: {str(exc)[:100]}"]))
+
+    checked = skipped = 0
+    for tid, ex, target, sched in rows:
+        if ex == "crontab" and len((sched or "").split()) != 5:
+            bad.append(f"{tid} executor=crontab 但 schedule={sched!r}（拿不到真实节奏）")
+        hits = re.findall(r"[\w./\\-]+\.(?:py|sh)", target or "")
+        if not hits:
+            bad.append(f"{tid} target 无法定位脚本：{target or '（空）'}")
+            continue
+        for frag in hits:
+            p = _resolve_repo_path(root, frag)
+            if p.is_absolute() and root not in p.parents:
+                skipped += 1          # 宿主运维资产（/opt/qhyc-ops、/home/ubuntu）
+                continue
+            if not p.is_file():
+                bad.append(f"{tid} target 指向不存在的文件 {frag}")
+                continue
+            checked += 1
+            # file.py::func(...) → 静态确认函数存在（不执行、不 import）
+            if "::" in target:
+                fn = target.split("::", 1)[1].split("(")[0].strip()
+                if fn.isidentifier() and p.suffix == ".py":
+                    try:
+                        tree = ast.parse(p.read_text(encoding="utf-8",
+                                                     errors="ignore"))
+                        names = {n.name for n in ast.walk(tree)
+                                 if isinstance(n, (ast.FunctionDef,
+                                                   ast.AsyncFunctionDef))}
+                        names |= {t.id for n in ast.walk(tree)
+                                  if isinstance(n, ast.Assign)
+                                  for t in n.targets if isinstance(t, ast.Name)}
+                        if fn not in names:
+                            bad.append(f"{tid} target 函数 {fn} 在 {frag} 中不存在")
+                    except SyntaxError:
+                        bad.append(f"{tid} target 文件语法错误 {frag}")
+    obs.append(f"target 校验 {checked} 条/宿主侧跳过 {skipped}")
+
+    return (not bad), label, " ".join(obs), (
+        "" if not bad else "；".join(bad)
+        + "。字典说谎 = 下次故障时查不到'谁在跑'（CL-20261129-13）")
+
+
 # ---------------------------------------------------------------- 运行态一致性
 def _c_switch_job_consistency(c: Ctx) -> tuple[bool, str, str, str]:
     """代码开关（cfg_feature_switch）与字典开关（ops.scheduled_task）必须同向。
@@ -10286,6 +10405,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-12：降级通道自己崩了，反而变成告警风暴源头（真实发生过）。
     ("PUSH-SPOOL-REPLAY-HEALTHY", "spool 重放作业可正常执行且近 24h 有成功",
      "block", _c_push_spool_replay_healthy),
+    # CL-20261129-13：字典必须如实描述运行态（TSDB 覆盖/target 可解析/真节奏）。
+    ("OPS-TASK-DICT-ALIGNED", "任务字典如实描述运行态",
+     "warn", _c_task_dict_aligned),
     # CL-20261110-05：11-09 总行数 -26% 只有 DCE 一个所塌陷，旧新鲜度断言
     # 被「其它三所有数据」掩盖。按交易所各自中位数比，才看得见单所静默断档。
     ("OPS-MPR-EXCHANGE-COVERAGE", "各交易所持仓排名覆盖未塌陷",
