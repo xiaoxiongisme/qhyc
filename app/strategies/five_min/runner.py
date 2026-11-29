@@ -69,6 +69,35 @@ def _fee_per_side(m: dict[str, Any], last_px: float) -> float:
     return float(m.get("fee", 3.0))
 
 
+def apply_open_cap(intents: list[dict[str, Any]], used: int,
+                   max_open: int | None) -> list[dict[str, Any]]:
+    """CL-20261129-09 · 全池并发上限：剩余额度按信号强度（|hist_atr|）从高到低分配。
+
+    ``used`` 是本轮之前池内已 OPEN 的计划数（:func:`count_open_plans`）。
+    超额意图标 ``BLOCKED`` 并附原因，**不下单也不落离场计划**；返回顺序保持原样
+    （调用方日志/幂等键顺序不变）。``max_open`` 为 None 时不限（白盘作业行为不变）。
+
+    为什么按强度而不是按品种字典序：同一次扫描里各品种信号时间几乎相同，
+    字典序等于随机；强度排序在额度稀缺时保留期望更高的一批。实测历史峰值并发 9，
+    cap=10 从未绑定，故排序规则不影响任何历史回测结果。
+    """
+    if not max_open:
+        return intents
+    room = max(0, int(max_open) - int(used))
+    ready = [it for it in intents if it.get("status") == "READY"]
+    if len(ready) <= room:
+        return intents
+    order = sorted(range(len(ready)),
+                   key=lambda i: -abs(float(ready[i]["signal"].get("hist_atr") or 0.0)))
+    for rank, pos in enumerate(order):
+        if rank >= room:
+            ready[pos].update(
+                status="BLOCKED",
+                reason=f"全池并发上限 {max_open}（在场 {used} + 本轮额度 {room}）",
+            )
+    return intents
+
+
 def scan_once(
     session,
     symbols: Iterable[str] = DEFAULT_SYMBOLS,
@@ -163,6 +192,18 @@ def scan_once(
             if not ok:
                 intent.update(status="BLOCKED", reason=reason)
         out.append(intent)
+    # CL-20261129-09 · 全池并发上限（仅声明 pool_id 且 cfg.max_open 有值时生效）。
+    max_open = p.get("max_open")
+    if pool_id and max_open:
+        from app.strategies.five_min.exit_executor import count_open_plans
+
+        used = count_open_plans(session, pool_id)
+        out = apply_open_cap(out, used, int(max_open))
+        n_block = sum(1 for it in out if it.get("status") == "BLOCKED"
+                      and "并发上限" in str(it.get("reason", "")))
+        if n_block:
+            logger.warning(f"[5m] 池 {pool_id} 并发上限 {max_open} 生效："
+                           f"在场 {used}，本轮阻断 {n_block} 个意图")
     return out
 
 

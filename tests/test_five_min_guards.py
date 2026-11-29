@@ -36,6 +36,8 @@ EXPECTED_KEYS = {
     "5M-S2-CALIBER",
     # CL-20261128-02：S2 独立扫描入口真接线
     "5M-S2-SCAN-WIRED",
+    # CL-20261129-09：离场作业 5 分钟轮询（原 :05/:35 恒早于采集，延迟≈30min）
+    "5M-EXIT-POLL-CADENCE",
 }
 
 
@@ -68,12 +70,14 @@ def test_s2_scan_wired_guard_passes_with_db_rows():
             if "five_min_s2_sim_enabled" in sql:
                 return [(False,)]  # 开关默认 off
             if "five_min_s2_scan" in sql:
-                return [(True,)]   # task 已登记
+                # CL-20261129-03 守卫已扩到三列（gap / meta.symbols 长度 / exit_mode），
+                # 旧的 [(True,)] 会在解包处抛错被 except 吞成全部 N（测试自 3234515 起假红）。
+                return [(3, 38, "evx")]
             return []
 
     ok, label, obs, detail = gi._c_5m_s2_scan_wired(CtxWithS2Rows())
     assert ok, f"{label}: {obs} {detail}"
-    assert "switch_default_off=Y" in obs
+    assert "switch_registered=Y" in obs
     assert "white_job_intact=Y" in obs
     assert "ast_s2_cfg=Y" in obs
 
@@ -140,3 +144,21 @@ def test_switch_on_requires_live_broker_and_single_position(monkeypatch):
     assert not ok and "broker=sim" in detail
     monkeypatch.setenv("EXECUTION_BROKER", "ctp")
     assert gi._c_5m_exec_gate(on)[0] is True
+
+
+def test_exit_poll_cadence_guard_pins_code_and_db():
+    """CL-20261129-09：离场轮询频率必须代码/字典双一致，且开关名对齐。"""
+    class Good(FakeCtx):
+        def rows(self, sql, **params):
+            return [("*/5 * * * *", "five_min_exit_sim_enabled")]
+
+    ok, label, obs, detail = gi._c_5m_exit_poll_cadence(Good())
+    assert ok, f"{label}: {obs} {detail}"
+    assert "cron_every5=Y" in obs and "db_schedule=Y" in obs and "db_switch_key=Y" in obs
+
+    class Drifted(FakeCtx):
+        def rows(self, sql, **params):
+            return [("5,35 * * * *", "five_min_exit_scan_enabled")]
+
+    ok2, _l, obs2, _d = gi._c_5m_exit_poll_cadence(Drifted())
+    assert not ok2 and "db_schedule=N" in obs2 and "db_switch_key=N" in obs2
