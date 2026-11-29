@@ -51,7 +51,11 @@ from app.research.ab_framework import (
     write_bundle,
 )
 
-OUT_DIR = Path("/app/output/ab")
+# 容器内 /app/output 是内部目录；宿主直跑时改落仓库 output/（可写）。
+OUT_DIR = Path(os.getenv("QHYC_AB_OUT_DIR") or (
+    "/app/output/ab" if Path("/app/output").is_dir()
+    else str(Path(__file__).resolve().parents[2] / "output" / "ab")
+))
 
 
 def _live_like(overrides: dict | None = None) -> V5XBacktestParams:

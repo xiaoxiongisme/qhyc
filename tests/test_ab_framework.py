@@ -139,6 +139,12 @@ def test_missing_data_version_cannot_pass():
     assert report.notes
 
 
+def test_diagnostic_notes_do_not_downgrade_verdict():
+    base, cands = _clean()
+    report = _evaluate(base, cands, notes=["design=basic", "pilot=no"])
+    assert report.verdict == ACCEPT  # 备注不是 INCOMPLETE 的理由
+
+
 def test_two_tuned_params_cannot_pass():
     base, cands = _clean()
     cands[1] = VariantRun(name=cands[1].name,
