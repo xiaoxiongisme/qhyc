@@ -10357,7 +10357,7 @@ def _c_res_ab_gates_enforced(c: Ctx) -> tuple[bool, str, str, str]:
         missing = [k for k in required if f'"{k}"' not in src]
         if missing:
             bad.append(f"框架缺关卡 token {missing}")
-        obs.append(f"四关={','.join(required)}")
+        obs.append(f"四关{len(required)}/4·token在位")
 
     adapter = root / "scripts" / "ops" / "ab_v5x_stop_struct.py"
     if not adapter.exists():
@@ -10377,7 +10377,7 @@ def _c_res_ab_gates_enforced(c: Ctx) -> tuple[bool, str, str, str]:
             for name in ("evaluate", "write_bundle"):
                 if name not in calls:
                     bad.append(f"适配器未调用 {name}")
-            obs.append("V5X 适配器已真实调用框架")
+            obs.append("V5X适配器已接线")
         except SyntaxError as exc:
             bad.append(f"适配器语法错误 {exc}")
 

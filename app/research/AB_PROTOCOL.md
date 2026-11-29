@@ -71,6 +71,10 @@ docker exec -w /app -e PYTHONPATH=/app qhyc-api python -m \
 bundle 四件套：`metrics.json` / `gates.json` / `report.md` / `manifest.json`。
 **结论只看 bundle 的 `verdict`**，屏幕上的单行 Δ 只是诊断提示。
 
+宿主直跑（调度器 venv，需先 `source /home/ubuntu/qhyc_work/qhyc.env`）时
+默认输出目录自动回退到仓库 `output/ab`；也可用 `--out-dir` 或
+`QHYC_AB_OUT_DIR` 显式指定。容器内仍为 `/app/output/ab`。
+
 ## 新研究如何接入
 
 1. 适配器负责构造口径固定的回测参数（不要让 CLI 覆盖口径）与逐笔 trades，

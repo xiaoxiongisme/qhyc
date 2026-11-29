@@ -345,9 +345,9 @@ def evaluate(
     """跑四关并给出机器判据。绝不因为「看起来很强」而放行。"""
     th = thresholds or GateThresholds()
     gates: dict[str, dict[str, GateResult]] = {}
-    extra = list(notes)
+    blocking: list[str] = []
     if not data_version.get("git_sha") or not data_version.get("data_asof"):
-        extra.append("数据版本不全（git_sha/data_asof 必填）：结论不可与历史锚点对拍")
+        blocking.append("数据版本不全（git_sha/data_asof 必填）：结论不可与历史锚点对拍")
     for c in candidates:
         gates[c.name] = {
             "full_pool": _gate_full_pool(baseline, c, pool_size, th),
@@ -356,9 +356,11 @@ def evaluate(
             "yearly": _gate_yearly(baseline, c, th),
         }
     if not candidates:
-        extra.append("没有候选变体，四关未执行")
+        blocking.append("没有候选变体，四关未执行")
     statuses = {g.status for row in gates.values() for g in row.values()}
-    if SKIP in statuses or not candidates or extra:
+    # 普通 notes 只是诊断信息，不能把 REJECT 升级/降级为 INCOMPLETE；
+    # 只有「关卡没跑全」或「数据版本缺失」才允许 INCOMPLETE。
+    if SKIP in statuses or blocking:
         verdict = INCOMPLETE
     elif FAIL in statuses:
         verdict = REJECT
@@ -368,7 +370,7 @@ def evaluate(
         study=study, window=dict(window), data_version=dict(data_version),
         baseline=baseline, candidates=list(candidates), gates=gates, verdict=verdict,
         thresholds=th, generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        notes=extra,
+        notes=[*notes, *blocking],
     )
 
 
