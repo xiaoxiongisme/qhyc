@@ -98,6 +98,23 @@ def apply_open_cap(intents: list[dict[str, Any]], used: int,
     return intents
 
 
+def signal_age_ok(n_bars: int, sig_index: int, cap: int | None) -> bool:
+    """CL-20261129-17 · 信号时效判定：信号所在 bar 距末根 bar 不超过 ``cap`` 根。
+
+    ``cap=None`` 视为关闭（兼容旧行为）；``n_bars`` 是指标表长度，末根下标为
+    ``n_bars-1``，故 ``age = n_bars-1-sig_index``。
+
+    为什么需要它：``scan_signals`` 返回的是**整段历史**里所有信号，调用方取
+    ``sigs[-1]`` 得到的是「该品种最后一个信号」，而不是「本轮新信号」。没有
+    这道门时，某品种自 11-05 起再没出信号，则每轮都会拿 11-05 那个信号去下单，
+    只靠订单幂等与 ``plan.signal_id`` UNIQUE 兜住；一旦幂等失效即重复下单，
+    且会用旧信号建出无人托管的裸仓（实测 6 笔、多亏约 3.08 万）。
+    """
+    if cap is None:
+        return True
+    return (int(n_bars) - 1 - int(sig_index)) <= int(cap)
+
+
 def scan_once(
     session,
     symbols: Iterable[str] = DEFAULT_SYMBOLS,
@@ -106,6 +123,7 @@ def scan_once(
     cfg: dict[str, Any] | None = None,
     pool_id: str | None = None,
     max_age_min: int | None = 90,
+    max_signal_age_bars: int | None = None,
     lookback_bars: int = 1200,
     meta: dict[str, dict[str, Any]] | None = None,
     watch_out: list[dict[str, Any]] | None = None,
@@ -115,6 +133,10 @@ def scan_once(
     ``watch_out``（CL-20261129-16）：传入列表时，顺带把每个品种的「条件态」
     （方向候选 / 距触发线多少 ATR / 形态）追加进去，供盘中接近预警复用**同一份**
     已加载的指标，避免为推送再跑一遍 38 品种取数。传 None 时行为与本改动前逐字一致。
+
+    ``max_signal_age_bars``（CL-20261129-17）：信号时效门。None 时取 ``cfg``
+    里的 ``max_signal_age_bars``（默认 2 根 bar = 10 分钟）；显式传值可覆盖，
+    传 0 表示「信号必须落在最后一根 bar 上」。设 ``-1`` 或极大值等价于关闭。
     """
     from app.data import barstore
     from app.strategies.five_min.pool_position import PoolPositionGuard
@@ -171,6 +193,23 @@ def scan_once(
         if not sigs:
             continue
         s = sigs[-1]
+        # CL-20261129-17 · 信号时效门。此前只有 bar 新鲜度门（require_fresh_safe，
+        # 判"最新 bar 够不够新"），完全没有判"这个信号本身有多旧"：sigs[-1] 是
+        # 该品种历史上最后一个信号，若某品种自 11-05 起再没出过信号，每轮扫描都会
+        # 拿 11-05 那个信号去下单，靠 execution_order 的 DUPLICATE_BLOCKED 与
+        # plan.signal_id UNIQUE 兜住才没重复建仓。
+        # 实证：five_min_exit_plan 里 6 笔 pool_id=5m-sim 的计划，signal_id 是
+        # 11-02~11-20 的旧信号、created_at 却是 11-25~11-27，且当时离场开关为 off
+        # ⇒ 成了无人看管的裸仓，最终多亏约 3.08 万（见 CL-20261129-17）。
+        # 阈值 2 根 bar（10 分钟）：容得下数据延迟一轮，挡得住跨日/跨周旧信号。
+        age_cap = p.get("max_signal_age_bars", 2)
+        if max_signal_age_bars is not None:
+            age_cap = max_signal_age_bars
+        if not signal_age_ok(len(ctx), s.index, age_cap):
+            logger.debug(
+                f"[5m] {sym} 最新信号（{s.dt}）已过期 "
+                f"{len(ctx) - 1 - int(s.index)} 根 bar（上限 {age_cap}）→ 跳过，不下单")
+            continue
         a = float(ctx["atr"].to_numpy(float)[s.index])
         if not np.isfinite(a) or a <= 0:
             continue
