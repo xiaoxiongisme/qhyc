@@ -35,7 +35,10 @@ symbol 口径（2026-09-20 统一）
 归一在 ``member_position._std_symbol`` 收口（本模块复用其解析器，故自动继承）；
 写法 ↔ 标准码的映射表见 ``contract_code_map``（``db/init/14_contract_code.sql``）。
 
-历史回填走 ``app.ingest.backfill_rank``（同源同口径，可反复跑）。
+历史回填：原 `app.ingest.backfill_rank` 已于 CL-20261129-14 归档到
+``archive/deprecated_20261129/app/ingest/backfill_rank.py``（全仓零引用，功能由本模块
+与 ``scripts/collect_member_rank_summary.py`` 承担）。需要重跑历史区间时直接用本模块
+的采集入口按日期回补，口径与日常链路同源。
 
 单交易所失败不影响其他所；落库表 `member_position_rank`（与既有表结构/口径一致）。
 """
