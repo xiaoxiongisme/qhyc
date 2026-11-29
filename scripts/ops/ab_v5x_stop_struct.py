@@ -115,6 +115,7 @@ def run_one(session, symbols, start: date, end: date, overrides: dict) -> dict:
     st = _stats(trades)
     st["per_symbol"] = {r["symbol"]: r.get("net_yuan")
                         for r in res.get("per_symbol") or []}
+    st["yearly"] = res.get("yearly") or {}
     st["fill_stats"] = res.get("fill_stats") or {}
     st["overrides"] = overrides
     return st
@@ -162,8 +163,15 @@ def main() -> int:
                     help="结构回看根数，可给多个做敏感性")
     ap.add_argument("--buf", type=float, default=0.25, help="结构位外缓冲（×ATR）")
     ap.add_argument("--cap", type=float, default=4.0, help="结构止损距均价上限（×ATR）")
-    ap.add_argument("--design", default="basic", choices=["basic", "be2x2"],
-                    help="basic=仅结构止损；be2x2=结构止损 × 去掉保本 的 2×2 拆解")
+    ap.add_argument("--design", default="basic",
+                    choices=["basic", "be2x2", "sweep"],
+                    help="basic=仅结构止损；be2x2=结构止损×去保本 2×2；"
+                         "sweep=保本阈值扫描")
+    ap.add_argument("--be", type=float, nargs="+",
+                    default=[1.0, 1.5, 2.0, 3.0, 5.0, 99.0],
+                    help="sweep 用：保本触发阈值（×ATR，>=50 视为关闭）")
+    ap.add_argument("--show-yearly", action="store_true",
+                    help="打印分年净收益（改策略前必看：防 2022 单年依赖）")
     args = ap.parse_args()
 
     start = date.fromisoformat(args.start)
@@ -184,7 +192,15 @@ def main() -> int:
                 {"STOP_MODE": "struct", "STRUCT_LB": int(lb),
                  "STRUCT_BUF_ATR": float(args.buf), "STRUCT_MAX_ATR": float(args.cap)},
             ))
-        if args.design == "be2x2":
+        if args.design == "sweep":
+            # 保本阈值扫描。为什么不是「开/关」二值：BE_R 从 1.0 直接跳到关，
+            # 若净值单调上升，说明的是「越晚保本越好」这条连续规律，而不是某个
+            # 端点特殊；若只在关掉时跳增、中间平坦，才更像过拟合到特定行情。
+            variants = []
+            for be in args.be:
+                nm = "BE=off" if be >= 50 else f"BE={be:g}ATR"
+                variants.append((nm, {"BE_R": float(be)}))
+        elif args.design == "be2x2":
             # 2×2：结构止损 × 去掉保本。
             # 为什么要拆这一维：BE_R=1.0 在浮盈 1ATR 就把止损抬到入场价，初始止损
             # 的作用窗口被压到极短，结构位几乎没有施展空间（pilot 实测 Δ净 仅 +2.2%）。
@@ -215,6 +231,21 @@ def main() -> int:
             _print_row(name, st, base_st)
 
         print()
+        if args.show_yearly:
+            names = list(out)
+            years = sorted({y for st in out.values() for y in (st.get("yearly") or {})})
+            print("分年净收益（括号内为笔数）：")
+            print(f"{'年份':<8}" + "".join(f"{n:>26}" for n in names))
+            for y in years:
+                row = f"{y:<8}"
+                for n in names:
+                    v = (out[n].get("yearly") or {}).get(y) or {}
+                    cell = f"{_fmt(v.get('net'))} ({_fmt(v.get('n'))})"
+                    row += f"{cell:>26}"
+                print(row)
+            print()
+
+        print()
         for name, st in out.items():
             _print_kinds(name, st)
 
@@ -222,7 +253,7 @@ def main() -> int:
         if base_st and base_st.get("per_symbol"):
             bp = base_st["per_symbol"]
             for name, st in out.items():
-                if name.startswith("base"):
+                if st is base_st:
                     continue
                 ps = st.get("per_symbol") or {}
                 common = [k for k in bp if k in ps and bp[k] is not None]
