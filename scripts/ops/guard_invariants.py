@@ -9202,10 +9202,23 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
                     "WHERE switch_key='five_min_s2_sim_enabled'")
         checks["switch_registered"] = bool(sw)
         # CL-20261129-03 打开开关后 enabled=true 属预期；守卫只要求注册，不再要求 off
-        task = c.rows("SELECT enabled FROM ops.scheduled_task WHERE task_id='five_min_s2_scan'")
+        task = c.rows("""
+            SELECT expected_gap_days,
+                   coalesce(jsonb_array_length(meta->'symbols'), 0) AS n_sym,
+                   coalesce(meta->>'exit_mode', '') AS exit_mode
+            FROM ops.scheduled_task WHERE task_id='five_min_s2_scan'
+        """)
         checks["db_job"] = bool(task)
+        if task:
+            gap, n_sym, ex_mode = task[0]
+            checks["db_gap_kept"] = gap is not None            # 高频作业保留心跳
+            checks["db_symbols_38"] = int(n_sym) == 38          # 口径同步：38 品种
+            checks["db_exit_evx"] = str(ex_mode) == "evx"
+        else:
+            checks["db_gap_kept"] = checks["db_symbols_38"] = checks["db_exit_evx"] = False
     except Exception:  # noqa: BLE001
         checks["switch_registered"] = checks["db_job"] = False
+        checks["db_gap_kept"] = checks["db_symbols_38"] = checks["db_exit_evx"] = False
     bad = [k for k, v in checks.items() if not v]
     obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
     return not bad, "5m S2 独立扫描作业真接线且白盘未污染", obs, \
