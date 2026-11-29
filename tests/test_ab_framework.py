@@ -14,6 +14,7 @@ from app.research.ab_framework import (
     ACCEPT,
     FAIL,
     INCOMPLETE,
+    REJECT,
     REQUIRED_GATES,
     SKIP,
     VariantRun,
