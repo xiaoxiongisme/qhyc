@@ -1,5 +1,5 @@
 """
-推送通道（微信 pushplus / 备用 webhook）
+推送通道（微信 pushplus / 备用 webhook / 本地 spool 信箱）
 
 主通道：pushplus（推送加）
 - 端点：https://www.pushplus.plus/send
@@ -14,19 +14,41 @@
 - 飞书    {"msg_type":"text","content":{"text":...}}（飞书机器人不带标题，标题并入正文）
 自动按 URL 域名选择载荷格式。
 
+兜底通道：本地 spool 信箱（CL-20261129-11）
+- 主通道与备用通道都失败 → 消息落盘 ``runtime/push_spool/*.json``，**不直接丢弃**
+- ``scripts/ops/push_spool_replay.py`` 定期重放，送达即删，超 72h 移入 ``dead/``
+- 语义：把「静默丢失」降级为「延迟送达」
+- ⚠ 如实边界：spool 防的是**投递丢失**，防不了**账号级封禁期间的持续失败**。
+  11-06 事故（告警刷爆 pushplus 额度，交易信号静默 2.5 天）在 spool 下仍会
+  全部积压到恢复后一起补发——用户在封禁期间依然收不到。要真正消除这个单点，
+  仍需在 ``fusion.fallback_webhook`` 配一个独立通道（企业微信/钉钉/飞书机器人）。
+
 推送是旁路：任何失败只记日志、不抛异常，绝不影响调度主流程。
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from app.core.config import get_settings
 from app.core.logging import logger
 
 _ENDPOINT = "https://www.pushplus.plus/send"
+
+#: spool 目录。容器内工作目录是 /app，故默认 /app/runtime/push_spool。
+SPOOL_DIR = Path(os.getenv("PUSH_SPOOL_DIR", "runtime/push_spool"))
+#: 积压上限：超过则丢弃最旧（防止磁盘被无界写满，但会在日志里明确记数）。
+SPOOL_MAX_PENDING = int(os.getenv("PUSH_SPOOL_MAX_PENDING", "500"))
+#: 单条最长保留时长；超期移入 dead/ 留证，不再重放。
+SPOOL_MAX_AGE_HOURS = float(os.getenv("PUSH_SPOOL_MAX_AGE_HOURS", "72"))
+
+_CST = timezone(timedelta(hours=8))
 
 
 def _post_json(url: str, payload: dict, timeout: int = 10) -> tuple[bool, str]:
@@ -119,6 +141,99 @@ def send_webhook(url: str, title: str, content: str) -> bool:
     return False
 
 
+def _spool_id(title: str, content: str) -> str:
+    """消息指纹：同一条消息反复推送（V5X 每轮重试、digest 重复触发）只占一个槽。"""
+    raw = f"{title}\x00{content}".encode("utf-8", "replace")
+    return hashlib.sha1(raw).hexdigest()[:16]
+
+
+def spool_write(title: str, content: str, source: str = "",
+                reason: str = "") -> Path | None:
+    """投递失败落盘（CL-20261129-11）。返回写入路径；已存在同指纹则返回 None。
+
+    旁路铁律：任何异常只记日志、返回 None，绝不向调用方抛。
+    """
+    try:
+        SPOOL_DIR.mkdir(parents=True, exist_ok=True)
+        path = SPOOL_DIR / f"{_spool_id(title, content)}.json"
+        now = datetime.now(_CST).isoformat()
+        if path.exists():
+            try:
+                cur = json.loads(path.read_text(encoding="utf-8"))
+                cur["last_seen"] = now
+                cur["attempts"] = int(cur.get("attempts", 0)) + 1
+                path.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+            except Exception:  # noqa: BLE001 —— 文件损坏则直接覆盖
+                pass
+            return None
+        path.write_text(
+            json.dumps(
+                {
+                    "title": title,
+                    "content": content,
+                    "source": source,
+                    "reason": reason[:300],
+                    "first_seen": now,
+                    "last_seen": now,
+                    "attempts": 0,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        # 容量保护：超出上限丢最旧，并显式记数（绝不静默删）
+        pending = sorted(SPOOL_DIR.glob("*.json"),
+                         key=lambda p: p.stat().st_mtime)
+        if len(pending) > SPOOL_MAX_PENDING:
+            overflow = len(pending) - SPOOL_MAX_PENDING
+            for p in pending[:overflow]:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+            logger.warning(
+                f"[notify] spool 积压超上限 {SPOOL_MAX_PENDING}，丢弃最旧 {overflow} 条"
+                f"（账号长期受限时请配置 fusion.fallback_webhook）")
+        return path
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"[notify] spool 落盘失败（消息将丢失）: {type(exc).__name__}: {str(exc)[:150]}")
+        return None
+
+
+def spool_pending() -> list[Path]:
+    """待重放消息（按 mtime 升序，最旧优先）。"""
+    try:
+        if not SPOOL_DIR.exists():
+            return []
+        return sorted(SPOOL_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[notify] spool 扫描失败: {type(exc).__name__}: {exc}")
+        return []
+
+
+def spool_stats() -> dict:
+    """spool 健康指标（守卫 V5X-PUSH-SINGLE-CHANNEL 读取）。"""
+    try:
+        if not SPOOL_DIR.exists():
+            return {"pending": 0, "oldest_hours": 0.0, "dead": 0, "dir": str(SPOOL_DIR)}
+        files = spool_pending()
+        oldest_h = 0.0
+        if files:
+            oldest_h = (time.time() - files[0].stat().st_mtime) / 3600.0
+        dead_dir = SPOOL_DIR / "dead"
+        dead = len(list(dead_dir.glob("*.json"))) if dead_dir.exists() else 0
+        return {
+            "pending": len(files),
+            "oldest_hours": round(oldest_h, 1),
+            "dead": dead,
+            "dir": str(SPOOL_DIR),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"pending": -1, "oldest_hours": -1.0, "dead": -1,
+                "dir": str(SPOOL_DIR), "error": f"{type(exc).__name__}: {exc}"}
+
+
 def _ledger(source: str, channel: str, ok: bool, title: str) -> None:
     """全来源发送留痕（CL-20261112-06 P1），旁路：绝不因留痕失败影响推送。
 
@@ -146,10 +261,14 @@ def _ledger(source: str, channel: str, ok: bool, title: str) -> None:
 
 def send_notify(title: str, content: str, fallback_webhook: str = "",
                 source: str = "") -> tuple[bool, str]:
-    """统一发送入口：主通道 pushplus → 失败降级备用 webhook。
+    """统一发送入口：主通道 pushplus → 失败降级备用 webhook → 仍失败落 spool。
 
     返回 (是否送达, 实际通道名)。``source`` 标记来源（alert / v5x / brief…），
     仅用于 ``ops.push_send_ledger`` 留痕，不改变任何既有调用语义。
+
+    ``via="spool"`` 表示两条通道都没送达、消息已落盘待重放——调用方仍应把
+    ``ok=False`` 当作"本轮未送达"处理（重试计数/信号补发逻辑不变），但消息
+    不再永久丢失：``push_spool_replay`` 会在通道恢复后补发。
     """
     if send_pushplus(title, content):
         _ledger(source, "pushplus", True, title)
@@ -159,8 +278,13 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
         if send_webhook(fallback_webhook, title, content):
             _ledger(source, "webhook", True, title)
             return True, "webhook"
-    _ledger(source, "none", False, title)
-    return False, "none"
+    # CL-20261129-11：两条通道都失败 → 落盘待重放，而非直接丢弃
+    saved = spool_write(title, content, source=source, reason="all_channels_failed")
+    _ledger(source, "spool" if saved else "none", False, title)
+    if saved:
+        logger.warning(f"[notify] 全部通道失败，已落 spool 待重放: {title}")
+    return False, ("spool" if saved else "none")
 
 
-__all__ = ["send_pushplus", "send_webhook", "send_notify"]
+__all__ = ["send_pushplus", "send_webhook", "send_notify",
+           "spool_write", "spool_pending", "spool_stats", "SPOOL_DIR"]

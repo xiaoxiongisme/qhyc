@@ -1817,6 +1817,7 @@ def _five_min_exit_job() -> None:
 
     盘中轮询 five_min_exit_plan 的 OPEN 计划，按 5M-EXIT-CALIBER 口径决策，
     触发则经 /execution/sim/orders 下 CLOSE 单（强制 SIM），回写动作并关计划。
+    轮询节奏 = 每 5 分钟（CL-20261129-09），与回测的 5m bar 决策粒度对齐。
 
     安全口径（与开仓作业对称，任一不满足即跳过/fail-loud）：
       1. ``cfg_feature_switch.five_min_exit_scan_enabled`` 必须 on（默认 off）；
@@ -1860,9 +1861,17 @@ def _five_min_exit_job() -> None:
             if ex_mode == "evx":
                 # CL-20261129-02 · EVX：先用最新收盘推进峰值/保本/吊灯止损并落库，
                 # 再用更新后的 cur_stop 判触发（与 run_replay 因果重放同源）。
+                # CL-20261129-09：轮询改每 5 分钟，同一根 bar 可能被评估多次 →
+                # 仅在 stop/peak/保本位真的变化时才写库，避免写放大。
                 fields = exit_executor.update_evx_stop(plan, last_price=last_price)
-                with session_scope() as su:
-                    exit_executor.persist_evx_stop(su, plan["id"], fields)
+                changed = (
+                    abs(float(fields["cur_stop"]) - float(plan.get("cur_stop") or 0)) > 1e-9
+                    or abs(float(fields["peak_px"]) - float(plan.get("peak_px") or 0)) > 1e-9
+                    or bool(fields["be_done"]) != bool(plan.get("be_done"))
+                )
+                if changed:
+                    with session_scope() as su:
+                        exit_executor.persist_evx_stop(su, plan["id"], fields)
                 plan = {**plan, **fields}
             kind = exit_executor.decide(plan, last_price=last_price, now=now)
             n_eval += 1
@@ -2363,17 +2372,20 @@ def _build_scheduler() -> BlockingScheduler:
     )
     logger.info("[scheduler] registered five_min_s2_scan at :05/:35 (sim, S2, switch-gated)")
 
-    # 5m 模拟盘离场扫描（CL-20261124-06）：与 five_min_scan 同节奏 :05/:35，
-    # 内部独立开关 five_min_exit_scan_enabled 控制；默认 off，注册 ≠ 会平仓。
+    # 5m 模拟盘离场扫描（CL-20261124-06）：**每 5 分钟**，与回测的 5m bar 决策粒度对齐
+    # （CL-20261129-09 由 :05/:35 改 */5）。原 30 分钟轮询恒早于 minute_and_bars
+    # (:07/:37) 的落库时刻，导致每轮都在消费上一批数据、决策延迟≈30 分钟；
+    # 改 */5 后新落库的 bar 在 ≤5 分钟内被消费（数据本身刷新粒度仍由采集决定）。
+    # 内部独立开关 five_min_exit_sim_enabled 控制；默认 off，注册 ≠ 会平仓。
     sched.add_job(
         _five_min_exit_job,
-        trigger=CronTrigger(minute="5,35", timezone=settings.env.TZ),
+        trigger=CronTrigger(minute="*/5", timezone=settings.env.TZ),
         id="five_min_exit_scan",
         replace_existing=True,
         max_instances=1,
         coalesce=True,
     )
-    logger.info("[scheduler] registered five_min_exit_scan at :05/:35 (sim, switch-gated)")
+    logger.info("[scheduler] registered five_min_exit_scan every 5min (sim, switch-gated)")
 
     # 融合策略实时信号扫描：每个整点后 :05/:35 触发（小时线落盘后再生成信号/推送，
     # 与每小时 :00 的 hourly_collect 错开，避免重叠；与每日三次 ingest 并行，互不影响）
@@ -2813,6 +2825,24 @@ def _build_scheduler() -> BlockingScheduler:
     except Exception as e:
         logger.exception(f"[scheduler] 告警作业注册失败: {e}")
 
+    # CL-20261129-11：推送 spool 信箱重放。与 ops_alert_check（*/10）错开到
+    # :02/:12/…，避免同分钟争用推送额度（11-06 事故的教训）。
+    try:
+        sched.add_job(
+            _push_spool_replay_job,
+            trigger=CronTrigger(minute="2,12,22,32,42,52",
+                                timezone=settings.env.TZ),
+            id="push_spool_replay",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=600,
+        )
+        logger.info("[scheduler] registered push_spool_replay at :02/:12/… "
+                    "（全部通道失败的消息落盘后定期补发，CL-20261129-11）")
+    except Exception as e:  # noqa: BLE001
+        logger.exception(f"[scheduler] spool 重放作业注册失败: {e}")
+
     # 字典周期再同步作业：定期把 ops.scheduled_task.schedule 变更同步到内存作业，
     # 免重启即时生效（详见 app.ops.task_registry.resync_jobs_from_db）。
     # 默认每 5 分钟一次；若 DB 已登记 scheduler_resync 行，下方的 apply_registry_to_scheduler
@@ -3021,6 +3051,40 @@ def _alert_check_job() -> None:
             logger.info("[scheduler] alert check ok")
     except Exception as e:
         logger.exception(f"[scheduler] alert check failed: {e}")
+
+
+def _push_spool_replay_job() -> dict:
+    """推送 spool 信箱重放（CL-20261129-11）。
+
+    全部通道失败的消息由 ``notify.send_notify`` 落盘到 ``runtime/push_spool/``；
+    本作业定期重放，送达即删，超 72h 移入 ``dead/`` 留证。
+
+    为什么做成独立作业而不是塞进告警巡检：spool 里可能有**交易信号**，重放节奏
+    不该被 ``ALERT_ENABLED`` 开关或告警间隔绑死。
+    """
+    import sys as _sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "ops" / "push_spool_replay.py"
+    if not script.exists():
+        logger.error(f"[scheduler] 找不到脚本 {script}")
+        return {"error": "script_missing"}
+
+    try:
+        proc = subprocess.run([_sys.executable, str(script)],
+                              capture_output=True, text=True, timeout=600)
+        tail = (proc.stdout or "")[-300:]
+        logger.info(f"[scheduler] push_spool_replay exit={proc.returncode} tail={tail}")
+        # 退出码 1 = 有积压且一条都没送出去（通道不可用）→ 必须外抛，
+        # 否则「推送通道挂了」又会被记成 success（CL-20261109-06 同款失效模式）。
+        _require_subprocess_success(proc, "push_spool_replay")
+        return {"exit": proc.returncode, "tail": tail}
+    except subprocess.TimeoutExpired:
+        logger.warning("[scheduler] push_spool_replay timeout>600s")
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.exception(f"[scheduler] push_spool_replay failed: {e}")
+        raise
 
 
 def _factor_v1v6_job() -> None:
