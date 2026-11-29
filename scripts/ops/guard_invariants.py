@@ -9470,6 +9470,57 @@ def _c_5m_s2_caliber(c: Ctx) -> tuple[bool, str, str, str]:
         ("缺失/漂移：" + ",".join(bad) if bad else "")
 
 
+def _c_5m_dt_beijing_caliber(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261130-02 · 5m 时间戳必须按北京墙钟判时段，且夜盘不出订单意图。
+
+    实证实错（2026-11-30）：
+      * DB ``bar_5m.bucket = 2026-11-27 23:00+08 close=8781``，barstore 读成
+        ``15:00+00 close=8781``（pandas ``pd.read_sql`` 把 timestamptz 归一 UTC）；
+      * 研究脚本 ``prod_combo_research.py:127`` 用 ``tz_localize(None)`` 得
+        北京墙钟；生产 ``signals.py``/``indicators.py`` 却直接取 ``.dt.hour``
+        → 白盘门 [9,15) 实际选中北京 17–23 的 bar；
+      * 生产 6 笔 5m-sim 计划 signal_id 全为 13/14 点 UTC（北京 21/22 点）可证。
+
+    真引用断言：必须看到归一函数被 indicators/signals **实际调用**、runner
+    有扫描时段硬门；另用当前 DB 最新桶做一次数据级校验（防 pandas 行为漂移）。
+    """
+    ind = _5m_src("app", "strategies", "five_min", "indicators.py")
+    sig = _5m_src("app", "strategies", "five_min", "signals.py")
+    runner = _5m_src("app", "strategies", "five_min", "runner.py")
+    checks = {
+        "beijing_helper": ("def beijing_naive(" in ind
+                           and 'BEIJING_TZ = "Asia/Shanghai"' in ind),
+        "indicators_normalized": 'd["dt"] = beijing_naive(d["dt"])' in ind,
+        "trading_date_tz": "t.tz_convert(BEIJING_TZ)" in ind,
+        "signals_hour_tz": 'beijing_naive(ctx["dt"]).dt.hour' in sig,
+        "signals_dt_tz": 'list(beijing_naive(ctx["dt"]))' in sig,
+        "runner_session_gate": (
+            "def session_now_ok(" in runner
+            and "trade_now = session_now_ok(now, p)" in runner
+            and "if not trade_now:" in runner),
+        "db_bucket_beijing": False,
+    }
+    try:
+        import pandas as pd
+
+        from app.strategies.five_min.indicators import beijing_naive
+
+        raw = c.scalar("SELECT bucket FROM public.bar_5m "
+                       "WHERE symbol='PP888' ORDER BY bucket DESC LIMIT 1")
+        local_h = c.scalar(
+            "SELECT to_char(bucket AT TIME ZONE 'Asia/Shanghai','HH24')::int "
+            "FROM public.bar_5m WHERE symbol='PP888' ORDER BY bucket DESC LIMIT 1")
+        if raw is not None and local_h is not None:
+            got_h = int(beijing_naive(pd.Series([raw])).iloc[0].hour)
+            checks["db_bucket_beijing"] = got_h == int(local_h)
+    except Exception:  # noqa: BLE001 —— 数据不可判定时 FAIL，不用豁免掩盖
+        pass
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return not bad, "5m dt 按北京墙钟判时段且夜盘扫描不出订单意图", obs, \
+        ("缺失/漂移：" + ",".join(bad) if bad else "")
+
+
 def _c_5m_exit_poll_cadence(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-09：离场作业每 5 分钟轮询，与回测的 5m bar 决策粒度对齐。
 
@@ -10368,6 +10419,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-EXIT-CALIBER", "离场口径 fixed(1R=3ATR/TP1.5R) + evx(吊灯+保本) 双路互斥（CL-20261129-02）", "block", _c_5m_exit_caliber),
     # CL-20261129-02：S2 口径改成最终策略（W_TREND+EVX+38品种），默认白盘两族不受污染。
     ("5M-S2-CALIBER", "S2口径（W_TREND+EVX+38品种）真接线且默认两族未污染", "block", _c_5m_s2_caliber),
+    # CL-20261130-02：生产 dt 是 UTC-aware，研究是北京墙钟；不归一就会把
+    # 「白盘 9-15」扫成北京 17-23，且夜盘可能消费补写的白盘 bar。
+    ("5M-DT-BEIJING-CALIBER", "5m dt 按北京墙钟判时段且夜盘扫描不出订单意图", "block", _c_5m_dt_beijing_caliber),
     # CL-20261128-02：S2 独立扫描入口真接线，白盘扫描链路逐位不动。
     ("5M-S2-SCAN-WIRED", "5m S2 独立扫描作业真接线且白盘未污染", "block", _c_5m_s2_scan_wired),
     # CL-20261129-09：离场作业 5 分钟轮询（原 :05/:35 恒早于采集，延迟≈30min）。

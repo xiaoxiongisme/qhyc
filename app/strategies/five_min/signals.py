@@ -17,7 +17,7 @@ from typing import Any, Iterable
 import numpy as np
 import pandas as pd
 
-from app.strategies.five_min.indicators import DEFAULT_CFG
+from app.strategies.five_min.indicators import DEFAULT_CFG, beijing_naive
 
 
 @dataclass(frozen=True)
@@ -108,7 +108,7 @@ def _scan_s2(ctx: pd.DataFrame, p: dict[str, Any]) -> list[Signal]:
 
     lu = (ha > th) & np.r_[True, ha[:-1] <= th]   # hist_up010
     sd = (ha < -th) & np.r_[True, ha[:-1] >= -th]  # hist_dn010（对称镜像）
-    dts = list(ctx["dt"])
+    dts = list(beijing_naive(ctx["dt"]))
     out: list[Signal] = []
     for i in np.where(lu & valid & (direction == 1))[0]:
         out.append(Signal(int(i), 1, float(ha[i]), "hist_momentum", dts[int(i)]))
@@ -147,7 +147,9 @@ def scan_signals(ctx: pd.DataFrame, cfg: dict[str, Any] | None = None) -> list[S
 
     hist = ctx["hist"].to_numpy(float)
     atr = ctx["atr"].to_numpy(float)
-    hours = pd.to_datetime(ctx["dt"]).dt.hour.to_numpy()
+    # CL-20261130-02 · 防御性归一：attach_indicators 已把 dt 转成北京墙钟；
+    # 即便调用方直接塞进 aware UTC 的 ctx，也不能再用 UTC 小时判白盘。
+    hours = beijing_naive(ctx["dt"]).dt.hour.to_numpy()
     lo, hi = p["session"]
     # CL-20261129-09 · 半开区间 [lo, hi)：bar_5m 的 bucket 是**收盘标签**
     # （日盘首根 09:05、末根 15:00，实测无 09:00 桶），所以 hour==15 就是
@@ -162,7 +164,7 @@ def scan_signals(ctx: pd.DataFrame, cfg: dict[str, Any] | None = None) -> list[S
     le_ev = le_any & ~np.r_[False, le_any[:-1]]
     se_ev = se_any & ~np.r_[False, se_any[:-1]]
 
-    dts = list(ctx["dt"]) if "dt" in ctx else [None] * n
+    dts = list(beijing_naive(ctx["dt"])) if "dt" in ctx else [None] * n
     out: list[Signal] = []
     for i in np.where(le_ev & valid & (hist / np.maximum(atr, 1e-9) > p["hist_th"]))[0]:
         out.append(Signal(int(i), 1, float(hist[i] / atr[i]),

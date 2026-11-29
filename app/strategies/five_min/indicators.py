@@ -15,6 +15,29 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+#: CL-20261130-02 · 生产库 bar_5m.bucket 是 timestamptz，但 barstore 经
+#: ``pd.read_sql`` 读回会被 pandas 归一成 ``datetime64[ns, UTC]``（实测：
+#: DB ``2026-11-27 23:00+08 close=8781`` → barstore ``15:00+00 close=8781``）。
+#: 研究脚本用 cursor.fetchall() 拿 +08 的 Python datetime，再 tz_localize(None)
+#: 得到**北京墙钟**。两边都叫 dt，但 .dt.hour 差 8 小时——正是生产把
+#: 「白盘 9–15」扫成北京 17–23 的根因。统一在本层归一为北京墙钟 naive。
+BEIJING_TZ = "Asia/Shanghai"
+
+
+def beijing_naive(values) -> pd.Series:
+    """把 aware UTC 时间戳归一成北京墙钟 naive；naive 输入逐字保留（研究侧口径）。
+
+    生产侧 ``barstore.load`` 返回 aware UTC；研究侧 ``prod_combo_research``
+    传入的已是 naive 北京墙钟。此函数必须同时兼容两者，否则一旦用于研究
+    入口就会把回测时段整体平移 8 小时。
+    """
+    s = values if isinstance(values, pd.Series) else pd.Series(values)
+    s = pd.to_datetime(s)
+    if isinstance(s.dtype, pd.DatetimeTZDtype):
+        return s.dt.tz_convert(BEIJING_TZ).dt.tz_localize(None)
+    return s
+
+
 DEFAULT_CFG: dict[str, Any] = {
     "ema_fast": 21, "ema_slow": 60,
     # MACD 12/27/9：两族统一口径。研究侧 prod_combo_research 的
@@ -116,9 +139,16 @@ def wilder_atr(high: np.ndarray, low: np.ndarray, close: np.ndarray, n: int = 14
 
 
 def trading_date(ts: pd.Timestamp) -> pd.Timestamp:
-    """夜盘跨零点归前一自然日；白盘（本策略只用 9–15）不变。"""
-    d = ts.normalize()
-    return d - pd.Timedelta(days=1) if ts.hour < 3 else d
+    """夜盘跨零点归前一自然日；白盘（本策略只用 9–15）不变。
+
+    CL-20261130-02：入参可能仍是 aware UTC（直接调本函数时），先按北京
+    墙钟解释再判小时，避免用 UTC 小时把北京 09:05–10:55 归到前一交易日。
+    """
+    t = pd.Timestamp(ts)
+    if t.tzinfo is not None:
+        t = t.tz_convert(BEIJING_TZ).tz_localize(None)
+    d = t.normalize()
+    return d - pd.Timedelta(days=1) if t.hour < 3 else d
 
 
 def attach_indicators(bars: pd.DataFrame, daily: pd.DataFrame,
@@ -133,6 +163,10 @@ def attach_indicators(bars: pd.DataFrame, daily: pd.DataFrame,
     d = d.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
     if d.empty:
         return d
+    # CL-20261130-02 · 唯一归一入口：之后 session/daily_dir/Signal.dt/
+    # watch_row.bar_ts 全部使用北京墙钟，与研究回测逐口径一致。
+    if "dt" in d:
+        d["dt"] = beijing_naive(d["dt"])
     c = d["close"].to_numpy(float)
     ef = ema(c, p["ema_fast"])
     es = ema(c, p["ema_slow"])

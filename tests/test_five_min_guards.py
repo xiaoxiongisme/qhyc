@@ -43,6 +43,8 @@ EXPECTED_KEYS = {
     "5M-DATA-CADENCE",
     # CL-20261129-17：旧白盘池孤儿持仓清理 + 信号时效门（防「建了没人管」）
     "5M-ORPHAN-PLAN-FREE",
+    # CL-20261130-02：UTC dt 归一北京时间 + 夜盘扫描硬门
+    "5M-DT-BEIJING-CALIBER",
 }
 
 

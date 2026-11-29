@@ -13,7 +13,7 @@
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 import numpy as np
@@ -28,6 +28,21 @@ from app.strategies.five_min.signals import scan_signals
 
 DEFAULT_SYMBOLS = ("EB888", "SR888", "FG888", "JD888", "MA888",
                    "M888", "UR888", "PP888", "A888", "BU888")
+
+_SH_TZ = timezone(timedelta(hours=8))
+
+
+def session_now_ok(now: datetime | None, cfg: dict[str, Any] | None = None) -> bool:
+    """CL-20261130-02 · 扫描**当下**必须落在白盘时段（北京墙钟 [lo, hi)）。
+
+    这是信号时效门之外的第二道闸：即便某轮因数据补写拿到了旧白盘 bar，
+    只要扫描发生在夜盘，就绝不产生新意图。``now`` 为 naive 时按北京时间
+    解释，aware 时统一 astimezone 到北京时间；与 bar 的时区归一互不影响。
+    """
+    lo, hi = (cfg or DEFAULT_CFG).get("session", (9, 15))
+    n = now or datetime.now(_SH_TZ)
+    n = n.replace(tzinfo=_SH_TZ) if n.tzinfo is None else n.astimezone(_SH_TZ)
+    return int(lo) <= n.hour < int(hi)
 
 
 def load_contract_meta(session, symbols: list[str]) -> dict[str, dict[str, Any]]:
@@ -137,6 +152,9 @@ def scan_once(
     ``max_signal_age_bars``（CL-20261129-17）：信号时效门。None 时取 ``cfg``
     里的 ``max_signal_age_bars``（默认 2 根 bar = 10 分钟）；显式传值可覆盖，
     传 0 表示「信号必须落在最后一根 bar 上」。设 ``-1`` 或极大值等价于关闭。
+
+    CL-20261130-02 再叠加：扫描当下必须在 cfg['session'] 白盘时段（北京时间），
+    且所有 dt 统一按北京墙钟解释（见 :func:`beijing_naive`）。
     """
     from app.data import barstore
     from app.strategies.five_min.pool_position import PoolPositionGuard
@@ -169,6 +187,10 @@ def scan_once(
         meta = load_contract_meta(session, syms)
     guard = PoolPositionGuard() if pool_id else None
     out: list[dict[str, Any]] = []
+    # CL-20261130-02 · 扫描时段硬门：夜盘/午休扫到补写的白盘 bar 时，
+    # 即使 age_bars=0 也不得产生订单意图。watch_out 仍照常产出（盘前/预警
+    # 作业可能在时段外调用 scan_once 复用指标）。
+    trade_now = session_now_ok(now, p)
     if watch_out is not None:
         from app.strategies.five_min.brief import watch_row
     for sym in syms:
@@ -189,6 +211,8 @@ def scan_once(
             w = watch_row(sym, ctx, float(m["mult"]), p)
             if w is not None:
                 watch_out.append(w)
+        if not trade_now:
+            continue
         sigs = scan_signals(ctx, p)
         if not sigs:
             continue
