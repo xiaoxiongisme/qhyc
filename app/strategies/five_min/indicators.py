@@ -30,27 +30,35 @@ DEFAULT_CFG: dict[str, Any] = {
     "limit_wait": 1,            # 限价成交等待根数（研究 wait=2）
 }
 
-# CL-20261128-01 · S2 幸存结构（全组合五道检验唯一通过者）预设。
-# 研究出处：combo_final_check.py CORE[1] + combo_enumerate.build_triggers/build_filters
-#   trigger=hist_up010 (ha>0.10 & pha<=0.10, ha=hist/a14 无方向)
-#   dir_long(daily_dir>0) + sess_night(session=='night') + atr_hi(atr_pct_rank>0.7)
-#   dir=+1, sl=3, tp=4.5, off=0.3, wait=2, H=96
-# 与生产默认白盘两族**隔离**：调用方显式传 cfg=S2_PRESET 才生效。
-# 注意 MACD12/26 是研究 labeled_features 口径；生产 Wilder14 ATR 在 scan 取尾部
-# 1200 根时与研究 ATR 收敛（仅 seed 差异），信号点等价。
+# CL-20261129-02 · S2 口径改成「最终策略」：W_TREND(trend_pullback) + next_open
+# + EVX(1.75ATR 初损 / 2ATR 吊灯 / 1ATR 保本、无止盈)，跑白名单全 38 品种。
+# 研究出处：prod_combo_research.py 216 组原子规则对拍的收益/回撤最优配置
+#   W_TREND|NO|EVX：IS +92,617 / OOS +112,399 / 回撤 7,588 / Calmar 5.12。
+# 用户 2026-11-29 拍板：取消原 EB 夜盘动能独有口径，S2 以最终策略为唯一口径观察。
+# 与默认白盘两族（W_UNION + 固定止盈）的差异仅在：只要 trend_pullback 族 + EVX 离场。
 S2_PRESET: dict[str, Any] = {
     "ema_fast": 21, "ema_slow": 60,
-    "macd_fast": 12, "macd_slow": 26, "macd_signal": 9,
+    "macd_fast": 12, "macd_slow": 27, "macd_signal": 9,
     "atr_n": 14, "daily_ema_fast": 20, "daily_ema_slow": 60,
-    "hist_th": 0.10, "session": "night",
-    "risk_r": 500.0, "sl_atr": 3.0, "tp_atr": 4.5,
-    "families": ("hist_momentum",),
-    "atr_rank_min": 0.7,
-    "limit_off_atr": 0.3, "limit_wait": 2,
+    "hist_th": 0.10, "session": (9, 15),
+    "risk_r": 500.0,
+    "families": ("trend_pullback",),
+    # EVX 离场（no fixed TP）；这些字段供 engine/exit_executor 走吊灯+保本分支。
+    "sl_atr": 1.75, "tp_atr": None,
+    "trail_atr": 2.0, "be_atr": 1.0, "exit_mode": "evx",
+    "limit_off_atr": 0.0, "limit_wait": 1,
+    "atr_rank_min": None,
 }
 
-# S2 仅 EB（苯乙烯）；品种门由调用方通过 symbols 参数注入，守卫钉死此常量。
-S2_SYMBOLS: tuple[str, ...] = ("EB888",)
+# CL-20261129-02 · S2 品种门：白名单全 38 品种（888 主连）。
+# 与原口径（EB 独有）隔离；调用方通过 symbols 注入，守卫钉死此常量。
+S2_SYMBOLS: tuple[str, ...] = (
+    "A888", "AO888", "AP888", "BR888", "BU888", "C888", "CF888", "EB888",
+    "EG888", "FG888", "FU888", "HC888", "I888", "JD888", "JM888", "L888",
+    "M888", "MA888", "OI888", "P888", "PF888", "PK888", "PP888", "PX888",
+    "RB888", "RM888", "SA888", "SF888", "SH888", "SI888", "SM888", "SP888",
+    "SR888", "SS888", "TA888", "UR888", "V888", "Y888",
+)
 
 
 def ema(x: np.ndarray, n: int) -> np.ndarray:

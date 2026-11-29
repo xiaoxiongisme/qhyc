@@ -140,11 +140,21 @@ def scan_once(
         limit_off = float(p.get("limit_off_atr", 0.0) or 0.0)
         if limit_off > 0:
             entry_px = round(entry_px - s.side * limit_off * a, 6)
-        plan = ExitPlan(entry_px, s.side, a, float(p["sl_atr"]), float(p["tp_atr"]), lots)
+        # CL-20261129-02 · EVX opt-in：exit_mode='evx' 时构造吊灯+保本计划，
+        # tp_atr=None（无止盈），并把 trail/be/atr 写进 payload 供 scheduler 落库。
+        exit_mode = str(p.get("exit_mode", "fixed") or "fixed")
+        if exit_mode == "evx":
+            plan = ExitPlan(entry_px, s.side, a, float(p["sl_atr"]), None, lots,
+                            exit_mode="evx", trail_atr=float(p["trail_atr"]),
+                            be_atr=float(p["be_atr"]))
+        else:
+            plan = ExitPlan(entry_px, s.side, a, float(p["sl_atr"]), float(p["tp_atr"]), lots)
+        payload = plan.to_exit_guard_payload()
+        payload["atr"] = a
         intent = {
             "status": "READY", "symbol_continuous": sym, "signal": s.as_dict(),
             "price_type": "LIMIT", "lots": lots, "risk_r": float(p["risk_r"]),
-            "atr": a, "entry_px": entry_px, "exit_plan": plan.to_exit_guard_payload(),
+            "atr": a, "entry_px": entry_px, "exit_plan": payload,
             "fee_per_side": _fee_per_side(m, entry_px),
             "price_space": "raw", "pool_id": pool_id,
         }

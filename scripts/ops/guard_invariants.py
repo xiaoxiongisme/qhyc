@@ -8796,19 +8796,23 @@ def _c_5m_complete_gate(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_5m_exit_caliber(c: Ctx) -> tuple[bool, str, str, str]:
-    """exit_guard 口径：1R≙3ATR、止盈 1.5R（CL-20261128-01）、tp1 禁用、手数用 3ATR 风险。"""
+    """5m 离场口径（CL-20261129-02）：fixed 模式 1R≙3ATR/TP1.5R/tp1禁用（白盘逐字不变）；
+    evx 模式（S2）1.75ATR初损+2ATR吊灯+1ATR保本、无止盈。两条路径必须同时在线且互斥。"""
     src = _5m_src("app", "strategies", "five_min", "engine.py")
     checks = {
-        "r_unit_3atr": bool(re.search(r"sl_atr\s*\*\s*self\.atr", src)),
-        "tp_atr_4_5": bool(re.search(r"tp_atr\s*:\s*float\s*=\s*4\.5", src)),
-        "tp_1_5r": "tp_atr / self.sl_atr" in src,
+        "r_unit_sl_atr": bool(re.search(r"sl_atr\s*\*\s*self\.atr", src)),
+        "fixed_tp_1_5r": "return self.tp_atr / self.sl_atr" in src,
         "tp1_disabled": '"tp1_r": None' in src,
         "risk_lots": bool(re.search(r"risk_r\s*/\s*\(sl_atr\s*\*\s*atr\s*\*\s*mult\)", src)),
+        # EVX 分支（CL-20261129-02）真实存在且互斥
+        "evx_mode_branch": 'exit_mode == "evx"' in src,
+        "evx_no_tp": '"tp2_r": None' in src,
+        "evx_trail": "trail_atr" in src and "be_atr" in src,
     }
     bad = [k for k, v in checks.items() if not v]
-    return not bad, "5m 离场口径 1R=3ATR / TP=1.5R / tp1 禁用", \
+    return not bad, "5m 离场口径 fixed(1R=3ATR/TP1.5R) + evx(吊灯+保本) 双路互斥", \
         "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
-        ("口径漂移：" + ",".join(bad) + " → init_stop 传 1ATR 会让手数/止盈全错" if bad else "")
+        ("口径漂移：" + ",".join(bad) + " → fixed 误改或 EVX 分支缺失" if bad else "")
 
 
 def _c_5m_limit_order(c: Ctx) -> tuple[bool, str, str, str]:
@@ -9094,60 +9098,61 @@ def _c_5m_exit_wired(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_5m_s2_caliber(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261128-01：S2 幸存结构口径真接线（防「预设建了没人读/口径漂移」）。
+    """CL-20261129-02：S2 口径改成「最终策略」= W_TREND + EVX + 38 品种（用户拍板）。
 
-    实证来源：全组合五道检验唯一幸存 S2（combo_final_check.CORE[1]）=
-      EB 夜盘 hist_up010 动能做多 + 日线多 + 高波动门，SL3/TP4.5(1.5R)、限价 off0.3/wait2。
-    真实引用断言（AST 级 + 文字规则）：
-      * indicators 定义 S2_PRESET（MACD12/26、session=night、atr_rank_min=0.7、
-        limit_off=0.3、tp=4.5）且产出 hist_atr_raw/atr_pct_rank/session 三列；
-      * signals 有 hist_momentum 族且 scan_signals 在启用时路由到 _scan_s2；
-      * engine/runner 真实消费 limit_off_atr/limit_wait（限价偏移落成交价）；
-      * 离场 TP 固定 1.5R（engine tp_atr=4.5 + exit_executor tp_r=1.5）；
-      * S2 opt-in：默认 families 不含 hist_momentum（不污染现有白盘两族）。
+    实证来源：生产库只读 216 组原子规则对拍，W_TREND|NO|EVX 为收益/回撤最优
+      （IS +92,617 / OOS +112,399 / 回撤 7,588 / Calmar 5.12）。
+    新口径（与旧 EB 夜盘动能逐条相反）：
+      * S2_PRESET：families=trend_pullback、session=(9,15)、MACD12/27、
+        sl=1.75、tp=None、exit_mode=evx、trail=2、be=1、limit_off=0；
+      * S2_SYMBOLS：白名单全 38 品种（不再 EB 独有）；
+      * engine/runner/exit_executor 真实消费 EVX 参数；
+      * 默认白盘两族（DEFAULT_CFG）逐字不污染。
     """
     ind = _5m_src("app", "strategies", "five_min", "indicators.py")
-    sig = _5m_src("app", "strategies", "five_min", "signals.py")
     eng = _5m_src("app", "strategies", "five_min", "engine.py")
     runner = _5m_src("app", "strategies", "five_min", "runner.py")
     executor = _5m_src("app", "strategies", "five_min", "exit_executor.py")
+    # 提取 S2_PRESET 与 S2_SYMBOLS 定义体做字面断言
+    preset = ind[ind.find("S2_PRESET"):ind.find("S2_SYMBOLS")] if "S2_PRESET" in ind else ""
+    syms = ind[ind.find("S2_SYMBOLS"):] if "S2_SYMBOLS" in ind else ""
+    syms = syms[:syms.find("def ")] if "def " in syms else syms
     checks = {
         "s2_preset": 'S2_PRESET: dict[str, Any]' in ind,
-        "s2_symbols": 'S2_SYMBOLS: tuple[str, ...] = ("EB888",)' in ind,
-        "macd_12_26": bool(re.search(r'"macd_fast":\s*12,\s*"macd_slow":\s*26', ind)),
-        "session_night": '"session": "night"' in ind,
-        "atr_rank_min_07": '"atr_rank_min": 0.7' in ind,
-        "limit_off_03": '"limit_off_atr": 0.3' in ind,
-        "tp_4_5": '"tp_atr": 4.5' in ind,
-        "col_hist_atr_raw": 'd["hist_atr_raw"]' in ind,
-        "col_atr_rank": 'd["atr_pct_rank"]' in ind,
-        "col_session": 'd["session"]' in ind,
-        "family_hist_momentum": 'family == "hist_momentum"' in sig,
-        "routes_s2": '"hist_momentum" in p["families"]' in sig and "_scan_s2(ctx, p)" in sig,
-        "engine_limit_off": 'limit_off = float(p.get("limit_off_atr"' in eng,
-        "runner_limit_off": 'limit_off = float(p.get("limit_off_atr"' in runner,
-        "tp_1_5_executor": "abs(float(tp_r) - 1.5)" in executor,
-        # 默认两族不被污染：DEFAULT_CFG 的 families 仍是原两族
+        "trend_pullback": '"families": ("trend_pullback",)' in preset,
+        "session_white": '"session": (9, 15)' in preset,
+        "macd_12_27": bool(re.search(r'"macd_fast":\s*12,\s*"macd_slow":\s*27', preset)),
+        "sl_1_75": '"sl_atr": 1.75' in preset,
+        "tp_none": '"tp_atr": None' in preset,
+        "exit_mode_evx": '"exit_mode": "evx"' in preset,
+        "trail_be": '"trail_atr": 2.0' in preset and '"be_atr": 1.0' in preset,
+        "limit_off_0": '"limit_off_atr": 0.0' in preset,
+        # 38 品种：数 S2_SYMBOLS 里的 888 代码个数
+        "symbols_38": syms.count('888') == 38,
+        "engine_evx_branch": 'exit_mode == "evx"' in eng,
+        "runner_evx_payload": 'exit_mode = str(p.get("exit_mode"' in runner,
+        "executor_evx_update": "update_evx_stop" in executor and "decide_evx" in executor,
+        # 默认两族不被污染：仍含 macd_cross
         "default_unpolluted": '"families": ("trend_pullback", "macd_cross")' in ind,
     }
     bad = [k for k, v in checks.items() if not v]
     obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
-    return not bad, "5m S2 口径（EB夜盘动能+1.5R）真接线且默认两族未污染", obs, \
+    return not bad, "5m S2 口径（W_TREND+EVX+38品种）真接线且默认两族未污染", obs, \
         ("缺失/漂移：" + ",".join(bad) if bad else "")
 
 
 def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261128-02：S2 独立扫描作业真接线（防「预设建了没人扫」与「污染白盘」）。
+    """CL-20261129-02：S2 独立扫描作业真接线（防「预设建了没人扫」与「污染白盘」）。
 
-    实证来源：CL-20261128-01@718654d 上线 S2_PRESET 后，生产 _five_min_scan_job
-    仍传 DEFAULT_SYMBOLS + 默认 cfg（白盘两族），S2 从无样本，CL-22-01 P3 无法收口。
-    本守卫钉死 S2 扫描入口是**独立作业**且白盘链路逐位不动：
+    实证来源：CL-20261128-02@592aad7 上线 S2 独立扫描作业；CL-20261129-02
+    把 S2 口径改成最终策略后，扫描接线机制不变（仍独立作业 + pool 隔离），
+    仅离场计划要写 EVX 字段。本守卫钉死：
       * 三处注册齐：DB task five_min_s2_scan / JobSpec / scheduler 函数；
       * 作业源码真实调用 scan_once(s, S2_SYMBOLS, cfg=S2_PRESET, pool_id=5m-s2-sim)
         与 submit_sim_order（同一落单端点，非另起逻辑）；
-      * 独立开关 five_min_s2_sim_enabled 注册且默认 off（去掉 _enabled 后无同名
-        task，规避 CL-06 双开关冲突）；
-      * broker 非 sim fail-loud、夜盘信号前缀 5M-S2: 隔离；
+      * 独立开关 five_min_s2_sim_enabled 注册（默认 off，打开由 CL-20261129-03 控制）；
+      * broker 非 sim fail-loud、信号前缀 5M-S2: 隔离、离场前缀 5M-S2-EXIT:；
+      * EVX 离场计划字段真实落库（exit_mode=evx + trail/be/atr）；
       * **白盘未被污染**：_five_min_scan_job 仍传 DEFAULT_SYMBOLS、开关名未变。
     """
     import ast as _ast
@@ -9164,8 +9169,12 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "switch_guard": '_switch_on("five_min_s2_sim_enabled"' in sched,
         "broker_fail_loud": "5m S2 模拟盘 broker 非 sim" in sched,
         "signal_prefix_isolated": '"signal_id": f"5M-S2:' in sched or 'signal_id=f"5M-S2:' in sched,
+        "exit_prefix_isolated": "5M-S2-EXIT:" in sched,
         "pool_isolated": 'pool_id="5m-s2-sim"' in sched,
         "exit_plan_written": "build_exit_plan(" in sched and 'pool_id="5m-s2-sim"' in sched,
+        # CL-20261129-02 · EVX 离场字段真实落库 + 盘中动态更新
+        "evx_plan_written": 'exit_mode="evx"' in sched and "trail_atr=float(ep" in sched,
+        "evx_dynamic_update": "update_evx_stop" in sched and "persist_evx_stop" in sched,
     }
     # 白盘作业逐位不动：函数仍在，且仍传 DEFAULT_SYMBOLS（未被改成 S2_SYMBOLS）。
     checks["white_job_intact"] = "def _five_min_scan_job(" in sched and \
@@ -9192,11 +9201,11 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
         sw = c.rows("SELECT enabled FROM cfg_feature_switch "
                     "WHERE switch_key='five_min_s2_sim_enabled'")
         checks["switch_registered"] = bool(sw)
-        checks["switch_default_off"] = bool(sw) and not bool(sw[0][0])
+        # CL-20261129-03 打开开关后 enabled=true 属预期；守卫只要求注册，不再要求 off
         task = c.rows("SELECT enabled FROM ops.scheduled_task WHERE task_id='five_min_s2_scan'")
         checks["db_job"] = bool(task)
     except Exception:  # noqa: BLE001
-        checks["switch_registered"] = checks["switch_default_off"] = checks["db_job"] = False
+        checks["switch_registered"] = checks["db_job"] = False
     bad = [k for k, v in checks.items() if not v]
     obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
     return not bad, "5m S2 独立扫描作业真接线且白盘未污染", obs, \
@@ -9466,9 +9475,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-BAR-FRESH", "策略池逐品种 bar_5m 追平已收完桶", "block", _c_5m_bar_fresh),
     ("5M-BAR-GRID", "策略池 bar_5m 标签全在合法网格", "block", _c_5m_bar_grid),
     ("5M-COMPLETE-GATE", "完备性门存在且被扫描器真实调用", "block", _c_5m_complete_gate),
-    ("5M-EXIT-CALIBER", "离场口径 1R=3ATR / TP=1.5R / tp1 禁用（CL-20261128-01）", "block", _c_5m_exit_caliber),
-    # CL-20261128-01：S2 幸存结构 opt-in 能力真接线，默认白盘两族不受污染。
-    ("5M-S2-CALIBER", "S2口径（EB夜盘动能+1.5R）真接线且默认两族未污染", "block", _c_5m_s2_caliber),
+    ("5M-EXIT-CALIBER", "离场口径 fixed(1R=3ATR/TP1.5R) + evx(吊灯+保本) 双路互斥（CL-20261129-02）", "block", _c_5m_exit_caliber),
+    # CL-20261129-02：S2 口径改成最终策略（W_TREND+EVX+38品种），默认白盘两族不受污染。
+    ("5M-S2-CALIBER", "S2口径（W_TREND+EVX+38品种）真接线且默认两族未污染", "block", _c_5m_s2_caliber),
     # CL-20261128-02：S2 独立扫描入口真接线，白盘扫描链路逐位不动。
     ("5M-S2-SCAN-WIRED", "5m S2 独立扫描作业真接线且白盘未污染", "block", _c_5m_s2_scan_wired),
     ("5M-LIMIT-ORDER", "限价单 price_type 全链路（API/DB/payload）", "block", _c_5m_limit_order),

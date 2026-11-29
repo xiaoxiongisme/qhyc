@@ -44,10 +44,14 @@ def build_exit_plan(
     entry_px: float,
     init_stop: float,
     r_unit: float,
-    tp_r: float = 1.5,
+    tp_r: float | None = 1.5,
     account: str = "SIM",
     channel: str = "SIM",
     pool_id: str | None = None,
+    exit_mode: str = "fixed",
+    trail_atr: float | None = None,
+    be_atr: float | None = None,
+    atr: float | None = None,
 ) -> dict[str, Any]:
     """按 5M-EXIT-CALIBER 构造一份离场计划（纯计算，不落库）。
 
@@ -61,15 +65,23 @@ def build_exit_plan(
         raise ValueError(f"[fail-loud] lots 必须为正，收到 {lots!r}")
     if float(entry_px) <= 0 or float(init_stop) <= 0 or float(r_unit) <= 0:
         raise ValueError("[fail-loud] entry_px/init_stop/r_unit 必须为正")
-    if abs(float(tp_r) - 1.5) > 1e-9:
-        raise ValueError(f"[fail-loud] 5m 止盈口径固定 1.5R，收到 {tp_r!r}")
-    sign = 1.0 if d == "LONG" else -1.0
-    tp_px = round(float(entry_px) + sign * 1.5 * float(r_unit), 6)
     # 自洽校验：init_stop 必须与 entry 相距正好 1R（否则 R 口径被污染）
     if abs(abs(float(entry_px) - float(init_stop)) - float(r_unit)) > max(1e-4, r_unit * 1e-4):
         raise ValueError(
             f"[fail-loud] |entry-init_stop|={abs(float(entry_px)-float(init_stop)):.4f} "
             f"≠ r_unit={float(r_unit):.4f}，5m 1R 口径不一致")
+    sign = 1.0 if d == "LONG" else -1.0
+    if exit_mode == "evx":
+        # CL-20261129-02 · EVX：无止盈，吊灯/保本由盘中动态维护。
+        if trail_atr is None or trail_atr <= 0 or be_atr is None or be_atr < 0:
+            raise ValueError(f"[fail-loud] EVX 需 trail_atr>0, be_atr>=0，收到 {trail_atr}/{be_atr}")
+        if atr is None or float(atr) <= 0:
+            raise ValueError("[fail-loud] EVX 需 atr>0 以计算吊灯距离")
+        tp_px = None
+    else:
+        if abs(float(tp_r) - 1.5) > 1e-9:
+            raise ValueError(f"[fail-loud] fixed 模式止盈口径固定 1.5R，收到 {tp_r!r}")
+        tp_px = round(float(entry_px) + sign * 1.5 * float(r_unit), 6)
     return {
         "signal_id": str(signal_id),
         "open_order_id": open_order_id,
@@ -86,15 +98,26 @@ def build_exit_plan(
         "channel": str(channel),
         "pool_id": pool_id,
         "status": "OPEN",
+        "exit_mode": exit_mode,
+        "trail_atr": float(trail_atr) if trail_atr is not None else None,
+        "be_atr": float(be_atr) if be_atr is not None else None,
+        "atr": float(atr) if atr is not None else None,
+        # 动态字段（EVX 盘中更新）
+        "peak_px": float(entry_px),
+        "be_done": False,
+        "cur_stop": float(init_stop),
     }
 
 
 def to_guard_plan(plan: dict[str, Any]) -> dict[str, Any]:
-    """把 5m 计划映射成 exit_guard.evaluate 能消费的 plan dict。
+    """把 5m fixed 计划映射成 exit_guard.evaluate 能消费的 plan dict。
 
     关键：把 tp1 / time_stop / trail 全部置空，只留 HARD_STOP 与 1.5R TP2，
     使 evaluate 的返回严格是「二选一、全手数」两条路径之一。
+    EVX 模式不走此映射（由 decide_evx 独立判定）。
     """
+    if plan.get("exit_mode") == "evx":
+        raise ValueError("[fail-loud] EVX 计划不得走 to_guard_plan")
     return {
         "direction": plan["direction"],
         "entry_px": float(plan["entry_px"]),
@@ -112,14 +135,55 @@ def to_guard_plan(plan: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def update_evx_stop(plan: dict[str, Any], *, last_price: float) -> dict[str, Any]:
+    """CL-20261129-02 · EVX 盘中更新：按最新收盘推进峰值/保本/吊灯止损。
+
+    纯函数，返回新的可变字段 dict（peak_px/be_done/cur_stop），供调用方落库。
+    与 run_replay 的 EVX 分支逐字同源：收盘价判峰、浮盈≥be_atr 保本、
+    吊灯=峰值∓trail_atr×ATR，取 init_stop 与吊灯中更优者。
+    """
+    if plan.get("exit_mode") != "evx":
+        raise ValueError("[fail-loud] update_evx_stop 仅用于 EVX 计划")
+    d = str(plan["direction"]).upper()
+    entry = float(plan["entry_px"])
+    init = float(plan["init_stop"])
+    a = float(plan["atr"])
+    trail_atr = float(plan["trail_atr"])
+    be_atr = float(plan["be_atr"])
+    px = float(last_price)
+    peak = float(plan.get("peak_px", entry))
+    be_done = bool(plan.get("be_done", False))
+    favourable = (px - entry) if d == "LONG" else (entry - px)
+    if favourable >= be_atr * a:
+        be_done = True
+    peak = max(peak, px) if d == "LONG" else min(peak, px)
+    trail = (peak - trail_atr * a) if d == "LONG" else (peak + trail_atr * a)
+    stop = max(init, trail) if d == "LONG" else min(init, trail)
+    if be_done:
+        stop = max(stop, entry) if d == "LONG" else min(stop, entry)
+    return {"peak_px": peak, "be_done": be_done, "cur_stop": stop}
+
+
+def decide_evx(plan: dict[str, Any], *, last_price: float) -> str | None:
+    """EVX 触发判定：最新收盘触及 cur_stop → TRAIL（全手数平仓）。"""
+    if plan.get("exit_mode") != "evx":
+        raise ValueError("[fail-loud] decide_evx 仅用于 EVX 计划")
+    stop = float(plan.get("cur_stop", plan["init_stop"]))
+    d = str(plan["direction"]).upper()
+    px = float(last_price)
+    hit = (px <= stop) if d == "LONG" else (px >= stop)
+    return "TRAIL" if hit else None
+
+
 def decide(plan: dict[str, Any], *, last_price: float, mult: float = 1.0,
            now: datetime | None = None) -> str | None:
-    """返回应触发的离场类型 ``HARD_STOP`` / ``TP`` / None（不触发）。
+    """返回应触发的离场类型。
 
-    直接用 exit_guard.evaluate；因 to_guard_plan 已置空 tp1/time_stop/trail，
-    只可能返回 HARD_STOP 或 TP2 两类信号。多类同时出现时按 HARD_STOP 优先
-    （防守优先，与 exit_guard 的 HARD_STOP first 一致）。
+    * EVX 模式：先 update_evx_stop（调用方负责落库）后用 decide_evx，返回 TRAIL/None；
+    * fixed 模式：exit_guard.evaluate，返回 HARD_STOP / TP / None。
     """
+    if plan.get("exit_mode") == "evx":
+        return decide_evx(plan, last_price=last_price)
     from app.execution.exit_guard import evaluate
 
     sigs = evaluate(
@@ -135,10 +199,12 @@ def decide(plan: dict[str, Any], *, last_price: float, mult: float = 1.0,
 UPSERT_PLAN = text("""
 INSERT INTO five_min_exit_plan
     (signal_id, open_order_id, symbol_continuous, real_symbol, exchange, direction,
-     lots, entry_px, init_stop, r_unit, tp_px, account, channel, pool_id, status)
+     lots, entry_px, init_stop, r_unit, tp_px, account, channel, pool_id, status,
+     exit_mode, trail_atr, be_atr, atr, peak_px, be_done, cur_stop)
 VALUES
     (:signal_id, :open_order_id, :symbol_continuous, :real_symbol, :exchange, :direction,
-     :lots, :entry_px, :init_stop, :r_unit, :tp_px, :account, :channel, :pool_id, 'OPEN')
+     :lots, :entry_px, :init_stop, :r_unit, :tp_px, :account, :channel, :pool_id, 'OPEN',
+     :exit_mode, :trail_atr, :be_atr, :atr, :peak_px, :be_done, :cur_stop)
 ON CONFLICT (signal_id) DO NOTHING
 RETURNING id
 """)
@@ -152,10 +218,30 @@ def persist_plan(session: Session, plan: dict[str, Any]) -> int | None:
         "exchange": plan["exchange"], "direction": plan["direction"],
         "lots": plan["lots"], "entry_px": plan["entry_px"],
         "init_stop": plan["init_stop"], "r_unit": plan["r_unit"],
-        "tp_px": plan["tp_px"], "account": plan["account"], "channel": plan["channel"],
+        "tp_px": plan.get("tp_px"), "account": plan["account"], "channel": plan["channel"],
         "pool_id": plan.get("pool_id"),
+        "exit_mode": plan.get("exit_mode", "fixed"),
+        "trail_atr": plan.get("trail_atr"), "be_atr": plan.get("be_atr"),
+        "atr": plan.get("atr"), "peak_px": plan.get("peak_px"),
+        "be_done": bool(plan.get("be_done", False)),
+        "cur_stop": plan.get("cur_stop", plan["init_stop"]),
     }).first()
     return int(row[0]) if row else None
+
+
+UPDATE_EVX_STOP = text("""
+UPDATE five_min_exit_plan
+SET peak_px = :peak, be_done = :be, cur_stop = :stop, updated_at = now()
+WHERE id = :i AND status = 'OPEN' AND exit_mode = 'evx'
+""")
+
+
+def persist_evx_stop(session: Session, plan_id: int, fields: dict[str, Any]) -> None:
+    """EVX 盘中把动态止损字段落库（仅 OPEN 的 evx 计划）。"""
+    session.execute(UPDATE_EVX_STOP, {
+        "peak": fields["peak_px"], "be": bool(fields["be_done"]),
+        "stop": fields["cur_stop"], "i": plan_id,
+    })
 
 
 def open_plans(session: Session) -> list[dict[str, Any]]:
