@@ -24,21 +24,27 @@ from app.strategies.five_min.signals import Signal
 
 @dataclass(frozen=True)
 class ExitPlan:
-    """qhyc ``exit_guard`` 口径对齐层：1R ≙ 止损距离 = 3ATR，止盈 = 1.5R。
+    """离场计划对齐层。
+
+    两种模式（CL-20261129-02）：
+    * 默认 ``fixed``：1R ≙ 3ATR，止盈 1.5R（4.5ATR），白盘两族口径逐字不变。
+    * ``evx``（S2/最终策略）：1.75ATR 初损 + 2ATR 吊灯 + 1ATR 保本、无止盈。
+      EVX 的吊灯/保本由 :func:`run_replay` 因果重放、由 exit_executor 盘中动态更新。
 
     ⚠ 不要再把 ``init_stop`` 传成 entry±1ATR：那样 r_unit 会变成 1ATR，
     手数与止盈全错（CL-20261121-04 风险登记）。
-
-    CL-20261128-01：TP 由 2.5R 改为 1.5R（4.5ATR），与全组合五道检验唯一
-    幸存结构 S2（EB 夜盘动能，SL3/TP4.5）口径一致。该裁决经用户拍板。
     """
 
     entry_px: float
     side: int
     atr: float
     sl_atr: float = 3.0
-    tp_atr: float = 4.5
+    tp_atr: float | None = 4.5
     lot_size: int = 0
+    # CL-20261129-02 EVX opt-in；默认 None/0 → 走原 fixed 路径，逐字兼容
+    exit_mode: str = "fixed"
+    trail_atr: float | None = None
+    be_atr: float | None = None
 
     @property
     def r_unit(self) -> float:
@@ -49,16 +55,35 @@ class ExitPlan:
         return self.entry_px - self.side * self.r_unit
 
     @property
-    def target_px(self) -> float:
+    def target_px(self) -> float | None:
+        if self.tp_atr is None:
+            return None
         return self.entry_px + self.side * self.tp_atr * self.atr
 
     @property
-    def tp_r(self) -> float:
-        """4.5ATR / 3ATR = 1.5R（CL-20261128-01，非 exit_guard 默认 tp1_r=1.0）。"""
+    def tp_r(self) -> float | None:
+        """fixed 模式 4.5/3=1.5R；EVX 模式无止盈 → None。"""
+        if self.tp_atr is None:
+            return None
         return self.tp_atr / self.sl_atr
 
     def to_exit_guard_payload(self) -> dict[str, Any]:
-        """交给 exit_guard 的最小口径映射；tp1 明确禁用，避免 3ATR 处砍仓 1/3。"""
+        """交给 exit_guard 的最小口径映射。
+
+        fixed：tp1 禁用、单一 1.5R TP2；
+        evx：tp1/tp2 均禁用（无止盈），吊灯/保本由 executor 动态维护。
+        """
+        if self.exit_mode == "evx":
+            return {
+                "init_stop": round(self.stop_px, 6),
+                "r_unit": round(self.r_unit, 6),
+                "tp1_r": None,
+                "tp2_r": None,          # EVX 无固定止盈
+                "long": self.side > 0,
+                "exit_mode": "evx",
+                "trail_atr": float(self.trail_atr or 0.0),
+                "be_atr": float(self.be_atr or 0.0),
+            }
         return {
             "init_stop": round(self.stop_px, 6),
             "r_unit": round(self.r_unit, 6),
@@ -100,13 +125,23 @@ def run_replay(
     c = ctx["close"].to_numpy(float)
     atr = ctx["atr"].to_numpy(float)
     dts = list(ctx["dt"]) if "dt" in ctx else [None] * len(ctx)
-    sl, tp = float(p["sl_atr"]), float(p["tp_atr"])
+    sl, tp = float(p["sl_atr"]), p["tp_atr"]
+    # CL-20261129-02 · EVX opt-in：exit_mode='evx' 时走吊灯+保本、无止盈。
+    exit_mode = str(p.get("exit_mode", "fixed") or "fixed")
+    trail_atr = float(p.get("trail_atr", 0.0) or 0.0)
+    be_atr = float(p.get("be_atr", 0.0) or 0.0)
+    if exit_mode == "evx":
+        if trail_atr <= 0 or be_atr < 0:
+            raise ValueError(f"[fail-loud] EVX 需 trail_atr>0, be_atr>=0，收到 {trail_atr}/{be_atr}")
+        cap_bars = int(p.get("max_bars", 240) or 240)
+    else:
+        if tp is None:
+            raise ValueError("[fail-loud] fixed 模式 tp_atr 不能为 None")
+        tp = float(tp)
+        cap_bars = int(max_bars) if (max_bars := p.get("max_bars")) is not None else None
     # CL-20261128-01 · S2 opt-in 限价偏移：默认 0/1 完全保持原行为。
     limit_off = float(p.get("limit_off_atr", 0.0) or 0.0)
     limit_wait = max(1, int(p.get("limit_wait", 1) or 1))
-    max_bars = p.get("max_bars")
-    if max_bars is not None:
-        max_bars = int(max_bars)
     events: dict[int, Signal] = {}
     for s in signals:
         events.setdefault(s.index, s)
@@ -141,23 +176,51 @@ def run_replay(
                     if l[j] <= sig_px <= h[j]:
                         fill_px, fill_i = sig_px, j
                 if fill_px is not None:
-                    plan = ExitPlan(fill_px, sig.side, a, sl, tp, lots)
+                    plan = ExitPlan(fill_px, sig.side, a, sl, tp, lots,
+                                    exit_mode=exit_mode, trail_atr=trail_atr or None,
+                                    be_atr=be_atr or None)
                     k, exit_i, exit_px, reason = fill_i + 1, None, None, None
-                    while k < n:
-                        if sig.side > 0:
-                            hit_sl, hit_tp = c[k] <= plan.stop_px, c[k] >= plan.target_px
-                        else:
-                            hit_sl, hit_tp = c[k] >= plan.stop_px, c[k] <= plan.target_px
-                        if hit_sl:
-                            exit_i, exit_px, reason = k, float(c[k]), "SL"
-                            break
-                        if hit_tp:
-                            exit_i, exit_px, reason = k, float(c[k]), "TP"
-                            break
-                        if max_bars is not None and (k - fill_i + 1 >= max_bars):
-                            exit_i, exit_px, reason = k, float(c[k]), "TIME"
-                            break
-                        k += 1
+                    if exit_mode == "evx":
+                        # CL-20261129-02 · EVX 因果重放（与 prod_combo_research._exit 同源）：
+                        # 每根收盘更新峰值→吊灯止损，浮盈达 be_atr 后保本；收盘价判定触发。
+                        init_stop = fill_px - sig.side * sl * a
+                        stop = init_stop
+                        peak = fill_px
+                        be_done = False
+                        while k < n:
+                            px = float(c[k])
+                            fav = (px - fill_px) if sig.side > 0 else (fill_px - px)
+                            if fav >= be_atr * a:
+                                be_done = True
+                            peak = max(peak, px) if sig.side > 0 else min(peak, px)
+                            trail = (peak - trail_atr * a) if sig.side > 0 else (peak + trail_atr * a)
+                            stop = max(init_stop, trail) if sig.side > 0 else min(init_stop, trail)
+                            if be_done:
+                                stop = max(stop, fill_px) if sig.side > 0 else min(stop, fill_px)
+                            hit = (px <= stop) if sig.side > 0 else (px >= stop)
+                            if hit:
+                                exit_i, exit_px, reason = k, stop, "TRAIL"
+                                break
+                            if cap_bars is not None and (k - fill_i + 1 >= cap_bars):
+                                exit_i, exit_px, reason = k, px, "TIME"
+                                break
+                            k += 1
+                    else:
+                        while k < n:
+                            if sig.side > 0:
+                                hit_sl, hit_tp = c[k] <= plan.stop_px, c[k] >= plan.target_px
+                            else:
+                                hit_sl, hit_tp = c[k] >= plan.stop_px, c[k] <= plan.target_px
+                            if hit_sl:
+                                exit_i, exit_px, reason = k, float(c[k]), "SL"
+                                break
+                            if hit_tp:
+                                exit_i, exit_px, reason = k, float(c[k]), "TP"
+                                break
+                            if cap_bars is not None and (k - fill_i + 1 >= cap_bars):
+                                exit_i, exit_px, reason = k, float(c[k]), "TIME"
+                                break
+                            k += 1
                     if exit_i is None:
                         exit_i, exit_px, reason = n - 1, float(c[n - 1]), "EOD"
                     gross = sig.side * (exit_px - fill_px) * float(mult) * lots

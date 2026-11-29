@@ -1770,22 +1770,39 @@ def _five_min_s2_scan_job() -> None:
                         build_exit_plan, persist_plan,
                     )
                     ep = it.get("exit_plan") or {}
-                    plan = build_exit_plan(
-                        signal_id=f"5M-S2:{sym}:{it['signal']['dt']}",
-                        open_order_id=res.get("order_id"),
-                        symbol_continuous=sym, real_symbol=order.real_symbol,
-                        exchange=order.exchange or "",
-                        direction="LONG" if side > 0 else "SHORT",
-                        lots=int(order.lots or it["lots"]),
-                        entry_px=float(it["entry_px"]),
-                        init_stop=float(ep["init_stop"]), r_unit=float(ep["r_unit"]),
-                        tp_r=float(ep.get("tp2_r") or 1.5),
-                        pool_id="5m-s2-sim",
-                    )
+                    ex_mode = str(ep.get("exit_mode", "fixed"))
+                    if ex_mode == "evx":
+                        # CL-20261129-02 · EVX：无止盈，吊灯/保本盘中动态维护。
+                        plan = build_exit_plan(
+                            signal_id=f"5M-S2:{sym}:{it['signal']['dt']}",
+                            open_order_id=res.get("order_id"),
+                            symbol_continuous=sym, real_symbol=order.real_symbol,
+                            exchange=order.exchange or "",
+                            direction="LONG" if side > 0 else "SHORT",
+                            lots=int(order.lots or it["lots"]),
+                            entry_px=float(it["entry_px"]),
+                            init_stop=float(ep["init_stop"]), r_unit=float(ep["r_unit"]),
+                            pool_id="5m-s2-sim", exit_mode="evx",
+                            trail_atr=float(ep["trail_atr"]), be_atr=float(ep["be_atr"]),
+                            atr=float(ep["atr"]),
+                        )
+                    else:
+                        plan = build_exit_plan(
+                            signal_id=f"5M-S2:{sym}:{it['signal']['dt']}",
+                            open_order_id=res.get("order_id"),
+                            symbol_continuous=sym, real_symbol=order.real_symbol,
+                            exchange=order.exchange or "",
+                            direction="LONG" if side > 0 else "SHORT",
+                            lots=int(order.lots or it["lots"]),
+                            entry_px=float(it["entry_px"]),
+                            init_stop=float(ep["init_stop"]), r_unit=float(ep["r_unit"]),
+                            tp_r=float(ep.get("tp2_r") or 1.5),
+                            pool_id="5m-s2-sim",
+                        )
                     with session_scope() as sp:
                         pid = persist_plan(sp, plan)
                     logger.info(f"[scheduler] 5m S2 exit plan sym={sym} "
-                                f"plan_id={pid} tp_px={plan['tp_px']}")
+                                f"plan_id={pid} mode={ex_mode} tp_px={plan.get('tp_px')}")
                 except Exception as e:  # noqa: BLE001 —— 建计划失败必须 fail-loud
                     logger.exception(f"[scheduler] 5m S2 exit plan write failed {sym}: {e}")
                     raise
@@ -1839,6 +1856,14 @@ def _five_min_exit_job() -> None:
                 logger.warning(f"[scheduler] 5m exit no price for {sym}, skip")
                 continue
             last_price = float(bars["close"].iloc[-1])
+            ex_mode = str(plan.get("exit_mode", "fixed") or "fixed")
+            if ex_mode == "evx":
+                # CL-20261129-02 · EVX：先用最新收盘推进峰值/保本/吊灯止损并落库，
+                # 再用更新后的 cur_stop 判触发（与 run_replay 因果重放同源）。
+                fields = exit_executor.update_evx_stop(plan, last_price=last_price)
+                with session_scope() as su:
+                    exit_executor.persist_evx_stop(su, plan["id"], fields)
+                plan = {**plan, **fields}
             kind = exit_executor.decide(plan, last_price=last_price, now=now)
             n_eval += 1
             if kind is None:
@@ -1852,7 +1877,9 @@ def _five_min_exit_job() -> None:
                 continue
 
             direction = "SELL" if plan["direction"] == "LONG" else "BUY"
-            exit_signal_id = f"5M:EXIT:{sym}:{plan['signal_id']}"
+            # CL-20261129-02 · S2 池离场信号前缀隔离（5M-S2-EXIT:），避免与白盘撞幂等键
+            exit_prefix = "5M-S2-EXIT:" if plan.get("pool_id") == "5m-s2-sim" else "5M:EXIT:"
+            exit_signal_id = f"{exit_prefix}{sym}:{plan['signal_id']}"
             req = SubmitOrderReq(
                 real_symbol=plan["real_symbol"],
                 exchange=plan["exchange"],
@@ -1870,15 +1897,16 @@ def _five_min_exit_job() -> None:
             res = submit_sim_order(req)
             state = res.get("state")
             order_id = res.get("order_id")
+            close_kind = {"HARD_STOP": "HARD_STOP", "TP": "TP", "TRAIL": "TRAIL"}.get(kind, kind)
             with session_scope() as s:
                 exit_executor.record_action(
-                    s, plan["id"], "HARD_STOP" if kind == "HARD_STOP" else "TP",
+                    s, plan["id"], close_kind,
                     int(plan["lots"]), last_price, order_id, str(state),
-                    note=f"last_price={last_price:g} signal={plan['signal_id']}")
+                    note=f"last_price={last_price:g} signal={plan['signal_id']} mode={ex_mode}")
                 # 只有成功下单或幂等命中才算平掉，DRY_RUN/REJECT 不动计划状态
                 if state in ("ACK", "DUPLICATE_BLOCKED"):
                     exit_executor.close_plan(
-                        s, plan["id"], "HARD_STOP" if kind == "HARD_STOP" else "TP",
+                        s, plan["id"], close_kind,
                         order_id)
                     n_exit += 1
             logger.info(f"[scheduler] 5m exit {sym} kind={kind} "
