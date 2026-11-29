@@ -45,8 +45,17 @@ _ENDPOINT = "https://www.pushplus.plus/send"
 #: 子进程、API 请求、运维脚本三种上下文都会被调用，cwd 不保证一致——
 #: 用相对路径会让 spool 落到不同目录，重放作业扫不到，"降级"变成"分头丢弃"。
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+#: 运行态根目录。**宿主调度器与容器 API 必须指向同一物理目录**，否则一边写
+#: 一边读，"降级"退化成"分头丢弃"（CL-20261129-12 实测：容器写
+#: /app/runtime/push_spool → share/runtime/push_spool，宿主写
+#: /Docker/qhyc/runtime/push_spool，两边都看不到对方的消息）。
+#: 宿主有 /app/runtime → share/runtime 的符号链接，容器内是 bind mount，
+#: 因此两边取同一个 /app/runtime 即天然一致；该路径不存在时才退回仓内 runtime。
+_RUNTIME_ROOT = Path(os.getenv("QHYC_RUNTIME_DIR") or "/app/runtime")
+if not _RUNTIME_ROOT.is_dir():
+    _RUNTIME_ROOT = _REPO_ROOT / "runtime"
 #: spool 目录（宿主持久化挂载：/app/runtime → share/runtime，重启不丢）。
-SPOOL_DIR = Path(os.getenv("PUSH_SPOOL_DIR") or (_REPO_ROOT / "runtime" / "push_spool"))
+SPOOL_DIR = Path(os.getenv("PUSH_SPOOL_DIR") or (_RUNTIME_ROOT / "push_spool"))
 #: 积压上限：超过则丢弃最旧（防止磁盘被无界写满，但会在日志里明确记数）。
 SPOOL_MAX_PENDING = int(os.getenv("PUSH_SPOOL_MAX_PENDING", "500"))
 #: 单条最长保留时长；超期移入 dead/ 留证，不再重放。

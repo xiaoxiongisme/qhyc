@@ -104,3 +104,37 @@ def test_stats_reports_backlog_and_age(spool):
     assert st["pending"] == 1
     assert st["oldest_hours"] >= 0.0
     assert st["dead"] == 0
+
+
+# ---------------------------------------------------------------- CL-20261129-12
+def test_spool_dir_binds_runtime_root_not_repo_root():
+    """spool 目录必须挂在**运行态根目录**下，不能跟着仓根走。
+
+    容器里两者巧合相同（仓根 /app），宿主上却是
+    ``/Docker/qhyc/runtime``（不存在）vs ``/app/runtime``（→ share/runtime 符号
+    链接）。按仓根解析 → 宿主调度器与容器 API 各写一个目录，重放作业永远扫
+    不到对方的消息，"降级"退化成"分头丢弃"。
+    """
+    from pathlib import Path
+
+    assert pushplus.SPOOL_DIR.parent == pushplus._RUNTIME_ROOT
+    assert pushplus._RUNTIME_ROOT.name == "runtime"
+    if Path("/app/runtime").is_dir():
+        # 宿主（符号链接）与容器（bind mount）都命中这里 → 同一物理目录
+        assert pushplus._RUNTIME_ROOT == Path("/app/runtime")
+
+
+def test_replay_script_root_falls_back_to_repo_root(monkeypatch):
+    """重放脚本不再把 ``/app`` 写死——宿主 systemd 跑它会
+    ``ModuleNotFoundError: No module named 'app'``（2026-11-29 事故）。"""
+    import importlib.util
+    from pathlib import Path
+
+    monkeypatch.delenv("QHYC_ROOT", raising=False)
+    path = (Path(__file__).resolve().parents[1]
+            / "scripts" / "ops" / "push_spool_replay.py")
+    spec = importlib.util.spec_from_file_location("_replay_probe", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)          # 模块级只有路径设置，不 import app
+    assert mod.ROOT == Path(__file__).resolve().parents[1]
+    assert (mod.ROOT / "app" / "notify" / "pushplus.py").exists()
