@@ -229,6 +229,7 @@ def reprice_orders(
                 net=net, gross=gross,
                 r=(net / risk) if risk > 0 else float("nan"), r0=r0v,
                 reason=str(od.get("reason", "stop")),
+                stop_kind=od.get("stop_kind"),
                 # P0 = 首仓成交价（P 是含加码的均价）；测试与审计要靠它区分
                 # 「成交价对不对」和「加码摊平后均价对不对」
                 P0=pos["entry_px"],
