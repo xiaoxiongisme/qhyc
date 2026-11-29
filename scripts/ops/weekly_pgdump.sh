@@ -12,6 +12,14 @@
 #     alerting._check_backup_capacity 与 OPS-BACKUP-CAPACITY-SAFE 读取；
 #   * BACKUP_REMOTE_DIR 配置即异地复制，未配置则在状态里显式记 false。
 #
+# CL-20261112-08（2026-11-29）：本机（Windows）接管历史副本，云端改为中转站。
+#   * 本机 qhyc_pull_backup.sh 周度拉取，落地校验后删除云端副本（云端 0 份常态）；
+#   * 本机回写 backup_offsite.json（updated_at/local_copies/verified）；
+#   * 本脚本据此判定 remote_configured，并提供 CLOUD_RELAY 中转模式：
+#     云端 0 份 + 异地副本新鲜且已校验 → 状态保持合法（last_restore_list_ok 沿用上次值），
+#     异地超期/缺失/未校验 → remote_configured=false，告警与守卫立即转 FAIL。
+#   这样「删空云端」不再是盲区，而是有对账条件的合法状态。
+#
 # 生产 crontab（周日 04:30，由 task_runner 包装）指向宿主副本：
 #   /home/ubuntu/qhyc_work/scripts/weekly_pgdump.sh
 # 本文件是入库的可复现版本，改动后须同步到上述宿主路径。
@@ -27,6 +35,13 @@ MAX_TOTAL_GB=${BACKUP_MAX_TOTAL_GB:-25}
 MIN_FREE_GB=${BACKUP_MIN_FREE_GB:-20}
 RESERVE_GB=${BACKUP_RESERVE_GB:-8}
 REMOTE_DIR=${BACKUP_REMOTE_DIR:-}
+# 中转模式：云端不再长期保存历史副本，历史由本机（异地）接管。
+# 0 = 关闭（回退到"云端自行保留多份"的老语义）
+CLOUD_RELAY=${BACKUP_CLOUD_RELAY:-1}
+# 本机回写的异地副本状态（由 qhyc_pull_backup.sh 写，宿主 bind mount 到 /app/runtime）
+OFFSITE_STATE=${BACKUP_OFFSITE_STATE:-$HOME/qhyc_work/share/runtime/backup_offsite.json}
+# 异地副本超过该天数未刷新即视为失效（周备份 + 2 天缓冲）
+OFFSITE_MAX_AGE_DAYS=${BACKUP_OFFSITE_MAX_AGE_DAYS:-9}
 IMG=$(docker inspect qhyc-timescaledb --format '{{.Config.Image}}' 2>/dev/null \
       || echo timescale/timescaledb:2.17.1-pg16)
 mkdir -p "$D" "$(dirname "$STATE")"
@@ -49,9 +64,64 @@ toc_ok() {
         --list "/b/$1" >/dev/null 2>&1
 }
 
-write_state() {   # $1=toc_ok(true/false)  $2=note  $3=last_dump
+# 读本机回写的异地副本状态，输出 "at|copies|verified|age_days"
+# 文件不存在/不可解析 → 空值 + 999 天（视为失效），绝不默认"已异地"
+offsite_info() {
+    [ -f "$OFFSITE_STATE" ] || { echo "|0|false|999"; return 0; }
+    python3 - "$OFFSITE_STATE" <<'PY' 2>/dev/null || echo "|0|false|999"
+import datetime as dt, json, sys, time
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("|0|false|999"); raise SystemExit
+at = str(d.get("updated_at") or "")
+cp = int(d.get("local_copies") or 0)
+ver = "true" if d.get("verified") else "false"
+age = 999
+if at:
+    try:
+        t = dt.datetime.fromisoformat(at.replace("Z", "+00:00"))
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=dt.timezone.utc)
+        age = int((time.time() - t.timestamp()) // 86400)
+    except Exception:
+        age = 999
+print(f"{at}|{cp}|{ver}|{age}")
+PY
+}
+
+prev_ok() {   # 沿用上一次的 TOC 校验结论（云端 0 份时无可校验对象）
+    local v=false
+    if [ -f "$STATE" ]; then
+        v=$(python3 -c "import json,sys;d=json.load(open(sys.argv[1]));print('true' if d.get('last_restore_list_ok') else 'false')" \
+            "$STATE" 2>/dev/null || echo false)
+    fi
+    echo "$v"
+}
+
+write_state() {   # $1=toc_ok(true/false/keep)  $2=note  $3=last_dump
+    local ok_arg="$1"
+    local off_at="" off_cp=0 off_ver=false off_age=999
+    if [ -f "$OFFSITE_STATE" ]; then
+        IFS='|' read -r off_at off_cp off_ver off_age < <(offsite_info)
+    fi
+    # 异地副本有效 = 份数≥1 且已校验 且 未超期
     local remote=false
     [ -n "$REMOTE_DIR" ] && remote=true
+    if [ "${off_cp:-0}" -ge 1 ] && [ "$off_ver" = "true" ] \
+       && [ "${off_age:-999}" -le "$OFFSITE_MAX_AGE_DAYS" ]; then
+        remote=true
+    fi
+    local relay=false
+    [ "$CLOUD_RELAY" = "1" ] && relay=true
+    local copies
+    copies=$(find "$D" -maxdepth 1 -name 'pgdump_*.dump' | wc -l | tr -d ' ')
+    local ok="$ok_arg"
+    [ "$ok" = "keep" ] && ok=$(prev_ok)
+    # 云端 0 份：只有异地副本有效时才允许沿用结论，否则判 false（链路断裂）
+    if [ "$copies" -eq 0 ]; then
+        if [ "$remote" = "true" ]; then ok=$(prev_ok); else ok=false; fi
+    fi
     local t
     t=$(bytes_of)
     local tg fg
@@ -65,9 +135,14 @@ write_state() {   # $1=toc_ok(true/false)  $2=note  $3=last_dump
   "max_total_gb": ${MAX_TOTAL_GB},
   "min_free_gb": ${MIN_FREE_GB},
   "remote_configured": ${remote},
-  "last_restore_list_ok": ${1},
+  "relay_mode": ${relay},
+  "offsite_last_pull": "${off_at}",
+  "offsite_copies": ${off_cp:-0},
+  "offsite_verified": ${off_ver},
+  "offsite_age_days": ${off_age:-999},
+  "last_restore_list_ok": ${ok},
   "last_dump": "${3}",
-  "copies": $(find "$D" -maxdepth 1 -name 'pgdump_*.dump' | wc -l),
+  "copies": ${copies},
   "note": "${2}"
 }
 JSON
@@ -93,6 +168,13 @@ prune() {
 
 if [ "${1:-}" = "--report-only" ]; then
     n=$(newest_name)
+    if [ -z "$n" ]; then
+        # 中转模式的正常态：云端副本已被本机拉走并删除。write_state 会依据
+        # backup_offsite.json 的新鲜度决定沿用上次 TOC 结论还是判 false。
+        write_state keep "no cloud copy (relay mode; offsite holds history)" ""
+        echo "$(date) report-only: 云端无 dump（中转模式），异地副本接管"
+        exit 0
+    fi
     ok=false
     if toc_ok "$n"; then ok=true; fi
     write_state "$ok" "report-only TOC verification of newest dump" "$n"

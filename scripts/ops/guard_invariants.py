@@ -7916,16 +7916,23 @@ def _c_backup_capacity_safe(c: Ctx) -> tuple[bool, str, str, str]:
 
     宿主 weekly_pgdump.sh 写 /app/runtime/backup_health.json（容器内可见的
     bind mount）；守卫读它判定「此刻」的总量/可用空间/异地状态。
+
+    CL-20261112-08：云端改为中转站（历史副本下沉到本机 Windows），云端 0 份
+    是常态。因此「0 份」不再自动 FAIL，但必须以**异地副本有效**为条件——
+    即 backup_health.json 里 remote_configured=true（= 本机回写的
+    backup_offsite.json 新鲜、份数≥1、已 sha256 校验）。异地超期/缺失/未校验
+    时 remote_configured=false，本断言立即 FAIL，杜绝「两边都没有备份」的静默。
     """
     import json  # noqa: PLC0415
 
-    label = "周全量备份容量受控、可校验、状态可见"
+    label = "周全量备份容量受控、可校验、状态可见（云端中转 + 异地副本对账）"
     bad, obs = [], []
     try:
         src = (Path(__file__).resolve().parents[2] / "scripts" / "ops"
                / "weekly_pgdump.sh").read_text(encoding="utf-8", errors="ignore")
         for token in ("BACKUP_MAX_TOTAL_GB", "pg_restore --list",
-                      "backup_health.json", "BACKUP_MIN_FREE_GB"):
+                      "backup_health.json", "BACKUP_MIN_FREE_GB",
+                      "backup_offsite.json", "OFFSITE_MAX_AGE_DAYS"):
             if token not in src:
                 bad.append(f"备份脚本缺关键判据 {token}")
         if "tail -n +8" in src:
@@ -7944,14 +7951,24 @@ def _c_backup_capacity_safe(c: Ctx) -> tuple[bool, str, str, str]:
             free = float(st.get("free_gb") or 0)
             max_total = float(st.get("max_total_gb") or 25)
             min_free = float(st.get("min_free_gb") or 20)
+            copies = int(st.get("copies") or 0)
+            remote = bool(st.get("remote_configured"))
+            relay = bool(st.get("relay_mode"))
+            off_cp = int(st.get("offsite_copies") or 0)
+            off_age = int(st.get("offsite_age_days") or 999)
             obs.append(f"dump总量={total:.1f}G/{max_total:.0f}G 可用={free:.1f}G"
-                       f" 异地={'已配' if st.get('remote_configured') else '未配(CL-20261110-06待输入)'}")
+                       f" 云端={copies}份 异地={off_cp}份/{off_age}天前"
+                       f"{'（中转模式）' if relay else ''}")
             if total > max_total:
                 bad.append(f"周全量 dump 总量 {total:.1f}G 超上限 {max_total:.0f}G")
             if free < min_free:
                 bad.append(f"磁盘可用 {free:.1f}G 低于安全线 {min_free:.0f}G")
             if not st.get("last_restore_list_ok"):
                 bad.append("dump 目录未通过 pg_restore --list 校验")
+            if copies == 0 and not remote:
+                bad.append("云端 0 份且无有效异地副本（本机链路超期/未校验/未回写）→ 备份链断裂")
+            elif not remote:
+                bad.append("无有效异地副本（backup_offsite.json 缺失/超期/未校验）")
         except Exception as exc:  # noqa: BLE001
             bad.append(f"备份状态不可解析 {type(exc).__name__}: {str(exc)[:120]}")
     return not bad, label, " / ".join(obs), "；".join(bad)

@@ -1009,11 +1009,17 @@ def _check_push_fallback(session, cfg: AlertConfig) -> list[dict]:
 
 
 def _check_backup_capacity(session, cfg: AlertConfig) -> list[dict]:
-    """周全量备份容量与状态（CL-20261112-06 P1）——从「无声」改为可告警。
+    """周全量备份容量与状态（CL-20261112-06 P1，CL-20261112-08 改为对账式）。
 
     宿主 ``weekly_pgdump.sh`` 每次运行后写 ``/app/runtime/backup_health.json``
     （容器内可见的 bind mount）。旧脚本固定 retain-7 × ~7.6G ≈ 53G，
     而 /dev/vda2 仅剩 34G；这里读实时总量/可用空间/校验结果并告警。
+
+    CL-20261112-08：历史副本下沉到本机（Windows），云端 0 份是**正常态**。
+    但 0 份必须以「异地副本有效」为条件（本机 qhyc_pull_backup.sh 回写
+    backup_offsite.json → remote_configured=true，含份数/新鲜度/sha256 校验）。
+    异地超期或缺失时 remote_configured=false，这里立刻升级为 WARN，避免
+    「云端删了、本机也没拉到」这种两边都空却无人知晓的静默失效。
     """
     import json  # noqa: PLC0415
     from pathlib import Path  # noqa: PLC0415
@@ -1031,6 +1037,10 @@ def _check_backup_capacity(session, cfg: AlertConfig) -> list[dict]:
     level = "WARN"
     total = float(st.get("total_gb") or 0)
     free = float(st.get("free_gb") or 0)
+    copies = int(st.get("copies") or 0)
+    remote = bool(st.get("remote_configured"))
+    off_cp = int(st.get("offsite_copies") or 0)
+    off_age = int(st.get("offsite_age_days") or 999)
     if total > float(cfg.backup_max_total_gb):
         problems.append("dump 总量 {0:.1f}G 超上限 {1:.0f}G".format(
             total, cfg.backup_max_total_gb))
@@ -1039,10 +1049,17 @@ def _check_backup_capacity(session, cfg: AlertConfig) -> list[dict]:
         problems.append("磁盘可用 {0:.1f}G 低于安全线 {1:.0f}G".format(
             free, cfg.backup_min_free_gb))
         level = "CRIT"
-    if not st.get("last_restore_list_ok"):
+    if copies > 0 and not st.get("last_restore_list_ok"):
         problems.append("dump 未通过 pg_restore --list 完整性校验")
-    if not st.get("remote_configured"):
-        problems.append("无异地副本（BACKUP_REMOTE_DIR 未配置，待用户提供目标）")
+    if not remote:
+        if copies == 0:
+            problems.append("云端 0 份且异地副本无效（本机异地 {0} 份/{1} 天前）"
+                            "→ 备份链断裂，请检查本机 qhyc_pull_backup.sh".format(
+                                off_cp, off_age))
+            level = "CRIT"
+        else:
+            problems.append("无有效异地副本（本机异地 {0} 份/{1} 天前未校验或已超期；"
+                            "CL-20261112-08）".format(off_cp, off_age))
     if not problems:
         return []
     return [{"key": "backupcap", "level": level,
