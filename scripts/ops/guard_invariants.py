@@ -1269,6 +1269,68 @@ def _c_v5x_push_single_channel(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, " ".join(observed), ("" if not bad else "；".join(bad))
 
 
+def _c_push_spool_replay_healthy(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261129-12：spool 重放作业本身必须**真的能跑起来**。
+
+    2026-11-29 实况：作业注册后每 10 分钟失败一次（`ModuleNotFoundError: No
+    module named 'app'`）——脚本 ROOT 硬编码容器路径 `/app`，而调度器是**宿主
+    systemd**（cwd=/Docker/qhyc，宿主 venv）。作业从 18:xx 起连续失败，
+    每次失败又触发一条 CRIT 推送，10 分钟一轮刷 pushplus 额度——**降级通道
+    自身的故障，反而成了新的额度杀手**，正是它本该防的那类事故。
+
+    判据分两类，不能混为一谈：
+      * 脚本级崩溃（traceback / ModuleNotFoundError / ImportError …）→ **必 FAIL**，
+        这是代码-环境不匹配，不是「通道不通」；
+      * 通道不通（rc=1「积压全部重放失败」）→ 不算本断言失败，
+        由 V5X-PUSH-SINGLE-CHANNEL 的积压/超期判据负责，避免重复报同一件事。
+
+    另设「近 24h 至少一次 success」：作业被静默停摆（misfire、异常移除）时，
+    没有失败流水反而看不出问题，只能靠「最近一次成功有多久」来兜。
+    """
+    label = "spool 重放作业可正常执行（无脚本级崩溃、近 24h 有成功）"
+    bad: list[str] = []
+    obs: list[str] = []
+
+    sql = """
+        SELECT count(*) FROM ops.scheduled_task_run
+        WHERE task_id = 'push_spool_replay'
+          AND started_at >= now() - interval '24 hours'
+          AND status <> 'success'
+          AND (message ILIKE '%Traceback%' OR message ILIKE '%ModuleNotFound%'
+               OR message ILIKE '%ImportError%' OR message ILIKE '%No module named%'
+               OR message ILIKE '%SyntaxError%' OR message ILIKE '%FileNotFound%')
+    """
+    try:
+        crash = int(c.scalar(sql) or 0)
+        ok = int(c.scalar("""
+            SELECT count(*) FROM ops.scheduled_task_run
+            WHERE task_id = 'push_spool_replay'
+              AND started_at >= now() - interval '24 hours'
+              AND status = 'success'
+        """) or 0)
+        fail = int(c.scalar("""
+            SELECT count(*) FROM ops.scheduled_task_run
+            WHERE task_id = 'push_spool_replay'
+              AND started_at >= now() - interval '24 hours'
+              AND status <> 'success'
+        """) or 0)
+        last = c.scalar("""
+            SELECT to_char(max(started_at), 'MM-DD HH24:MI')
+            FROM ops.scheduled_task_run
+            WHERE task_id = 'push_spool_replay' AND status = 'success'
+        """)
+    except Exception as exc:                                     # noqa: BLE001
+        return (False, label, f"库内核查失败 {type(exc).__name__}", str(exc)[:200])
+
+    obs.append(f"24h崩{crash}/失败{fail}/成功{ok} 最近成功={last or '无'}")
+    if crash:
+        bad.append(f"近 24h 有 {crash} 次**脚本级崩溃**"
+                   f"（代码/环境不匹配，非通道问题）")
+    if ok == 0:
+        bad.append("近 24h 无一次成功（作业停摆或持续失败）")
+    return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
+
+
 # ---------------------------------------------------------------- 运行态一致性
 def _c_switch_job_consistency(c: Ctx) -> tuple[bool, str, str, str]:
     """代码开关（cfg_feature_switch）与字典开关（ops.scheduled_task）必须同向。
@@ -10221,6 +10283,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 配置态：空值不阻断发布，但要让「单通道」在每轮报告里持续可见。
     ("V5X-PUSH-SINGLE-CHANNEL", "推送存在有效降级路径（webhook 或 spool 信箱）",
      "warn", _c_v5x_push_single_channel),
+    # CL-20261129-12：降级通道自己崩了，反而变成告警风暴源头（真实发生过）。
+    ("PUSH-SPOOL-REPLAY-HEALTHY", "spool 重放作业可正常执行且近 24h 有成功",
+     "block", _c_push_spool_replay_healthy),
     # CL-20261110-05：11-09 总行数 -26% 只有 DCE 一个所塌陷，旧新鲜度断言
     # 被「其它三所有数据」掩盖。按交易所各自中位数比，才看得见单所静默断档。
     ("OPS-MPR-EXCHANGE-COVERAGE", "各交易所持仓排名覆盖未塌陷",
