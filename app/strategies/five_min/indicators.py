@@ -28,6 +28,11 @@ DEFAULT_CFG: dict[str, Any] = {
     "families": ("trend_pullback", "macd_cross"),
     # CL-20261129-09 · 全池并发上限（None=不限）。白盘作业不设限，行为逐字不变。
     "max_open": None,
+    # CL-20261129-17 · 信号时效门：信号所在 bar 距「ctx 末根」最多几根。
+    # 缺了这道门时，sigs[-1] 会把几周前的旧信号当成本轮信号反复下单（靠
+    # 订单幂等与 plan.signal_id UNIQUE 兜住才没重复建仓），并把旧信号建成
+    # 无人看管的裸仓。2 根 bar = 10 分钟：容得下数据延迟一轮。
+    "max_signal_age_bars": 2,
     # opt-in S2 能力：默认关闭，仅 S2_PRESET 打开。
     "atr_rank_min": None,       # >0 时启用 atr_pct_rank 高波动门
     "limit_off_atr": 0.0,       # >0 时限价单挂 close-dir*off*atr（研究 off=0.3）
@@ -61,6 +66,8 @@ S2_PRESET: dict[str, Any] = {
     # 前情：唯一既有池闸 five_min_pool_position_enabled 语义是「整池 1 笔」，
     # 与 38 品种并行直接冲突，故长期关闭 ⇒ 此前实际无任何上界。
     "max_open": 10,
+    # CL-20261129-17 · 信号时效门（同 DEFAULT_CFG 语义，显式写死便于守卫断言）。
+    "max_signal_age_bars": 2,
 }
 
 # CL-20261129-02 · S2 品种门：白名单全 38 品种（888 主连）。

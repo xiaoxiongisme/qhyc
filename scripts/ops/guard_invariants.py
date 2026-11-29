@@ -9455,6 +9455,11 @@ def _c_5m_s2_caliber(c: Ctx) -> tuple[bool, str, str, str]:
         "runner_cap_wired": ("apply_open_cap" in runner
                              and "count_open_plans" in runner),
         "executor_count_open": "def count_open_plans" in executor,
+        # CL-20261129-17 · 信号时效门：缺它时 sigs[-1] 会把几周前的旧信号当本轮
+        # 信号反复下单（靠订单幂等兜住），并建出无人看管的裸仓（6 笔 5m-sim
+        # 计划即此产物，实测多亏约 3.08 万）。两处 cfg 都必须显式写 2。
+        "signal_age_gate": ("max_signal_age_bars" in runner and "age_cap" in runner
+                            and ind.count('"max_signal_age_bars": 2') == 2),
         # 默认两族不被污染：仍含 macd_cross
         "default_unpolluted": '"families": ("trend_pullback", "macd_cross")' in ind,
     }
@@ -9613,6 +9618,42 @@ def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
     obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
     return not bad, "数据刷新与 5m 决策同频（*/5），指数层退回 30 分钟", obs, \
         ("漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_orphan_plan_free(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261129-17：不得残留「建了没人托管」的离场计划。
+
+    失效模式（本项目 2026-11-29 真实发生，非假设）：
+      ``five_min_exit_plan`` 里 6 笔 ``pool_id='5m-sim'`` 的计划，用 11-02~11-20
+      的**旧信号**在 11-25~11-27 建仓（runner.scan_once 当时取 ``sigs[-1]`` 且无
+      信号时效门），而 ``five_min_exit_sim_enabled`` 直到 11-29 16:59（CL-20261129-03）
+      才打开 ⇒ 建了但没人管；5 笔击穿 init_stop 也没平，按 11-27 收盘结算
+      毛浮亏 -37,950，比按止损结算的 -7,144 多亏约 **3.08 万**。
+
+    断言（任一不满足即 FAIL）：
+      1. 旧白盘池 ``5m-sim`` 无 OPEN 残留（migration 097 已清空）；
+      2. 任何 OPEN 计划的 ``created_at`` 不得早于 7 天前 —— 策略最长持仓
+         240 根 5m bar（≈1 个交易日），7 天足够宽松，只用来抓「挂死的僵尸计划」
+         （离场作业停摆/计划没被任何作业消费）。
+    """
+    checks = {"no_5msim_open": False, "no_zombie_open": False}
+    try:
+        rows = c.rows(
+            "SELECT "
+            " count(*) FILTER (WHERE pool_id='5m-sim') AS orphan, "
+            " count(*) FILTER (WHERE created_at < now() - interval '7 days') AS zombie "
+            "FROM five_min_exit_plan WHERE status='OPEN'")
+        if rows:
+            orphan = int(rows[0][0] or 0)
+            zombie = int(rows[0][1] or 0)
+            checks["no_5msim_open"] = orphan == 0
+            checks["no_zombie_open"] = zombie == 0
+    except Exception:  # noqa: BLE001
+        pass
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return not bad, "无无人托管的离场计划残留（旧白盘池清空、无超 7 天僵尸计划）", obs, \
+        ("残留：" + ",".join(bad) if bad else "")
 
 
 def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
@@ -10196,6 +10237,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-S2-SCAN-WIRED", "5m S2 独立扫描作业真接线且白盘未污染", "block", _c_5m_s2_scan_wired),
     # CL-20261129-09：离场作业 5 分钟轮询（原 :05/:35 恒早于采集，延迟≈30min）。
     ("5M-EXIT-POLL-CADENCE", "5m 离场作业每 5 分钟轮询且代码/字典一致", "block", _c_5m_exit_poll_cadence),
+    # CL-20261129-17：清理旧白盘池孤儿持仓 + 信号时效门（防「建了没人管」复发）。
+    ("5M-ORPHAN-PLAN-FREE", "无无人托管的离场计划残留（旧白盘池清空/无僵尸计划）", "block", _c_5m_orphan_plan_free),
     ("5M-PUSH-WIRED", "5m S2 四段推送真接线（08:45/接近/成交/14:45）且开关注册", "block", _c_5m_push_wired),
     ("5M-DATA-CADENCE", "bar_5m 刷新与 5m 决策作业同为 5 分钟，指数层退回 30 分钟", "block", _c_5m_data_cadence),
     ("5M-LIMIT-ORDER", "限价单 price_type 全链路（API/DB/payload）", "block", _c_5m_limit_order),

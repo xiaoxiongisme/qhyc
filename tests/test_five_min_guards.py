@@ -41,6 +41,8 @@ EXPECTED_KEYS = {
     # CL-20261129-16：四段推送真接线 + 数据/决策同频
     "5M-PUSH-WIRED",
     "5M-DATA-CADENCE",
+    # CL-20261129-17：旧白盘池孤儿持仓清理 + 信号时效门（防「建了没人管」）
+    "5M-ORPHAN-PLAN-FREE",
 }
 
 
