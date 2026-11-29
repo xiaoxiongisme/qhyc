@@ -67,6 +67,15 @@ class V5XConfig:
     TRAIL_ATR: float = 2.0      # 吊灯移动止损 = 峰值/谷值收盘 ∓ 2.0*ATR (V5X.2：3.0->2.0)
     BE_R: float = 1.0           # 浮盈 >= 1.0*ATR 后止损抬到入场价（保本）(2026-10-22 锁定：0.5->1.0)
     TP_R: float = None          # 实验开关：固定 R 止盈（None=关闭=回测口径）。
+    # --- 结构止损（研究开关，CL-20261129-18）---
+    # 'atr'=纯波动率止损（V5X 冻结口径，实盘默认，**不得改**）；
+    # 'struct'=入场时把「最近 STRUCT_LB 根 bar 的极值」作为结构防守位，与 ATR 位取更远者。
+    # 动机：1.75×ATR 是固定宽度盒子，常正好切在结构位外侧被打掉再沿原方向走。
+    # 只在「吊灯尚未抬起」阶段生效，吊灯接管后与 atr 模式完全一致。
+    STOP_MODE: str = 'atr'      # 'atr' | 'struct'
+    STRUCT_LB: int = 20         # 结构回看 bar 数（不含当根，杜绝前视）
+    STRUCT_BUF_ATR: float = 0.25  # 结构位外缓冲（×ATR）
+    STRUCT_MAX_ATR: float = 4.0   # 结构止损距均价上限（×ATR）；超出视为结构太远，退回 ATR 位
     # --- 加码 ---
     ADD_MAX_LOTS: int = 2       # 最大手数（首仓 1 + 加码 1）
     ADD_THR: float = 1.5        # 加码：浮盈 >= 当前手数*1.5*ATR 且收盘创新高/低 (2026-10-22 锁定：1.0->1.5)
@@ -310,6 +319,11 @@ class SymbolEngine:
         self.pos_unit = 1.0        # 体制仓位单位（默认 1.0；REGIME_POS_SCALE 开启时按 ctx.pos_scale 缩放）
         self.peak = self.trough = 0.0; self.be_done = False
         self.entry_td = None; self.entry_raw = 0.0
+        # 结构止损（STOP_MODE='struct' 时有效）：入场时缓存的防守位与初始风险距离。
+        # struct_px=None 表示本笔不用结构位（atr 模式 / 结构太远被上限拒绝）。
+        # r0 默认等于 SL_ATR*e_atr，使 r 的口径与冻结版逐位一致。
+        self.struct_px = None
+        self.r0 = 0.0
         self.trades = []
 
     def set_daily_ctx(self, ctx: DailyCtx):
@@ -379,6 +393,10 @@ class SymbolEngine:
         elif self.state == 1 and self.e_atr > 0:
             if c > self.peak: self.peak = c
             st = self.avg_px - cfg.SL_ATR * self.e_atr
+            if self.struct_px is not None:
+                # 结构防守位在下方：取更远者（更宽），即结构被破坏才认输
+                s2 = self.struct_px - cfg.STRUCT_BUF_ATR * self.e_atr
+                if s2 < st: st = s2
             t = self.peak - cfg.TRAIL_ATR * self.e_atr
             if t > st: st = t
             if (c - self.entry_px) >= cfg.BE_R * self.e_atr: self.be_done = True
@@ -390,6 +408,9 @@ class SymbolEngine:
         elif self.state == 2 and self.e_atr > 0:
             if c < self.trough: self.trough = c
             st = self.avg_px + cfg.SL_ATR * self.e_atr
+            if self.struct_px is not None:
+                s2 = self.struct_px + cfg.STRUCT_BUF_ATR * self.e_atr
+                if s2 > st: st = s2
             t = self.trough + cfg.TRAIL_ATR * self.e_atr
             if t < st: st = t
             if (self.entry_px - c) >= cfg.BE_R * self.e_atr: self.be_done = True
@@ -461,9 +482,29 @@ class SymbolEngine:
                     self.peak = self.trough = c
                     self.be_done = False
                     self.entry_td = self.ctx.td
+                    # 结构防守位（STOP_MODE='struct'）：最近 STRUCT_LB 根极值，不含当根。
+                    # r0 是该笔的真实初始风险距离；atr 模式下恒等于 SL_ATR*atr_v，
+                    # 使 r 字段与冻结版逐位一致（口径不因实验开关漂移）。
+                    self.struct_px = None
+                    self.r0 = cfg.SL_ATR * atr_v
+                    if cfg.STOP_MODE == 'struct' and i > cfg.STRUCT_LB:
+                        lb_i = i - cfg.STRUCT_LB
+                        if sig > 0:
+                            px = float(min(self.l[lb_i:i]))
+                            dist = self.avg_px - (px - cfg.STRUCT_BUF_ATR * atr_v)
+                        else:
+                            px = float(max(self.h[lb_i:i]))
+                            dist = (px + cfg.STRUCT_BUF_ATR * atr_v) - self.avg_px
+                        # 距离须为正且不超上限：结构在错侧或离得太远都退回 ATR 位
+                        if 0 < dist <= cfg.STRUCT_MAX_ATR * atr_v:
+                            self.struct_px = px
+                            self.r0 = dist
+                    init_stop = self.avg_px - sig * cfg.SL_ATR * atr_v
+                    if self.struct_px is not None:
+                        init_stop = self.struct_px - sig * cfg.STRUCT_BUF_ATR * atr_v
                     orders.append(dict(type='OPEN', dir=sig, price=c, lots=1.0,
                                        ts=ts, etype='pb' if (s_tl or s_ts) else 'bk',
-                                       stop=self.avg_px - sig * cfg.SL_ATR * atr_v))
+                                       stop=init_stop))
                     entered = True
 
         # ============ 加码（进场当根不加）============
@@ -579,14 +620,16 @@ class SymbolEngine:
             stop_kind = classify_stop_kind(
                 dir_, self.avg_px, extreme, self.e_atr, self.entry_px,
                 self.be_done, cfg)
+        r0_used = self.r0 if self.r0 > 0 else cfg.SL_ATR * self.e_atr
         self.trades.append(dict(sym=self.sym, dir=dir_, edt=None, xdt=ts, P=self.avg_px, X=fill,
                                 lots=lots, e_atr=self.e_atr, net=net, gross=raw,
-                                r=net / (cfg.SL_ATR * self.e_atr * self.cost.mult),
+                                r=net / (r0_used * self.cost.mult), r0=r0_used,
                                 reason=reason, stop_kind=stop_kind))
         self.state = 0; self.cooldown = cfg.COOLDOWN
         self.be_done = False; self.lots = 1.0
+        self.struct_px = None; self.r0 = 0.0
         # CL-20261109-05（C2b）：事件字典追加 reason，纯诊断字段，不参与任何决策。
         # 成交层（app/backtest/v5x_fill.py）靠它区分止损/止盈成交；引擎行为不变。
         return dict(type='CLOSE', dir=dir_, price=fill, lots=lots, ts=ts, net=net,
-                    reason=reason, stop_kind=stop_kind)
+                    reason=reason, stop_kind=stop_kind, r0=r0_used)
 
