@@ -38,6 +38,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import inspect
 import json
 import os
@@ -10267,6 +10268,83 @@ def _c_v5x_stop_mode_default_atr(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
 
 
+def _c_res_ab_gates_enforced(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261130-01：A/B 四关框架真接线，且研究保持手工触发。
+
+    为什么用 AST 而不是 grep 字符串：注释里写 ``evaluate(...)`` 也能骗过文本
+    匹配。这里要求适配器**真的 import + 真的调用**框架函数，并要求文档列出
+    四关与复核命令；同时禁止把 A/B 脚本注册进调度器（研究脚本挂 cron 会
+    静默变成「生产口径」，CL-20261129-12 的 spool 事故就是这么来的）。
+    """
+    label = "A/B 研究四关框架已接线且保持手工触发"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+    fw = root / "app" / "research" / "ab_framework.py"
+    required = ("full_pool", "concentration", "parameter_sensitivity", "yearly")
+    if not fw.exists():
+        bad.append("缺 app/research/ab_framework.py")
+    else:
+        src = fw.read_text(encoding="utf-8", errors="ignore")
+        try:
+            tree = ast.parse(src)
+            funcs = {n.name for n in ast.walk(tree)
+                     if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            for fn in ("evaluate", "verify_bundle", "write_bundle", "summarize_trades"):
+                if fn not in funcs:
+                    bad.append(f"框架缺函数 {fn}")
+            assigns = {t.id for n in ast.walk(tree) if isinstance(n, ast.Assign)
+                       for t in n.targets if isinstance(t, ast.Name)}
+            if "REQUIRED_GATES" not in assigns:
+                bad.append("REQUIRED_GATES 未定义（四关可被悄悄少做一关）")
+        except SyntaxError as exc:
+            bad.append(f"框架语法错误 {exc}")
+        missing = [k for k in required if f'"{k}"' not in src]
+        if missing:
+            bad.append(f"框架缺关卡 token {missing}")
+        obs.append(f"四关={','.join(required)}")
+
+    adapter = root / "scripts" / "ops" / "ab_v5x_stop_struct.py"
+    if not adapter.exists():
+        bad.append("缺 V5X A/B 适配器脚本")
+    else:
+        try:
+            tree = ast.parse(adapter.read_text(encoding="utf-8", errors="ignore"))
+            imports = {a.name for n in ast.walk(tree)
+                       if isinstance(n, ast.ImportFrom)
+                       and n.module == "app.research.ab_framework"
+                       for a in n.names}
+            calls = {n.func.id for n in ast.walk(tree)
+                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+            for name in ("evaluate", "write_bundle", "VariantRun"):
+                if name not in imports:
+                    bad.append(f"适配器未 import {name}（只是嘴上说复用）")
+            for name in ("evaluate", "write_bundle"):
+                if name not in calls:
+                    bad.append(f"适配器未调用 {name}")
+            obs.append("V5X 适配器已真实调用框架")
+        except SyntaxError as exc:
+            bad.append(f"适配器语法错误 {exc}")
+
+    doc = root / "docs" / "research" / "ab_protocol.md"
+    if not doc.exists():
+        bad.append("缺 docs/research/ab_protocol.md（研究纪律没有落文档）")
+    else:
+        txt = doc.read_text(encoding="utf-8", errors="ignore")
+        miss = [k for k in required if k not in txt]
+        if miss:
+            bad.append(f"研究协议缺关卡说明 {miss}")
+        if "app.research.ab_framework verify" not in txt:
+            bad.append("研究协议缺 verify 复核命令")
+
+    sched = (root / "app" / "scheduler.py").read_text(
+        encoding="utf-8", errors="ignore")
+    if "ab_v5x" in sched:
+        bad.append("A/B 脚本被注册进调度器：研究必须手工触发")
+
+    return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-06/07/08：模型权重口径与门控监控（生产缺陷修复，block）。
     ("ML-WEIGHT-DB-NO-OVERRIDE-ZERO", "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", "block", _c_ml_weight_db_no_override_zero),
@@ -10666,6 +10744,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-18：结构止损（Q7「结构防守位」假设）为研究开关，默认必须 atr。
     ("V5X-STOP-MODE-DEFAULT-ATR", "V5X 默认止损仍为纯 ATR（结构止损仅研究开关）",
      "block", _c_v5x_stop_mode_default_atr),
+    # CL-20261130-01：所有策略研究必须复用同一套四关框架，且只手工触发。
+    ("RES-AB-GATES-ENFORCED", "A/B 四关框架已接线且保持手工触发",
+     "block", _c_res_ab_gates_enforced),
     # CL-20261110-05：11-09 总行数 -26% 只有 DCE 一个所塌陷，旧新鲜度断言
     # 被「其它三所有数据」掩盖。按交易所各自中位数比，才看得见单所静默断档。
     ("OPS-MPR-EXCHANGE-COVERAGE", "各交易所持仓排名覆盖未塌陷",
