@@ -1207,6 +1207,30 @@ def _c_v5x_push_single_channel(c: Ctx) -> tuple[bool, str, str, str]:
         observed.append("降级路径=webhook（独立于 pushplus 额度）")
         return True, label, " ".join(observed), ""
 
+    # ★ 报告列宽 26 字符，积压数必须紧跟 webhook 出现，否则会被切掉——
+    #   而"积压多少、最旧多久"正是判断降级是否真的在工作的第一眼信息。
+    try:
+        from app.notify.pushplus import (
+            SPOOL_MAX_AGE_HOURS,
+            SPOOL_MAX_PENDING,
+            spool_stats,
+        )
+
+        st = spool_stats()
+        pending = int(st.get("pending", 0))
+        oldest = float(st.get("oldest_hours", 0) or 0)
+        observed.append(f"积压={pending} 最旧={oldest:.1f}h")
+        if pending < 0:
+            bad.append(f"spool 目录不可读: {st.get('error')}")
+        elif pending > SPOOL_MAX_PENDING:
+            bad.append(f"spool 积压 {pending} 超上限 {SPOOL_MAX_PENDING}"
+                       f"（推送持续不通或重放未跑）")
+        elif pending and oldest > SPOOL_MAX_AGE_HOURS:
+            bad.append(f"spool 最旧消息已积压 {oldest:.1f}h > {SPOOL_MAX_AGE_HOURS:.0f}h"
+                       f"（重放未生效 = 降级路径实际失效）")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"spool 状态读取失败 {type(exc).__name__}: {str(exc)[:100]}")
+
     # ---- ② 退一步：spool 信箱。必须三处都真接线，只改注释不算
     try:
         nt = (root / "app" / "notify" / "pushplus.py").read_text(
@@ -1214,7 +1238,7 @@ def _c_v5x_push_single_channel(c: Ctx) -> tuple[bool, str, str, str]:
         if "spool_write(" not in nt or "SPOOL_DIR" not in nt:
             bad.append("send_notify 未接线 spool 落盘（失败消息仍直接丢弃）")
         else:
-            observed.append("spool 落盘已接线")
+            observed.append("落盘✓")
     except Exception as exc:                                    # noqa: BLE001
         bad.append(f"pushplus.py 检查失败 {type(exc).__name__}: {str(exc)[:100]}")
 
@@ -1227,7 +1251,7 @@ def _c_v5x_push_single_channel(c: Ctx) -> tuple[bool, str, str, str]:
             if "send_notify(" not in src:
                 bad.append("重放脚本未调用 send_notify（不会真的发出去）")
             else:
-                observed.append("重放脚本已接线")
+                observed.append("重放✓")
     except Exception as exc:                                    # noqa: BLE001
         bad.append(f"重放脚本检查失败 {type(exc).__name__}: {str(exc)[:100]}")
 
@@ -1237,32 +1261,9 @@ def _c_v5x_push_single_channel(c: Ctx) -> tuple[bool, str, str, str]:
         if 'id="push_spool_replay"' not in sc:
             bad.append("调度器未注册 push_spool_replay 作业（脚本永不被调用）")
         else:
-            observed.append("调度作业已注册")
+            observed.append("调度✓")
     except Exception as exc:                                    # noqa: BLE001
         bad.append(f"scheduler.py 检查失败 {type(exc).__name__}: {str(exc)[:100]}")
-
-    # ---- 积压健康：重放真的在跑才叫"有效"
-    try:
-        from app.notify.pushplus import (
-            SPOOL_MAX_AGE_HOURS,
-            SPOOL_MAX_PENDING,
-            spool_stats,
-        )
-
-        st = spool_stats()
-        pending = int(st.get("pending", 0))
-        oldest = float(st.get("oldest_hours", 0) or 0)
-        observed.append(f"spool 积压={pending} 最旧={oldest:.1f}h dead={st.get('dead')}")
-        if pending < 0:
-            bad.append(f"spool 目录不可读: {st.get('error')}")
-        elif pending > SPOOL_MAX_PENDING:
-            bad.append(f"spool 积压 {pending} 超上限 {SPOOL_MAX_PENDING}"
-                       f"（推送持续不通或重放未跑）")
-        elif pending and oldest > SPOOL_MAX_AGE_HOURS:
-            bad.append(f"spool 最旧消息已积压 {oldest:.1f}h > {SPOOL_MAX_AGE_HOURS:.0f}h"
-                       f"（重放未生效 = 降级路径实际失效）")
-    except Exception as exc:                                    # noqa: BLE001
-        bad.append(f"spool 状态读取失败 {type(exc).__name__}: {str(exc)[:100]}")
 
     observed.append("注意：spool 只防丢失不防账号封禁，配 webhook 才消除单点")
     return (not bad), label, " ".join(observed), ("" if not bad else "；".join(bad))
@@ -9760,6 +9761,27 @@ def _c_ml_shadow_logged(c: Ctx) -> tuple[bool, str, str, str]:
     obs: list[str] = []
     root = Path(__file__).resolve().parents[2]
 
+    # ★ 报告列宽只有 26 字符（主表 r.observed[:26]），关键数字必须排在前面，
+    #   否则"样本=57"会被切成"样本=5"，运维读起来像只覆盖了 5 个品种。
+    try:
+        if not c.scalar("SELECT to_regclass('ops.model_shadow_pred')::text"):
+            bad.append("缺 ops.model_shadow_pred（migration 093 未执行）")
+            return False, label, "表缺失", "；".join(bad)
+        n, latest = c.rows(
+            "SELECT count(*)::int, max(as_of_date) FROM ops.model_shadow_pred"
+        )[0]
+        if int(n or 0) == 0:
+            obs.append("样本=0(冷启动)")
+        else:
+            age = c.scalar(
+                "SELECT (current_date - max(as_of_date))::int "
+                "FROM ops.model_shadow_pred")
+            obs.append(f"样本={int(n)} 最新={latest} 滞{age}d")
+            if age is not None and int(age) > 21:
+                bad.append(f"影子预测已停更 {age} 天（接线后中断，日频源失效）")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"影子表数据检查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
     try:
         svc = (root / "app" / "engine" / "service.py").read_text(
             encoding="utf-8", errors="ignore")
@@ -9770,31 +9792,11 @@ def _c_ml_shadow_logged(c: Ctx) -> tuple[bool, str, str, str]:
         elif "data_as_of" not in svc:
             bad.append("未传 data_as_of（会按墙钟日结算，周末/盘后错位）")
         else:
-            obs.append("_ensemble 影子写入已接线")
+            obs.append("_ensemble 接线")
         if "p_up" not in svc:
             bad.append("影子写入未用原始 p_up（反推会丢精度）")
     except Exception as exc:                                    # noqa: BLE001
         bad.append(f"service.py 检查失败 {type(exc).__name__}: {str(exc)[:100]}")
-
-    try:
-        if not c.scalar("SELECT to_regclass('ops.model_shadow_pred')::text"):
-            bad.append("缺 ops.model_shadow_pred（migration 093 未执行）")
-            return False, label, " ".join(obs), "；".join(bad)
-        obs.append("表已建")
-        n, latest = c.rows(
-            "SELECT count(*)::int, max(as_of_date) FROM ops.model_shadow_pred"
-        )[0]
-        if int(n or 0) == 0:
-            obs.append("冷启动：尚无成交日样本（predict 下次运行后开始累积）")
-        else:
-            age = c.scalar(
-                "SELECT (current_date - max(as_of_date))::int "
-                "FROM ops.model_shadow_pred")
-            obs.append(f"样本={int(n)} 最新={latest} 滞后={age}天")
-            if age is not None and int(age) > 21:
-                bad.append(f"影子预测已停更 {age} 天（接线后中断，日频源失效）")
-    except Exception as exc:                                    # noqa: BLE001
-        bad.append(f"影子表数据检查失败 {type(exc).__name__}: {str(exc)[:100]}")
 
     return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
 
