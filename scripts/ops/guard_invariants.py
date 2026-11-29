@@ -10216,6 +10216,57 @@ def _c_ml_gate_drift_daily_source(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
 
 
+def _c_v5x_stop_mode_default_atr(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261129-18：结构止损只是研究开关，实盘止损必须仍是纯 ATR。
+
+    为什么要钉
+    ----------
+    结构止损（``STOP_MODE='struct'``）检验的是这样一个假设：``1.75×ATR`` 是固定
+    宽度的盒子，常正好切在结构位外侧被打掉、然后价格沿原方向走。一旦这个实验
+    开关被误设为默认，实盘每笔的风险口径就从「1.75ATR」整体变成「结构距离
+    （上限 4ATR）」，而所有回测锚点（8580 笔 / +342,152）**静默失效**——
+    数字还能跑出来，只是不再是同一个策略。
+
+    断言（零 DB）：
+      · ``config_from({}).STOP_MODE == 'atr'``；
+      · ``check_defaults()`` 为空（结构字段没顺手改掉冻结值）；
+      · ``live.py`` 不引用 STOP_MODE（实盘路径不覆盖）；
+      · ``engine.py`` 三条结构分支 token 仍在（防止研究脚本静默测了个空壳）。
+    """
+    label = "V5X 默认止损仍为纯 ATR（结构止损仅研究开关）"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+    try:
+        from app.strategies.v5x.params import check_defaults, config_from
+
+        mode = str(getattr(config_from({}), "STOP_MODE", "<缺失>"))
+        obs.append(f"默认STOP_MODE={mode}")
+        if mode != "atr":
+            bad.append(f"默认 STOP_MODE={mode!r}，实盘止损口径已被研究开关替换")
+        diff = check_defaults()
+        if diff:
+            bad.append(f"V5X 默认值与冻结参数不一致：{diff[:3]}")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"默认值检查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    try:
+        live_src = (root / "app" / "strategies" / "v5x" / "live.py").read_text(
+            encoding="utf-8", errors="ignore")
+        if "STOP_MODE" in live_src:
+            bad.append("live.py 覆盖了 STOP_MODE（实盘路径不得受研究开关影响）")
+        eng = (root / "app" / "strategies" / "v5x" / "engine.py").read_text(
+            encoding="utf-8", errors="ignore")
+        for tok in ("STOP_MODE", "STRUCT_MAX_ATR", "self.struct_px"):
+            if tok not in eng:
+                bad.append(f"engine.py 缺结构止损 token {tok}（研究分支已失效）")
+        obs.append("engine 结构分支在位 / live 未覆盖")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"源码检查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-06/07/08：模型权重口径与门控监控（生产缺陷修复，block）。
     ("ML-WEIGHT-DB-NO-OVERRIDE-ZERO", "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", "block", _c_ml_weight_db_no_override_zero),
@@ -10612,6 +10663,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-13：字典必须如实描述运行态（TSDB 覆盖/target 可解析/真节奏）。
     ("OPS-TASK-DICT-ALIGNED", "任务字典如实描述运行态",
      "warn", _c_task_dict_aligned),
+    # CL-20261129-18：结构止损（Q7「结构防守位」假设）为研究开关，默认必须 atr。
+    ("V5X-STOP-MODE-DEFAULT-ATR", "V5X 默认止损仍为纯 ATR（结构止损仅研究开关）",
+     "block", _c_v5x_stop_mode_default_atr),
     # CL-20261110-05：11-09 总行数 -26% 只有 DCE 一个所塌陷，旧新鲜度断言
     # 被「其它三所有数据」掩盖。按交易所各自中位数比，才看得见单所静默断档。
     ("OPS-MPR-EXCHANGE-COVERAGE", "各交易所持仓排名覆盖未塌陷",

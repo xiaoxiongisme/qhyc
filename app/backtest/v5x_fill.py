@@ -219,12 +219,15 @@ def reprice_orders(
             c = cost.cost_round(pos["entry_raw"], float(raw_closes[j]), same_day, lots)
             net = gross - c
             risk = float(sl_atr) * float(pos["atr"] or 0.0) * mult
+            # 引擎给出的实际初始风险距离（价格点）。atr 模式下恰等于 sl_atr*ATR，
+            # 故 r 的口径与冻结版逐位一致；struct 模式下用于「每单位风险收益」归一。
+            r0v = float(od.get("r0") or 0.0) or float("nan")
             trades.append(dict(
                 sym=od.get("sym"), dir=dirn,
                 edt=tss[pos["entry_j"]], xdt=tss[j],
                 P=avg_px, X=px, lots=lots, e_atr=float(pos["atr"] or 0.0),
                 net=net, gross=gross,
-                r=(net / risk) if risk > 0 else float("nan"),
+                r=(net / risk) if risk > 0 else float("nan"), r0=r0v,
                 reason=str(od.get("reason", "stop")),
                 # P0 = 首仓成交价（P 是含加码的均价）；测试与审计要靠它区分
                 # 「成交价对不对」和「加码摊平后均价对不对」

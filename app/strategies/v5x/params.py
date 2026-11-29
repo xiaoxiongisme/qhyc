@@ -67,6 +67,12 @@ FROZEN_ONLY_KEYS: tuple[str, ...] = (
     "HVOL_Q",            # 高波日分位（hvol 规则用）
     "CLUSTER_SHOCK_K",   # 簇冲击阈值
     "TP_R",              # 固定 R 止盈（None=关）
+    # CL-20261129-18 结构止损研究开关。默认 'atr' = 冻结口径；
+    # 改成 'struct' 就是换策略，**不得**作为默认值发布。
+    "STOP_MODE",         # 'atr' | 'struct'
+    "STRUCT_LB",         # 结构回看根数
+    "STRUCT_BUF_ATR",    # 结构位外缓冲（×ATR）
+    "STRUCT_MAX_ATR",    # 结构止损距均价上限（×ATR）
 )
 
 
