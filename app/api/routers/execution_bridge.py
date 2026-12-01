@@ -48,6 +48,23 @@ router = APIRouter()
 _CLAIMED_STATUS = "SENT"
 
 
+def _require_enabled() -> None:
+    """CL-20261201-07：桥接写入口（claim/report）补实盘门禁。
+
+    此前 claim/report 不校验 EXECUTION_ENABLED，实盘关闭时仍可认领订单、
+    伪造成交触发持仓回写。现与 submit_order 一致：EXECUTION_ENABLED != 1 → 503。
+    pending（只读）不门禁，实盘关闭时仍需能查看到待执行订单状态。
+    """
+    from app.core.config import get_settings
+
+    if not get_settings().execution.enabled:
+        raise HTTPException(
+            503,
+            "EXECUTION_ENABLED != 1，实盘通道关闭中，拒绝认领/回报订单。"
+            "（仿真验证请显式设置 EXECUTION_BROKER=sim 并开启 EXECUTION_ENABLED）",
+        )
+
+
 class ClaimReq(BaseModel):
     order_id: int = Field(..., gt=0, description="qhyc 订单内部 id（execution_order.id）")
     client_token: Optional[str] = Field(
@@ -120,6 +137,7 @@ def bridge_claim(req: ClaimReq) -> dict:
     于是：订单提交后超时、状态仍停在 NEW 时，无限易侧可以**再次 claim 并重复下单**。
     现加上 ``COALESCE(retry_count, 0) = 0``，与提交侧的闸门对齐。
     """
+    _require_enabled()
     with session_scope() as s:
         row = s.execute(
             text(
@@ -198,6 +216,7 @@ def bridge_report(req: ReportReq) -> dict:
         并给出原因 —— **是可观测的「未同步」，不是假装成功**；
       * 开关开启（后期）：成交后滚动 ``execution_position``。
     """
+    _require_enabled()
     # 延迟导入：避免在中途依赖循环（persistence 用 app.core.db）
     from app.execution import persistence
 
