@@ -7,7 +7,7 @@
    逐笔逐字段一致（容忍 1e-9）。没有这条，历史归档数字就再也复现不出来。
 2. **口径确实变了**：``next_open`` 的成交价必须是 ``open[i+1] ± 1tick``，
    而不是信号根收盘价——否则「接了 E1-C」只是文档里的说法。
-3. **不双重计滑点**：1tick 已经进了成交价，成本里的 ``slip_yuan`` 必须置 0。
+3. **不双重计滑点**：1tick 已经进了成交价，成本里的 ``slip_price`` 必须置 0。
    fusion 回测在这上面踩过坑，这里用「成本恰好等于开平两笔手续费」来钉住。
 """
 from __future__ import annotations
@@ -20,9 +20,9 @@ from app.backtest.v5x_fill import gap_rejected, reprice_orders
 from app.strategies.v5x.engine import CostCfg, DailyCtx, SymbolEngine
 
 
-def _cost(fee=(0.0, 0.0), slip_yuan=0.0, mult=10.0, tick=1.0) -> CostCfg:
+def _cost(fee=(0.0, 0.0), slip_price=0.0, mult=10.0, tick=1.0) -> CostCfg:
     return CostCfg(fee_row={"OPEN": fee, "CLOSE_TODAY": fee, "CLOSE_YEST": fee},
-                   slip_yuan=slip_yuan, mult=mult, tick=tick)
+                   slip_price=slip_price, mult=mult, tick=tick)
 
 
 def _engine_run(bars: pd.DataFrame, cost: CostCfg, sym="RB888"):
@@ -86,7 +86,7 @@ def test_close_mode_reproduces_engine_trades_exactly():
     """close 口径必须逐笔等于引擎自己的 trades（历史锚点不可漂移）。"""
     closes = list(np.linspace(100, 130, 60)) + list(np.linspace(130, 104, 60))
     bars = _bars(closes)
-    cost = _cost(fee=(3.0, 0.0001), slip_yuan=1.0)
+    cost = _cost(fee=(3.0, 0.0001), slip_price=1.0)
     trades, orders, atr = _engine_run(bars, cost)
     assert trades, "合成数据应至少触发一次开平"
 
@@ -187,7 +187,7 @@ def test_next_open_does_not_double_count_slippage():
         "close": closes, "volume": 1000.0, "raw_c": closes,
     })
     fee = (2.0, 0.0)                       # 每边固定 2 元/手
-    cost = _cost(fee=fee, slip_yuan=99.0, mult=10.0, tick=1.0)   # 故意给个大滑点
+    cost = _cost(fee=fee, slip_price=99.0, mult=10.0, tick=1.0)   # 故意给个大滑点
     orders = [dict(type="OPEN", dir=1.0, price=100.0, lots=1.0, bar_i=0),
               dict(type="CLOSE", dir=1.0, price=110.0, lots=1.0, bar_i=1,
                    reason="stop")]
@@ -209,7 +209,7 @@ def test_close_mode_keeps_slippage_in_cost():
         "open": closes, "high": closes + 1, "low": closes - 1,
         "close": closes, "volume": 1000.0, "raw_c": closes,
     })
-    cost = _cost(fee=(2.0, 0.0), slip_yuan=1.0, mult=10.0, tick=1.0)
+    cost = _cost(fee=(2.0, 0.0), slip_price=1.0, mult=10.0, tick=1.0)
     orders = [dict(type="OPEN", dir=1.0, price=100.0, lots=1.0, bar_i=0),
               dict(type="CLOSE", dir=1.0, price=100.0, lots=1.0, bar_i=1,
                    reason="stop")]
@@ -233,7 +233,7 @@ def test_same_day_fee_uses_fill_bar_trading_day():
     # 开仓费率 0，平今 5 元，平昨 9 元 → 用差额反推用的是哪一档
     cost = CostCfg(fee_row={"OPEN": (0.0, 0.0), "CLOSE_TODAY": (5.0, 0.0),
                             "CLOSE_YEST": (9.0, 0.0)},
-                   slip_yuan=0.0, mult=10.0, tick=1.0)
+                   slip_price=0.0, mult=10.0, tick=1.0)
     orders = [dict(type="OPEN", dir=1.0, price=100.0, lots=1.0, bar_i=0),
               dict(type="CLOSE", dir=1.0, price=100.0, lots=1.0, bar_i=1,
                    reason="stop")]

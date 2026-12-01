@@ -3,6 +3,7 @@ from fastapi import APIRouter, Depends
 
 from app.api.routers import (
     anomalies,
+    auth,        # 登录鉴权（CL-20261201-01：前端改会话 Cookie，密钥不落 bundle）
     backtest,
     blindspot,   # 少数面发现（L0 阅读线索，独立只读 schema；CL-20261116-01）
     bars,
@@ -26,11 +27,13 @@ from app.core.security import verify_api_key
 
 api_router = APIRouter()
 
-# 鉴权依赖（评估文档 §8.1）：除 health 外所有路由统一校验。
-# 仅当部署侧在 .env 配置 INTEGRATION_API_KEY 后才会真正拦截，否则放行（见 security.verify_api_key）。
+# 鉴权依赖（评估文档 §8.1，CL-20261201-01 改为 fail-closed）：
+# 除 health 与 /auth/login 外所有路由统一校验；未配置真实 key 时拒绝（不再放行）。
 _auth = [Depends(verify_api_key)]
 
 api_router.include_router(health.router, prefix="", tags=["health"])  # 健康检查保持开放
+# 登录端点保持开放（本身是鉴权入口，不挂 _auth）
+api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
 api_router.include_router(symbols.router, prefix="/symbols", tags=["symbols"], dependencies=_auth)
 api_router.include_router(bars.router, prefix="/bars", tags=["bars"], dependencies=_auth)
 api_router.include_router(ingest.router, prefix="/ingest", tags=["ingest"], dependencies=_auth)

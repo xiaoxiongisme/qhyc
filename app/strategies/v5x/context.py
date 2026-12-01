@@ -401,7 +401,7 @@ def build_cost(symbol: str, on_date: date) -> CostCfg:
     """按 qhyc ``dim_trading_cost`` 的真实费率构造 V5X ``CostCfg``。
 
     与 ``fusion_backtest`` 同一费率源（交易所 + 券商加收 + 滑点 tick），
-    差异只在：V5X 的成本模型把滑点算成 ``slip_yuan``（元/手）而非改写成交价。
+    差异只在：V5X 的成本模型把滑点算成 ``slip_price``（价格点数×乘数）而非改写成交价。
     """
 
     def _side(act: str) -> tuple[float, float, float]:
@@ -424,7 +424,7 @@ def build_cost(symbol: str, on_date: date) -> CostCfg:
     tick = float(sp["tick_size"])
     return CostCfg(
         fee_row={"OPEN": (fo, po), "CLOSE_TODAY": (ft, pt), "CLOSE_YEST": (fy, py)},
-        slip_yuan=st * tick,
+        slip_price=st * tick,
         mult=float(sp["multiplier"]),
         tick=tick,
     )
