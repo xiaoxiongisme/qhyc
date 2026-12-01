@@ -2673,7 +2673,7 @@ def _c_bt_v5x_fill_mode(c: Ctx) -> tuple[bool, str, str, str]:
     })
     cost = CostCfg(fee_row={"OPEN": (3.0, 0.0001), "CLOSE_TODAY": (3.0, 0.0001),
                             "CLOSE_YEST": (3.0, 0.0001)},
-                   slip_yuan=1.0, mult=10.0, tick=1.0)
+                   slip_price=1.0, mult=10.0, tick=1.0)
 
     def _run(mode: str, tick: float, gap: float):
         eng = SymbolEngine("RB888", V5XConfig(M5_ON=False, M1A_ON=False), cost)
@@ -4050,7 +4050,7 @@ def _c_v5x_engine_parity(c: Ctx) -> tuple[bool, str, str, str]:
 
     cost = CostCfg(fee_row={"OPEN": (0.0, 0.0), "CLOSE_TODAY": (0.0, 0.0),
                             "CLOSE_YEST": (0.0, 0.0)},
-                   slip_yuan=0.0, mult=10.0, tick=1.0)
+                   slip_price=0.0, mult=10.0, tick=1.0)
 
     def _run(cfg: V5XConfig, ctx: DailyCtx) -> int:
         eng = SymbolEngine("RB888", cfg, cost)
