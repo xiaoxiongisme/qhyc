@@ -10426,14 +10426,15 @@ def _c_auth_fail_closed(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("会话 Cookie 通道缺失")
     if "verify_session_token" not in src:
         bad.append("会话校验函数缺失")
-    # 3) 前端不再打包 VITE_API_KEY（杜绝密钥进 bundle）
+    # 3) 前端不再打包 VITE_API_KEY（杜绝密钥进 bundle）。
+    #    注意：web/ 只在镜像构建阶段存在，容器内是 ro bind mount（仅 app/scripts/
+    #    tests），生产容器读不到 web/src。故仅在文件存在时校验；不存在则跳过
+    #    （前端不打包 key 的正确性由 Dockerfile 断言兜底）。
     web_api = root / "web" / "src" / "api.jsx"
     if web_api.exists():
         wajs = web_api.read_text(encoding="utf-8", errors="ignore")
         if "VITE_API_KEY" in wajs or "import.meta.env.VITE_API_KEY" in wajs:
             bad.append("前端 api.jsx 仍打包 VITE_API_KEY（密钥会泄露进 bundle）")
-    else:
-        bad.append("缺 web/src/api.jsx")
     dockerfile = root / "Dockerfile"
     if dockerfile.exists():
         dk = dockerfile.read_text(encoding="utf-8", errors="ignore")
