@@ -36,7 +36,7 @@
    开仓 ``+dirn×tick``、平仓 ``-dirn×tick``；末尾没有下一根时退回当根收盘仍加滑点。
 2. 跳空门：``dirn × (open[i+1] − close[i]) > gap_atr_lim × ATR(i)`` → 该笔**拒绝**。
    语义与 E1-C 一致，是「不追已经跑掉的价」，不是「顺向跳空好事」。
-3. 滑点只算一次：``next_open`` 下 1tick 已进成交价，成本里的 ``slip_yuan`` 必须
+3. 滑点只算一次：``next_open`` 下 1tick 已进成交价，成本里的 ``slip_price`` 必须
    置 0，否则双重计入（``fusion_backtest`` 踩过同一个坑）。
 4. 跳空门拒绝开仓后的处理（本模块唯一需要**策略判断**的地方）：
    引擎并不知道成交被拒，仍会为这笔「幽灵持仓」继续发 ADD / CLOSE。
@@ -145,7 +145,7 @@ def reprice_orders(
     eff_tick = float(tick) if fill_mode == "next_open" else 0.0
     eff_gap = float(gap_lim) if fill_mode == "next_open" else 0.0
     # 滑点已进成交价 → 成本里必须置 0，否则同一笔 1tick 被计两次
-    cost = replace(cost, slip_yuan=0.0) if fill_mode == "next_open" else cost
+    cost = replace(cost, slip_price=0.0) if fill_mode == "next_open" else cost
     mult = float(cost.mult)
 
     trades: list[dict] = []

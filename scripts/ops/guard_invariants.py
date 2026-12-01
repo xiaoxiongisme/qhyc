@@ -10402,6 +10402,47 @@ def _c_res_ab_gates_enforced(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
 
 
+def _c_auth_fail_closed(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261201-01：鉴权必须 fail-closed（未配 key 拒绝，而非放行）。
+
+    历史漏洞（安全审查 H1+H2）：security.verify_api_key 在未配置真实 key 时
+    ``return None`` 放行全部路由；且前端把共享 key 打进浏览器 bundle。这里用
+    源码级断言锁死「未启用即拒绝」语义，防将来被改回放行。
+    """
+    root = Path(__file__).resolve().parents[2]
+    sec = root / "app" / "core" / "security.py"
+    label = "鉴权 fail-closed（未配 key 拒绝）+ 会话 Cookie 双通道"
+    if not sec.exists():
+        return False, label, "缺 security.py", "文件缺失"
+    src = sec.read_text(encoding="utf-8", errors="ignore")
+    bad: list[str] = []
+    # 1) 未启用分支必须抛 503（不是 return None / pass）
+    if "status_code=503" not in src:
+        bad.append("未配 key 未返回 503（可能 fail-open）")
+    if "return None  # 鉴权未启用" in src or "return None  # 放行" in src:
+        bad.append("残留旧 fail-open 注释/返回")
+    # 2) 会话 Cookie 通道存在
+    if "SESSION_COOKIE" not in src or "qhyc_session" not in src:
+        bad.append("会话 Cookie 通道缺失")
+    if "verify_session_token" not in src:
+        bad.append("会话校验函数缺失")
+    # 3) 前端不再打包 VITE_API_KEY（杜绝密钥进 bundle）
+    web_api = root / "web" / "src" / "api.jsx"
+    if web_api.exists():
+        wajs = web_api.read_text(encoding="utf-8", errors="ignore")
+        if "VITE_API_KEY" in wajs or "import.meta.env.VITE_API_KEY" in wajs:
+            bad.append("前端 api.jsx 仍打包 VITE_API_KEY（密钥会泄露进 bundle）")
+    else:
+        bad.append("缺 web/src/api.jsx")
+    dockerfile = root / "Dockerfile"
+    if dockerfile.exists():
+        dk = dockerfile.read_text(encoding="utf-8", errors="ignore")
+        if "ARG VITE_API_KEY" in dk or "ENV VITE_API_KEY" in dk:
+            bad.append("Dockerfile 仍注入 VITE_API_KEY")
+    obs = "fail-closed=503/会话Cookie/前端不打包key"
+    return (not bad), label, obs, ("" if not bad else "；".join(bad))
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-06/07/08：模型权重口径与门控监控（生产缺陷修复，block）。
     ("ML-WEIGHT-DB-NO-OVERRIDE-ZERO", "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", "block", _c_ml_weight_db_no_override_zero),
@@ -10890,6 +10931,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 三表派生链停更。兜底补丁必须真实接线、只影响未知品种、退出后复原。
     ("SPOT-BASIS-AKSHARE-UNKNOWN-VARIETY", "现货接口未知品种兜底真实接线且可复原",
      "block", _c_spot_basis_unknown_variety),
+    # CL-20261201-01：安全审查 H1+H2——鉴权必须 fail-closed，前端不得打包共享密钥。
+    ("OPS-AUTH-FAIL-CLOSED", "鉴权 fail-closed + 会话 Cookie 双通道 + 前端不打包 key",
+     "block", _c_auth_fail_closed),
 ]
 
 

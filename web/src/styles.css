@@ -88,3 +88,21 @@ tr:hover td { background: var(--panel2); }
   font-size: 12px; line-height: 1.5;
 }
 .tablewrap { overflow-x: auto; }
+
+/* 登录框（CL-20261201-01 鉴权整改） */
+.login-box {
+  max-width: 360px; margin: 40px auto; padding: 24px;
+  background: var(--bg); border: 1px solid var(--border);
+  border-radius: 8px; text-align: center;
+}
+.login-box p { color: var(--muted); font-size: 13px; margin: 0 0 16px; }
+.login-box form { display: flex; gap: 8px; }
+.login-box input {
+  flex: 1; padding: 8px 10px; border: 1px solid var(--border);
+  border-radius: 6px; background: var(--bg); color: var(--fg);
+}
+.login-box button {
+  padding: 8px 16px; border: 1px solid var(--accent);
+  background: var(--accent); color: #fff; border-radius: 6px; cursor: pointer;
+}
+.login-err { color: var(--down); font-size: 12px; margin-top: 10px; }

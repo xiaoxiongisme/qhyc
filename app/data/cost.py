@@ -425,7 +425,9 @@ def cost_coefficients(symbol, *, contract=None, on_date=None, kind="FUTURE",
         逐笔回测才不会把连接池当查询接口。
     """
     from app.data.barstore import variety_spec
-    sp = variety_spec(symbol)
+    # CL-20261201-03：tick 会随交易所调整（如大商所 P/Y 2026-04-01 起 2→1 元/吨），
+    # 历史回测必须按成交日 on_date 取 tick，否则用当期 tick 低估历史滑点。
+    sp = variety_spec(symbol, as_of=on_date)
     tick, mult = sp.get("tick_size"), sp["multiplier"]
 
     # ★ 2026-10-07：把日期归约到费率变动区间起点（数值等价、缓存友好）
@@ -506,7 +508,8 @@ def round_trip_cost(symbol, price, *, contract=None, on_date=None, lots=1,
     :param strict: True 时缺该动作费率即抛错（实盘校验用，不接受任何降级）。
     """
     from app.data.barstore import variety_spec
-    sp = variety_spec(symbol)
+    # CL-20261201-03：同 cost_coefficients，历史回测按成交日取 tick。
+    sp = variety_spec(symbol, as_of=on_date)
     tick, mult = sp.get("tick_size"), sp["multiplier"]
     o = fee_per_lot(symbol, "OPEN", contract=contract, on_date=on_date, kind=kind)
 

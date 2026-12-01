@@ -73,6 +73,15 @@ def check_and_trigger(
 
     key = persistence.build_idempotency_key(
         signal_id or f"STOPLOSS:{real_symbol}", real_symbol, action, date.today())
+    # CL-20261201-06：补齐 multiplier/notional，订单账本名义金额不再落 NULL。
+    # variety_spec 接受任意形态并归一到品种码（dim_variety 单一真源）。
+    mult = 0.0
+    try:
+        from app.data.barstore import variety_spec
+
+        mult = float(variety_spec(real_symbol)["multiplier"] or 0.0)
+    except Exception as e:  # noqa: BLE001 —— 元数据缺失不阻断止损平仓
+        logger.warning(f"[stop_loss] 取 multiplier 失败（notional 落 NULL）: {e}")
     order = {
         "signal_id": signal_id or f"STOPLOSS:{real_symbol}:{last_price}",
         "symbol_continuous": symbol_continuous or f"{real_symbol[:-4]}888",
@@ -88,6 +97,8 @@ def check_and_trigger(
         "channel": channel,
         "account": account,
         "idempotency_key": key,
+        "multiplier": mult if mult else None,
+        "notional": (abs(pos.net_lots) * mult * float(last_price)) if mult else None,
     }
     order_id = persistence.save_order(order)
     logger.warning(

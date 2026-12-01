@@ -46,18 +46,25 @@ def session_now_ok(now: datetime | None, cfg: dict[str, Any] | None = None) -> b
 
 
 def load_contract_meta(session, symbols: list[str]) -> dict[str, dict[str, Any]]:
-    """从 futures_symbol + dim_trading_cost 读取 multiplier/tick/fee（只读）。"""
-    rows = session.execute(
-        text("SELECT symbol, multiplier, price_tick FROM public.futures_symbol "
-             "WHERE symbol = ANY(:syms)"),
-        {"syms": list(symbols)},
-    ).mappings().all()
-    meta: dict[str, dict[str, Any]] = {
-        str(r["symbol"]): {"mult": float(r["multiplier"] or 0),
-                           "tick": float(r["price_tick"] or 0),
-                           "fee": 3.0}
-        for r in rows
-    }
+    """从 ``dim_variety``（唯一真源）读取 multiplier/tick，fee 用 dim_trading_cost。
+
+    CL-20261201-05：原实现读 ``public.futures_symbol`` 的 multiplier/price_tick，
+    与 ``barstore.variety_spec`` 声明的唯一真源 ``dim_variety`` 不一致。实测两表已
+    漂移：JD888 在 futures_symbol=5.0、dim_variety=10.0（真实乘数 10），5m 模拟盘
+    手数/费用被错算一半。现统一走 ``variety_spec``，且 mult 缺失由
+    ``variety_spec`` 抛 ``VarietySpecNotFoundError`` fail-loud（不再静默跳过）。
+    """
+    from app.data.barstore import variety_spec
+
+    meta: dict[str, dict[str, Any]] = {}
+    for s in symbols:
+        sp = variety_spec(s)
+        meta[str(s)] = {
+            "mult": float(sp["multiplier"] or 0),
+            "tick": float(sp["tick_size"] or 0),
+            "fee": 3.0,
+        }
+    return meta
     # 手续费按品种取：固定元/边；比例品种按最近价折算成元/边（CLOSE/OPEN 同侧口径）。
     for sym in meta:
         variety = "".join(ch for ch in sym if ch.isalpha())
@@ -172,6 +179,12 @@ def scan_once(
 
     mm = load_minute_max(session, syms)
     bm = load_bar5m_max(session, syms)
+    # CL-20261201-04：now 为 None 时兜底北京当前时刻。此前 now=None 会让
+    # bar5m_gate 的 STALE（分钟数据超 max_age_min 停更）恒不触发——因为
+    # evaluate 里 anchor=None 时 age=0。调用方不传 now（scheduler 两处都是），
+    # 导致「整体停更」时策略仍在过期数据上出信号。
+    if now is None:
+        now = datetime.now(_SH_TZ)
     # CL-20261124-02：在途桶（bar 恰领先一格）跳过而非整轮 fail-loud；
     # 真异常（落后/停更/领先>=2根）仍由 require_fresh_safe 抛错。
     fresh_syms, gate_rows = require_fresh_safe(
@@ -196,6 +209,9 @@ def scan_once(
     for sym in syms:
         m = meta.get(sym)
         if not m or not m.get("mult") or not m.get("tick"):
+            # CL-20261201-05：variety_spec 已 fail-loud（mult 空即抛异常），
+            # 走到这里只可能是外部传入的 meta 缺项——改静默为 warning 留痕。
+            logger.warning('[5m] 品种 {} 缺少 mult/tick 元数据，跳过（原静默）', sym)
             continue
         bars = barstore.load(sym, freq="5m", caliber="continuous", limit=lookback_bars)
         daily = barstore.load(sym, freq="daily", caliber="continuous", limit=400)

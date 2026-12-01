@@ -129,9 +129,9 @@ CLUSTER = {
 
 @dataclass
 class CostCfg:
-    """单品种成本：fee_row[act]=(fixed元/手, pct比例)；slip_yuan=slip_ticks*tick"""
+    """单品种成本：fee_row[act]=(fixed元/手, pct比例)；slip_price=slip_ticks*tick（价格点数）"""
     fee_row: dict               # {'OPEN':(fx,pc),'CLOSE_TODAY':(fx,pc),'CLOSE_YEST':(fx,pc)}
-    slip_yuan: float            # 单边滑点（元/手）
+    slip_price: float           # 单边滑点（价格点数 = slip_ticks * tick，未乘 mult）
     mult: float                 # 合约乘数
     tick: float                 # 最小变动价位
 
@@ -141,7 +141,8 @@ class CostCfg:
 
     def cost_round(self, entry_raw, exit_raw, same_day, lots):
         cx = self.fee('CLOSE_TODAY' if same_day else 'CLOSE_YEST', exit_raw)
-        return (self.fee('OPEN', entry_raw) + cx + 2 * self.slip_yuan * self.mult) * lots
+        # 2 * slip_price * mult：开平各 1 跳，价格点数 × 乘数 = 元
+        return (self.fee('OPEN', entry_raw) + cx + 2 * self.slip_price * self.mult) * lots
 
 
 @dataclass

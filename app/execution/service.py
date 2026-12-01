@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 import pandas as pd
@@ -47,7 +48,7 @@ def resolve_signal_to_order(session: Session, req: ReverseRequest) -> ExecutionO
     if req.direction == "FLAT":
         order.warnings.append("FLAT 信号，不下新单")
         return order
-    if not req.symbol.endswith("888"):
+    if not re.fullmatch(r"[A-Za-z]+888", req.symbol or ""):
         order.blocking_reasons.append(f"{req.symbol} 非连续主力码（须为 <品种>888）")
         return order
 
