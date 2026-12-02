@@ -1715,11 +1715,20 @@ def _five_min_s2_scan_job() -> None:
     from app.ingest.trading_window import is_hourly_collection_allowed
     from app.strategies.five_min import brief
     from app.strategies.five_min.indicators import S2_PRESET, S2_SYMBOLS
-    from app.strategies.five_min.runner import scan_once
+    from app.strategies.five_min.runner import scan_once, session_now_ok
 
     now = datetime.now(_SH_TZ)
     if not is_hourly_collection_allowed(now):
         logger.info(f"[scheduler] 5m S2 sim scan {now:%m-%d %H:%M} 非交易时段，跳过")
+        return
+    # CL-20261202-06：白盘时段门必须在 scan_once 的逐品种 freshness 门**之前**。
+    # S2_PRESET session=(9,15) 是白盘口径（唯一实盘单 12-01 09:25 可证）；夜盘
+    # 本就不出信号，但 CL-20261201-04 让 STALE 生效后，scan_once 内的
+    # require_fresh_safe 会先拿墙钟 now 把无夜盘品种（AP/JD/PK 停 15:00）判
+    # STALE 并 fail-loud，走不到 runner 内的白盘门 → 夜盘每 5 分钟一次 failed。
+    # 时段外直接跳过，既不误报也不弱化白盘内的停更检测（CL-20261201-04 保留）。
+    if not session_now_ok(now, S2_PRESET):
+        logger.debug(f"[scheduler] 5m S2 sim scan {now:%m-%d %H:%M} 非白盘时段，跳过")
         return
 
     n_ready = n_ordered = n_blocked = 0

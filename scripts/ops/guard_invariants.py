@@ -9745,6 +9745,10 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
         # CL-20261129-02 · EVX 离场字段真实落库 + 盘中动态更新
         "evx_plan_written": 'exit_mode="evx"' in sched and "trail_atr=float(ep" in sched,
         "evx_dynamic_update": "update_evx_stop" in sched and "persist_evx_stop" in sched,
+        # CL-20261202-06：白盘时段门必须在 scan_once 之前（夜盘 STALE 误报）。
+        # 用 s2_fn 函数体内源码位置断言真实顺序，防「import 了但在 gate 之后」。
+        "session_gate_wired": "session_now_ok(now, S2_PRESET)" in sched
+        and "from app.strategies.five_min.runner import scan_once, session_now_ok" in sched,
     }
     # 白盘作业逐位不动：函数仍在，且仍传 DEFAULT_SYMBOLS（未被改成 S2_SYMBOLS）。
     checks["white_job_intact"] = "def _five_min_scan_job(" in sched and \
@@ -9765,8 +9769,17 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
             names = {x.id for x in _ast.walk(s2_fn) if isinstance(x, _ast.Name)}
             checks["ast_s2_cfg"] = "S2_PRESET" in names and "S2_SYMBOLS" in names
             checks["ast_reuse_endpoint"] = "submit_sim_order" in names
+            # CL-20261202-06：函数体内白盘门必须先于 scan_once 调用
+            _body = _ast.get_source_segment(sched, s2_fn) or ""
+            checks["ast_session_gate_before_scan"] = (
+                "session_now_ok(now, S2_PRESET)" in _body
+                and "session_now_ok" in names
+                and _body.index("session_now_ok(now, S2_PRESET)")
+                < _body.index("scan_once(s, S2_SYMBOLS")
+            )
     except SyntaxError:
         checks["ast_s2_fn"] = checks["ast_s2_cfg"] = checks["ast_reuse_endpoint"] = False
+        checks["ast_session_gate_before_scan"] = False
     try:
         sw = c.rows("SELECT enabled FROM cfg_feature_switch "
                     "WHERE switch_key='five_min_s2_sim_enabled'")

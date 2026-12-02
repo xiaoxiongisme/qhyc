@@ -78,3 +78,21 @@ def test_switch_name_no_collision():
     # 若同名则双开关打架（CL-20261124-06 的 five_min_exit_scan 踩过）。
     key = "five_min_s2_sim_enabled".replace("_enabled", "")
     assert key != "five_min_s2_scan"
+
+
+def test_session_gate_before_freshness_gate():
+    """CL-20261202-06：白盘门必须在 scan_once 之前，杜绝夜盘 STALE 误报。
+
+    CL-20261201-04 让 now 生效后，夜盘无夜盘品种（AP/JD/PK 等停 15:00）被
+    require_fresh_safe 判 STALE 而 fail-loud（2h 23 次 failed）。S2 是白盘策略，
+    时段外整轮跳过即可，不必进逐品种 freshness 门。runner 内的白盘门(:206)
+    在 freshness(:190) 之后，救不了夜盘，必须在调度层提前。
+    """
+    src = _fn_src("_five_min_s2_scan_job")
+    assert "session_now_ok" in src, "未接线白盘时段门"
+    assert "session_now_ok(now, S2_PRESET)" in src, "必须按 S2_PRESET 的 session 判定"
+    # 关键顺序：白盘门早退必须在 scan_once 之前（否则夜盘先撞 freshness 抛错）
+    assert src.index("session_now_ok(now, S2_PRESET)") < src.index("scan_once("), \
+        "白盘门必须在 scan_once 之前，否则夜盘先撞 STALE fail-loud"
+    #  import 必须真实（防字面糊弄）
+    assert "from app.strategies.five_min.runner import scan_once, session_now_ok" in src
