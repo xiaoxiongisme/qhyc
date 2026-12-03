@@ -171,7 +171,10 @@ def build_plan(*, account: str, real_symbol: str, direction: str, lots_open: int
         "time_stop_at": opened + timedelta(days=cfg.time_stop_days),
         "trail_stop": (round(entry_px - sign * cfg.trail_atr * atr, 4)
                        if atr else None),
-        "risk_1r": round(r_unit * lots_open, 2),   # 价格距离口径（乘数由调用方乘）
+        # CL-20261203-14：删除死字段 risk_1r。它曾算 r_unit*lots_open（价格距离×手数），
+        # 既缺乘数（与模块自身「R=价格距离×乘数×手数」口径矛盾，见 evaluate 的
+        # r_unit*mult），又零消费方（不落库、不被任何下游读取）。1R 金额的正确口径
+        # 在 evaluate() 里已由 r_unit*mult 承载，此处无需保留误导性字段。
         "degraded": lots_open < 3,
     }
     if plan["degraded"]:

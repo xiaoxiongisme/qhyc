@@ -156,12 +156,26 @@ def real_contract_metadata(session: Session, real_symbol: str) -> dict:
     source ∈ {futures_symbol, continuous_fallback, missing}。
     multiplier/exchange/price_tick 为品种级不变属性，888 连续码即代表该品种，
     故回退在语义上正确（非编造）。
+
+    CL-20261203-04：``multiplier`` 改从 ``dim_variety``（variety_spec，唯一真源）
+    取——futures_symbol 与 dim_variety 已漂移（JD888 futures_symbol=5.0 vs
+    dim_variety=10.0，真实 10），订单 notional/手数会被错算一半。exchange/price_tick/
+    active 仍以 futures_symbol 为主（variety_spec 不返回 active）。
     """
+    from app.data.barstore import variety_spec
+
+    # multiplier 唯一真源：dim_variety。品种码归一由 variety_spec 内部完成。
+    try:
+        real_mult = float(variety_spec(real_symbol, use_cache=False)["multiplier"])
+    except Exception:  # noqa: BLE001 —— 解析失败退回原逻辑，不阻断元数据获取
+        real_mult = None
+
     sym = SymbolRepository(session).get(real_symbol)
     if sym is not None:
         return {
             "exchange": sym.exchange,
-            "multiplier": float(sym.multiplier) if sym.multiplier is not None else None,
+            "multiplier": real_mult if real_mult is not None else (
+                float(sym.multiplier) if sym.multiplier is not None else None),
             "price_tick": float(sym.price_tick) if sym.price_tick is not None else None,
             "active": bool(sym.active),
             "source": "futures_symbol",
@@ -171,12 +185,13 @@ def real_contract_metadata(session: Session, real_symbol: str) -> dict:
     if cont is not None:
         return {
             "exchange": cont.exchange,
-            "multiplier": float(cont.multiplier) if cont.multiplier is not None else None,
+            "multiplier": real_mult if real_mult is not None else (
+                float(cont.multiplier) if cont.multiplier is not None else None),
             "price_tick": float(cont.price_tick) if cont.price_tick is not None else None,
             "active": True,
             "source": "continuous_fallback",
         }
-    return {"exchange": None, "multiplier": None, "price_tick": None,
+    return {"exchange": None, "multiplier": real_mult, "price_tick": None,
             "active": True, "source": "missing"}
 
 

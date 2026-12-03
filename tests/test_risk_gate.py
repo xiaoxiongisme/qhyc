@@ -107,6 +107,19 @@ class TestScenarioUsage:
                                 rate_buffer=1.5, limit_shock=1.0)
         assert ext.usage > now.usage * 1.4
 
+    def test_rate_addon_is_additive_not_multiplicative(self):
+        """CL-20261203-03：期货公司加收是绝对百分点加法（8%→11%），不是倍数（8%×1.03）。
+
+        历史写法把 firm_addon 混进 rate_buffer 当倍数，8% 只抬到 8.24% 而非 11%。
+        """
+        leg = self._legs()[0]   # MA701：8% 保证金率、多4空4（郑商所双边收 8 手）
+        rule = self._rules()["MA701"]
+        base, _ = mm.leg_margin(leg, rule)
+        with_addon, _ = mm.leg_margin(leg, rule, rate_addon=0.03)
+        # 8% + 3 个点 = 11%；加法语义下 amt 应为 base × 11/8，而非 ×1.03
+        assert with_addon == pytest.approx(base * 0.11 / 0.08)
+        assert with_addon != pytest.approx(base * 1.03)
+
 
 class TestVerdict:
     def test_ten_pct_equity_is_red(self):

@@ -46,11 +46,14 @@ DEFAULT_WARN_NOW = 0.40        # 当前占用率警戒线：留 60% 缓冲 ≈ �
 DEFAULT_STOP_NOW = 0.55        # 当前占用率硬上限
 DEFAULT_STOP_EXTREME = 0.60    # 极端情景（一板 + 提保）硬上限
 DEFAULT_RATE_BUFFER = 1.5      # 再提保倍数（实测甲醇 15%→18% 为 1.2×，涨停后常见 1.5~1.9×）
-#: 期货公司加收。**默认 0**：``futures_rule.margin_ratio`` 来自 akshare
-#: ``futures_rule``（国泰君安口径），实测已是**含加收的实收率**
+#: 期货公司加收（**绝对百分点，加法语义**）。**默认 0**：``futures_rule.margin_ratio``
+#: 来自 akshare ``futures_rule``（国泰君安口径），实测已是**含加收的实收率**
 #: （2026-10-08 MA=18%、EG=20%，远高于交易所标准的 8%/10%）。
 #: 若再统一 +3 个点等于双重计算，会把健康仓位误判成红灯。
 #: 仅当确认数据源是"交易所标准"时才把 PREOPEN_FIRM_ADDON 设为 0.02~0.03。
+#: ⚠ CL-20261203-03：本值通过 margin_model 的 ``rate_addon``（加法）生效，
+#:   不再混进 ``rate_buffer``（倍数）——历史写法 ``1.0+firm_addon`` 把 +3 个点
+#:   错算成 ×1.03，8% 只抬到 8.24% 而非 11%，系统性低估保证金 20%~40%。
 DEFAULT_FIRM_ADDON = 0.0
 DEFAULT_LIMIT_ROOM_WARN = 0.30  # 距停板剩余空间 < 30% 板幅 → 黄
 DEFAULT_MARGIN_JUMP = 1.20     # 保证金率较 30 日中位上浮 20% → 黄
@@ -200,6 +203,13 @@ def _ref_price_and_meta(session: Session, real_symbol: str,
         mult = float(sym[1]) if sym[1] is not None else None
     else:
         mult = None
+    # CL-20261203-04：multiplier 唯一真源 = dim_variety（variety_spec）。futures_symbol
+    # 与 dim_variety 已漂移（JD888 5.0 vs 10.0），保证金会算错一半。查不到时回退原值。
+    from app.data.barstore import variety_spec
+    try:
+        mult = float(variety_spec(real_symbol, use_cache=False)["multiplier"])
+    except Exception:  # noqa: BLE001
+        pass
     return settle, exch, mult
 
 
@@ -433,10 +443,11 @@ def run_gate(session: Session, *, account: str, trade_date: date,
             for l in legs
         ]
         now = mm.scenario_usage(legs_adj, rules, equity,
-                                rate_buffer=1.0 + cfg.firm_addon)
+                                rate_addon=cfg.firm_addon)
         extreme_rates = cfg.rate_buffer
         extreme = mm.scenario_usage(legs_adj, rules, equity,
-                                    rate_buffer=extreme_rates + cfg.firm_addon,
+                                    rate_buffer=extreme_rates,
+                                    rate_addon=cfg.firm_addon,
                                     limit_shock=1.0)
     else:
         now = mm.UsageResult(equity=equity)
@@ -599,6 +610,25 @@ def _finalize(**kw: Any) -> dict[str, Any]:
     md = render_markdown(kw)
     kw["markdown"] = md
     return kw
+
+
+def read_today_verdict(session: Session, *, account: str,
+                       trade_date: date | None = None) -> str | None:
+    """读当日盘前门 verdict（下单链路拦截用，CL-20261203-05）。
+
+    从 ``preopen_snapshot`` 取 ``(trade_date, session_kind='day', account)`` 的 verdict。
+    返回 ``None`` 表示「盘前门作业尚未跑/未落库」——调用方须按 fail-closed 拒绝开新仓，
+    而不是放行（否则门禁依旧形同虚设）。
+
+    只在 ``preopen_gate_block_enabled`` 开关打开时由下单链路调用；读不到即视为未拦。
+    """
+    d = trade_date or date.today()
+    row = session.execute(text(
+        "SELECT verdict FROM preopen_snapshot "
+        "WHERE trade_date = :d AND session = :se AND account = :ac "
+        "ORDER BY created_at DESC LIMIT 1"
+    ), {"d": d, "se": "day", "ac": account}).first()
+    return str(row[0]) if row else None
 
 
 # ---------------------------------------------------------------------------

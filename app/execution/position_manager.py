@@ -93,14 +93,22 @@ def apply_fill(*, real_symbol: str, action: str, direction: str, fill_lots: int,
             lng += fill_lots
         else:
             shrt += fill_lots
+        today += fill_lots            # 开仓即今仓（平今/平昨费率与保证金差异必需）
         if fill_price is not None:
             if net_before == 0:
-                avg = float(fill_price)          # 原为平仓 → 成本价=本次成交价
+                avg = float(fill_price)          # 原为空仓 → 成本价=本次成交价
             else:
                 # 加权平均（与持仓方向一致，net_before 与 sign 同号）
+                if avg is None:
+                    raise ValueError(
+                        f"[fail-loud] {real_symbol} 已有持仓 net={net_before} 但 avg_open_price 缺失，"
+                        "无法加权平均——拒绝加仓，避免成本价被猜错污染止损"
+                    )
                 avg = (float(avg) * abs(net_before) + float(fill_price) * fill_lots) / abs(net)
     elif action in ("CLOSE", "CLOSE_TODAY", "CLOSE_YEST"):
-        net -= sign * fill_lots
+        # CL-20261203-01：平仓净仓变动方向与开仓一致——BUY 恒增净仓、SELL 恒减净仓。
+        # 旧代码 `net -= sign*fill_lots` 方向反了：卖平多会让 net 越平越多（平多 +2 变 -2 的反向）。
+        net += sign * fill_lots
         if sign > 0:      # 买入平空
             shrt = max(0, shrt - fill_lots)
         else:             # 卖出平多

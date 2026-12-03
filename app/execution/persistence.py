@@ -16,6 +16,7 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from app.core.db import session_scope
 from app.core.logging import logger
@@ -128,42 +129,56 @@ def save_order(order: dict[str, Any]) -> int:
                 "→ 已改用作用域键落库，**未复用旧单**（复用会导致该账户丢单）".format(
                     order["idempotency_key"], hit["id"], hit.get("account"),
                     hit.get("channel"), order.get("account"), order.get("channel")))
-        return int(
-            s.execute(
-                text(
-                    """
-                    INSERT INTO execution_order
-                        (signal_id, symbol_continuous, real_symbol, exchange,
-                         action, direction, price, price_type, pool_id, price_space,
-                         lots, multiplier, notional, channel, account, status, idempotency_key)
-                    VALUES (:signal_id, :sym, :real, :ex, :action, :dir, :px,
-                            :ptype, :pool, :space, :lots,
-                            :mult, :notional, :channel, :account, 'NEW', :key)
-                    RETURNING id
-                    """
-                ),
-                {
-                    "signal_id": order.get("signal_id"),
-                    "sym": order["symbol_continuous"],
-                    "real": order["real_symbol"],
-                    "ex": order.get("exchange"),
-                    "action": order["action"],
-                    "dir": order["direction"],
-                    "px": order["price"],
-                    # 缺省值必须放在 Python 侧：stop_loss.py 等旧调用方未改造时
-                    # 仍可落库；DB 列同样带 DEFAULT（迁移 083），双保险。
-                    "ptype": order.get("price_type") or "LIMIT",
-                    "pool": order.get("pool_id"),
-                    "space": order.get("price_space", "raw"),
-                    "lots": order["lots"],
-                    "mult": order.get("multiplier"),
-                    "notional": order.get("notional"),
-                    "channel": order.get("channel", "SIM"),
-                    "account": order.get("account"),
-                    "key": key,
-                },
-            ).scalar()
-        )
+        # CL-20261203-15：并发下 _find_by_key 与 INSERT 之间是 TOCTOU——两个同键请求
+        # 都查到 None，第二个 INSERT 触发 UNIQUE 冲突抛 IntegrityError → 500。
+        # 现捕获冲突后重查返回旧 id（真幂等命中），与"幂等返回旧 id"契约在并发下保持一致。
+        try:
+            return int(
+                s.execute(
+                    text(
+                        """
+                        INSERT INTO execution_order
+                            (signal_id, symbol_continuous, real_symbol, exchange,
+                             action, direction, price, price_type, pool_id, price_space,
+                             lots, multiplier, notional, channel, account, status, idempotency_key)
+                        VALUES (:signal_id, :sym, :real, :ex, :action, :dir, :px,
+                                :ptype, :pool, :space, :lots,
+                                :mult, :notional, :channel, :account, 'NEW', :key)
+                        RETURNING id
+                        """
+                    ),
+                    {
+                        "signal_id": order.get("signal_id"),
+                        "sym": order["symbol_continuous"],
+                        "real": order["real_symbol"],
+                        "ex": order.get("exchange"),
+                        "action": order["action"],
+                        "dir": order["direction"],
+                        "px": order["price"],
+                        # 缺省值必须放在 Python 侧：stop_loss.py 等旧调用方未改造时
+                        # 仍可落库；DB 列同样带 DEFAULT（迁移 083），双保险。
+                        "ptype": order.get("price_type") or "LIMIT",
+                        "pool": order.get("pool_id"),
+                        "space": order.get("price_space", "raw"),
+                        "lots": order["lots"],
+                        "mult": order.get("multiplier"),
+                        "notional": order.get("notional"),
+                        "channel": order.get("channel", "SIM"),
+                        "account": order.get("account"),
+                        "key": key,
+                    },
+                ).scalar()
+            )
+        except IntegrityError:
+            # 并发撞键：另一请求已用同键落库 → 回滚本事务后重查，返回既有 id。
+            s.rollback()
+            hit3 = _find_by_key(s, key)
+            if hit3 is not None:
+                logger.warning(
+                    "[exec] 幂等键并发撞车：key={} 已由并发请求落库，复用既有单 id={}"
+                    "（未产生第二单）".format(key, hit3["id"]))
+                return int(hit3["id"])
+            raise
 
 
 def get_order(order_id: int) -> dict[str, Any] | None:
@@ -257,7 +272,6 @@ def update_status(
                    SET status = :st,
                        broker_order_id = COALESCE(:bid, broker_order_id),
                        last_error = :err,
-                       retry_count = retry_count + CASE WHEN :st = 'ERROR' THEN 1 ELSE 0 END,
                        updated_at = now()
                  WHERE id = :id
                 """
@@ -364,6 +378,12 @@ def mark_submit_attempt(order_id: int) -> None:
     用于机械阻断「同一 NEW 订单被二次提交」——幂等键只护落库，不护提交；
     超时后订单仍为 NEW，若无此标记则再次 submit 会**真的再下一次单**。
     复用 ``retry_count``（DDL 030 已有列，不新增 schema）。
+
+    ⚠ CL-20261203-16：``retry_count`` 的语义已收口为**唯一**的「已提交未确认次数」
+    （二值判定 >0）。历史 ``update_status`` 在 status='ERROR' 时也曾 retry_count+1
+    （错误重试计数），与「已提交」语义混用，会误拦 ERROR→SENT 的合法重发（状态机
+    _TRANSITIONS 允许 ERROR→SENT）。现已移除 update_status 的递增，本列只由本函数
+    递增。
     """
     with session_scope() as s:
         s.execute(

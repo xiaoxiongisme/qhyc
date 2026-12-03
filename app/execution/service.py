@@ -37,8 +37,10 @@ class ReverseResolutionError(Exception):
 def _when(req: ReverseRequest) -> datetime:
     if req.trade_datetime is not None:
         return pd.Timestamp(req.trade_datetime).to_pydatetime()
-    # 缺省：交易日 15:00（日盘收盘）作为 as-of 时点
-    return pd.Timestamp(req.trade_date).to_pydatetime()
+    # 缺省：交易日 15:00（日盘收盘）作为 as-of 时点。
+    # CL-20261203-12：原 ``pd.Timestamp(trade_date)`` 实为当日 00:00，与注释「15:00」
+    # 不符——offset_at 反解用 00:00 join 会取到前一日偏移段、分钟/小时参照「早一天」。
+    return pd.Timestamp(req.trade_date).replace(hour=15, minute=0, second=0, microsecond=0)
 
 
 def resolve_signal_to_order(session: Session, req: ReverseRequest) -> ExecutionOrder:
