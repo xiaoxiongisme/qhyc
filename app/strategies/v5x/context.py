@@ -420,7 +420,10 @@ def build_cost(symbol: str, on_date: date) -> CostCfg:
     fo, po, st = _side("OPEN")
     ft, pt, _ = _side("CLOSE_TODAY")
     fy, py, _ = _side("CLOSE_YEST")
-    sp = variety_spec(symbol)
+    # CL-20261203-06：tick 必须按 on_date 取（as_of），否则历史回测用当期 tick 算滑点
+    # 是前视偏差（大商所 P/Y 2026-04-01 tick 2→1，04-01 前会被低估一半）。费率 _side
+    # 已传 on_date，此处 tick/mult 补齐同口径。
+    sp = variety_spec(symbol, as_of=on_date)
     tick = float(sp["tick_size"])
     return CostCfg(
         fee_row={"OPEN": (fo, po), "CLOSE_TODAY": (ft, pt), "CLOSE_YEST": (fy, py)},

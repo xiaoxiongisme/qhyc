@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.db import fastapi_db_dep, session_scope
+from app.core.logging import logger
 from app.execution import resolve_signal_to_order
 from app.execution.schemas import ExecutionOrder, ReverseRequest
 
@@ -34,6 +35,48 @@ def _require_enabled() -> None:
             "EXECUTION_ENABLED != 1，实盘通道关闭中，拒绝写单/下单。"
             "（仿真验证请显式设置 EXECUTION_BROKER=sim 并开启 EXECUTION_ENABLED）",
         )
+
+
+def _preopen_gate_block(account: str, action: str) -> dict | None:
+    """盘前门下单拦截（CL-20261203-05）。
+
+    只在 ``preopen_gate_block_enabled`` 开关打开时生效；仅拦**开新仓**（OPEN/加仓），
+    平仓/减仓（CLOSE*）永远放行（「只减不增」）。
+
+    返回 ``None`` 表示放行；否则返回 dict（含 state/reason）供调用方直接返回。
+    """
+    if not (action or "").upper().startswith("OPEN"):
+        return None
+    from app.core.feature_switch import is_enabled
+    if not is_enabled("preopen_gate_block_enabled", default=False):
+        return None
+    from app.risk import preopen_gate as pg
+    try:
+        with session_scope() as s:
+            verdict = pg.read_today_verdict(s, account=account)
+    except Exception as exc:  # noqa: BLE001 —— 盘前门读取失败不应把下单打崩，但须可观测
+        logger.exception(f"[execution] 盘前门 verdict 读取失败，拒绝开新仓：{exc}")
+        return {
+            "order_id": None,
+            "state": "PREOPEN_GATE_BLOCKED",
+            "reason": "盘前门 verdict 读取失败，拒绝开新仓（fail-closed）",
+        }
+    if verdict is None:
+        return {
+            "order_id": None,
+            "state": "PREOPEN_GATE_BLOCKED",
+            "reason": "盘前门作业尚未产出当日 verdict，拒绝开新仓（fail-closed）",
+        }
+    if verdict in ("RED", "UNKNOWN", "YELLOW"):
+        label = {"RED": "禁止开新仓", "UNKNOWN": "数据缺失不可信",
+                 "YELLOW": "只减不增"}.get(verdict, verdict)
+        return {
+            "order_id": None,
+            "state": "PREOPEN_GATE_BLOCKED",
+            "verdict": verdict,
+            "reason": f"盘前门判定 {verdict}（{label}），拒绝开新仓",
+        }
+    return None
 
 
 @router.post("/reverse", response_model=ExecutionOrder, tags=["execution"])
@@ -121,6 +164,10 @@ def submit_order(req: SubmitOrderReq) -> dict:
     cfg = get_settings().execution
     account = req.account if req.account is not None else cfg.account
     channel = req.channel or cfg.channel
+    # CL-20261203-05：盘前门下单拦截（仅 OPEN，开关默认关闭，读不到 verdict 即 fail-closed）
+    block = _preopen_gate_block(account, req.action)
+    if block is not None:
+        return block
     key = persistence.build_idempotency_key(
         req.signal_id or f"MANUAL:{req.real_symbol}", req.real_symbol, req.action, date.today())
     if req.signal_id:

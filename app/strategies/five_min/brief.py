@@ -424,13 +424,16 @@ def push_entry(intent: dict[str, Any], order: dict[str, Any], *,
 
 
 def _mult_of(sym: str) -> float:
-    """查合约乘数（离场计划表不存 mult，推送里要算毛盈亏）。查不到返回 0。"""
+    """查合约乘数（离场计划表不存 mult，推送里要算毛盈亏）。查不到返回 0。
+
+    CL-20261203-04：改走 ``variety_spec``（唯一真源 = dim_variety）。历史直读
+    ``public.futures_symbol``，与 dim_variety 已漂移（JD888 futures_symbol=5.0 vs
+    dim_variety=10.0，真实 10），会把毛盈亏算成一半。
+    """
+    from app.data.barstore import variety_spec
+
     try:
-        with _engine().connect() as conn:
-            v = conn.execute(text(
-                "SELECT multiplier FROM public.futures_symbol WHERE symbol=:s"
-            ), {"s": sym}).scalar()
-        return float(v or 0.0)
+        return float(variety_spec(sym, use_cache=False)["multiplier"])
     except Exception:  # noqa: BLE001
         return 0.0
 
@@ -486,13 +489,16 @@ def push_eod(session, *, now: datetime | None = None, pool_id: str = POOL_ID,
     plans = [dict(r) for r in session.execute(text(
         "SELECT * FROM five_min_exit_plan WHERE status='OPEN' AND pool_id=:p "
         "ORDER BY id"), {"p": pool_id}).mappings().all()]
-    try:
-        meta = {str(r[0]): float(r[1] or 0) for r in session.execute(text(
-            "SELECT symbol, multiplier FROM public.futures_symbol "
-            "WHERE symbol = ANY(:s)"), {"s": [p["symbol_continuous"] for p in plans] or [""]}
-        ).all()}
-    except Exception:  # noqa: BLE001
-        meta = {}
+    # CL-20261203-04：乘数唯一真源 = dim_variety（variety_spec），不再直读
+    # futures_symbol（两表已漂移，JD888 会拿到 5.0 而非真实 10.0）。
+    from app.data.barstore import variety_spec
+    meta: dict[str, float] = {}
+    for p in plans:
+        sym = str(p["symbol_continuous"])
+        try:
+            meta[sym] = float(variety_spec(sym, use_cache=False)["multiplier"])
+        except Exception:  # noqa: BLE001
+            meta[sym] = 0.0
     float_pnl = 0.0
     lines_pos: list[str] = []
     for p in plans:

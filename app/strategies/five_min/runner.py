@@ -46,7 +46,11 @@ def session_now_ok(now: datetime | None, cfg: dict[str, Any] | None = None) -> b
 
 
 def load_contract_meta(session, symbols: list[str]) -> dict[str, dict[str, Any]]:
-    """从 ``dim_variety``（唯一真源）读取 multiplier/tick，fee 用 dim_trading_cost。
+    """从 ``dim_variety``（唯一真源）读取 multiplier/tick。
+
+    fee 不在本函数取（历史曾在此硬编码 3.0 且真正查 dim_trading_cost 的代码成死代码，
+    见 CL-20261203-07）；现由 :func:`_fee_per_side` 直接复用 ``cost.fee_yuan_per_lot``
+    权威费率。
 
     CL-20261201-05：原实现读 ``public.futures_symbol`` 的 multiplier/price_tick，
     与 ``barstore.variety_spec`` 声明的唯一真源 ``dim_variety`` 不一致。实测两表已
@@ -62,33 +66,25 @@ def load_contract_meta(session, symbols: list[str]) -> dict[str, dict[str, Any]]
         meta[str(s)] = {
             "mult": float(sp["multiplier"] or 0),
             "tick": float(sp["tick_size"] or 0),
-            "fee": 3.0,
         }
     return meta
-    # 手续费按品种取：固定元/边；比例品种按最近价折算成元/边（CLOSE/OPEN 同侧口径）。
-    for sym in meta:
-        variety = "".join(ch for ch in sym if ch.isalpha())
-        fee_row = session.execute(
-            text("SELECT fee_type, fee_value FROM public.dim_trading_cost "
-                 "WHERE variety_code = :v AND action = 'OPEN' "
-                 "AND effective_from <= CURRENT_DATE "
-                 "AND (effective_to IS NULL OR effective_to >= CURRENT_DATE) "
-                 "ORDER BY effective_from DESC, id DESC LIMIT 1"),
-            {"v": variety},
-        ).mappings().first()
-        if fee_row is None:
-            continue
-        if str(fee_row["fee_type"]).upper() == "FIXED":
-            meta[sym]["fee"] = float(fee_row["fee_value"])
-        else:
-            meta[sym]["fee_pct_per_10000"] = float(fee_row["fee_value"])
-    return meta
 
 
-def _fee_per_side(m: dict[str, Any], last_px: float) -> float:
-    if "fee_pct_per_10000" in m:
-        return float(m["fee_pct_per_10000"]) / 10000.0 * last_px * float(m["mult"])
-    return float(m.get("fee", 3.0))
+def _fee_per_side(sym: str, last_px: float) -> float:
+    """每手每边费用（元），直接取 ``cost.fee_yuan_per_lot``（唯一真源 dim_trading_cost）。
+
+    CL-20261203-07：原实现硬编码 ``fee=3.0`` 兜底，且真正查 dim_trading_cost 的代码
+    在提前 return 之后成了死代码——docstring 声称「fee 用 dim_trading_cost」实为写死 3 元。
+    比例费率品种（RB/AG 等）被错算成固定 3 元。现直接复用权威 ``fee_yuan_per_lot``
+    （含券商加收 + 万分比折算），消除硬编码与死代码。
+    """
+    from app.data.cost import fee_yuan_per_lot
+    try:
+        return float(fee_yuan_per_lot(sym, "OPEN", last_px))
+    except Exception:  # noqa: BLE001 —— 费率查不到时不阻断扫描，回退 3 元并留痕
+        from app.core.logging import logger
+        logger.warning("[5m] {} 取费率失败，回退 3 元/边", sym)
+        return 3.0
 
 
 def apply_open_cap(intents: list[dict[str, Any]], used: int,
@@ -277,7 +273,7 @@ def scan_once(
             "status": "READY", "symbol_continuous": sym, "signal": s.as_dict(),
             "price_type": "LIMIT", "lots": lots, "risk_r": float(p["risk_r"]),
             "atr": a, "entry_px": entry_px, "exit_plan": payload,
-            "fee_per_side": _fee_per_side(m, entry_px),
+            "fee_per_side": _fee_per_side(sym, entry_px),
             "price_space": "raw", "pool_id": pool_id,
         }
         if guard is not None:

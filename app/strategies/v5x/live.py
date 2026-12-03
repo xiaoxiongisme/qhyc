@@ -711,7 +711,7 @@ def _apply_v5x_portfolio_brake(session, sigs: list["V5XSignal"]) -> tuple[str, d
             if _BRAKE_IDLE_DAY != day:
                 _BRAKE_IDLE_DAY = day
                 logger.error(
-                    "[portfolio_brake] V5X 组合熔断空转：开关已开但无有效权益曲线"
+                    "[portfolio_brake] V5X 组合熔断空转：开关已开但权益曲线不可用"
                     f"（reason={bs.reason} 样本={bs.n_days}/{bs.need_days} 交易日）"
                     " → 本轮恒等放行，组合风控未生效。请补 portfolio_equity 真实净值"
                     "（绝不推算/造数，见 upsert_equity.py 口径纪律）。")

@@ -152,10 +152,13 @@ def check_consistency(price: float, market: Optional[float], real_symbol: str,
 
 
 def check_limit(session: Session, real_symbol: str, price: float, when) -> list[str]:
-    """涨跌停校验：[待办] 接入涨跌停源后，price 超出 [limit_down, limit_up] 应阻断。
+    """涨跌停校验：**[未接线]** price 超出 [limit_down, limit_up] 时应阻断。
 
-    当前数据源（daily_bar.limit_up/limit_down 等）未确认存在，先探测；
-    无数据源则静默跳过（不阻断、不告警，避免误报）。
+    现状（CL-20261203-13 明确）：``daily_bar`` 无 limit_up/limit_down 列，涨跌停数据
+    源未建立，本校验**不生效**。正确接法：复用 ``futures_rule.price_limit``（板幅）×
+    ``contract_daily.settle``（昨结算）算当日涨跌停价（``margin_model.limit_band``
+    已具备此能力），price 超板则阻断。此接线留待专门任务，这里只如实报告"未接线"，
+    不假装在校验。
     """
     try:
         # 必须限定 table_schema='public'：G4 分层后同名对象在两个 schema 并存
@@ -172,8 +175,8 @@ def check_limit(session: Session, real_symbol: str, price: float, when) -> list[
         # 探测失败不能静默：显式告警，避免"以为在校验、其实没校验"
         logger.warning(f"[validator] 涨跌停列探测失败，本次跳过校验: {e}")
         return []
-    # 数据源已存在但未接入比对逻辑：提示待补全（不阻断）
-    return [f"涨跌停数据源疑似存在但未接入比对（{real_symbol}）"]
+    # 数据源已存在但未接入比对逻辑：如实提示待补全（不阻断）
+    return [f"涨跌停数据源存在但未接入比对（{real_symbol}），下单前请人工核对是否超板"]
 
 
 def validate(session: Session, real_symbol: str, price: float,

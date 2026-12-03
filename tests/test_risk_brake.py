@@ -91,5 +91,42 @@ def test_replay_history_scenarios():
         assert brake_scalar(eq, cfg) == expected
 
 
+# ---------- CL-20261203-09：曲线"存在"但口径异常（peak≤0）须标 idle ----------
+def test_brake_state_marks_idle_when_curve_peaks_below_zero(monkeypatch):
+    """权益曲线有足够样本但全程为负（peak≤0）→ idle=True，不能再伪装"熔断正常"。
+
+    旧实现：brake_scalar 因 dd=inf 降级返回 1.0，但 BrakeState 标 idle=False+ok，
+    V5X 消费点据此判"熔断正常"不告警——空转被静默。
+    """
+    from app.risk import portfolio_brake as pb
+
+    cfg = BrakeConfig(enabled=True, dd_warn=0.15, dd_stop=0.25, lookback=250)
+    monkeypatch.setattr(pb, "load_brake_config", lambda env_fallback=True: cfg)
+    # 20+ 天全程负值（从 0 起累加的累计亏损曲线）
+    neg_curve = [float(-100 * i) for i in range(1, 25)]
+    monkeypatch.setattr(pb, "load_equity_curve",
+                        lambda session, lookback=250: neg_curve)
+
+    st = pb.brake_state_for_session(None)
+    assert st.enabled is True
+    assert st.idle is True, "口径异常必须标 idle=True，不能伪装熔断正常"
+    assert st.scalar == 1.0  # 仍恒等放行（fail-open），但空转可见
+
+
+def test_brake_state_ok_when_curve_normal(monkeypatch):
+    """正常权益曲线 → idle=False。"""
+    from app.risk import portfolio_brake as pb
+
+    cfg = BrakeConfig(enabled=True, dd_warn=0.15, dd_stop=0.25, lookback=250)
+    monkeypatch.setattr(pb, "load_brake_config", lambda env_fallback=True: cfg)
+    ok_curve = [float(100 + i) for i in range(25)]  # 全程正、单调升
+    monkeypatch.setattr(pb, "load_equity_curve",
+                        lambda session, lookback=250: ok_curve)
+
+    st = pb.brake_state_for_session(None)
+    assert st.enabled is True
+    assert st.idle is False
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

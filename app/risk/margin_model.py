@@ -154,11 +154,14 @@ def leg_margin(
     price: float | None = None,
     rate: float | None = None,
     rate_buffer: float = 1.0,
+    rate_addon: float = 0.0,
 ) -> tuple[float, str | None]:
     """单合约保证金需求，返回 ``(金额, 缺失原因)``。
 
     ``price`` 缺省用 ``leg.price``；``rate`` 缺省用 ``rule.margin_ratio`` 归一化后
-    再乘 ``rate_buffer``（再提保倍数）。
+    先加 ``rate_addon``（期货公司绝对百分点加收，如 0.03 = +3 个点），再乘
+    ``rate_buffer``（再提保倍数）。二者语义不同：加收是**加法**（8%→11%），
+    提保是**倍数**（1.5×）。历史把加收当倍数（8%×1.03=8.24%）会系统性低估。
     """
     px = float(price if price is not None else leg.price)
     if px <= 0:
@@ -172,6 +175,7 @@ def leg_margin(
     r = normalize_rate(rate if rate is not None else (rule.margin_ratio if rule else None))
     if r is None:
         return 0.0, f"{leg.real_symbol}: 保证金率缺失（futures_rule 无当期记录）"
+    r = r + rate_addon
     r = r * rate_buffer
 
     # 制度决定收单边还是双边
@@ -189,6 +193,7 @@ def scenario_usage(
     equity: float,
     *,
     rate_buffer: float = 1.0,
+    rate_addon: float = 0.0,
     limit_shock: float = 0.0,
     price_override: dict[str, float] | None = None,
 ) -> UsageResult:
@@ -198,6 +203,7 @@ def scenario_usage(
     ----
     equity : 动态权益（分母）。``<=0`` 直接抛错——用 0 当分母会得到 inf 而被当"安全"。
     rate_buffer : 再提保倍数（1.0=不提保；1.5=按当前率再上浮 50%）。
+    rate_addon : 期货公司绝对百分点加收（0.03=+3 个点，**加法**而非倍数）。
     limit_shock : 价格冲击（0=按现价；1.0=恰好一个停板；可 >1 表示连续板）。
     price_override : 逐合约强制覆盖价格（如用涨停价）。
     """
@@ -222,7 +228,8 @@ def scenario_usage(
                 # 一侧」自相矛盾，又把极端情景系统性低估。现统一按涨停价测算（最保守一侧）。
                 px = leg.price * (1.0 + lim * limit_shock)
 
-        amt, why = leg_margin(leg, rule, price=px, rate_buffer=rate_buffer)
+        amt, why = leg_margin(leg, rule, price=px, rate_buffer=rate_buffer,
+                              rate_addon=rate_addon)
         if why:
             res.missing.append(why)
         res.margin_required += amt

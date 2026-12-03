@@ -117,7 +117,7 @@ def tradable_varieties(
         if not px or not mult or not rate:
             excluded.append({"product": code, "why": "缺价格/乘数/保证金率"})
             continue
-        margin = px * mult * rate * 1.03          # 含期货公司加收
+        margin = px * mult * rate          # CL-20261203-08：futures_rule.margin_ratio 已是含加收的实收率，不再 *1.03（双重加收会系统性高估占用、误筛品种）
         usage = margin / equity
         freq = BEST_FREQ.get(code, "daily")
         note = []

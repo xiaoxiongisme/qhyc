@@ -318,8 +318,20 @@ def brake_state_for_session(session) -> BrakeState:
                 n_days=int(st.get("n_days") or 0),
                 need_days=int(st.get("need_days") or EQUITY_MIN_DAYS),
             )
+        dd = current_drawdown(equity, cfg.lookback)
+        scalar = brake_scalar(equity, cfg)
+        # CL-20261203-09：权益曲线"存在"但口径异常（peak≤0 → dd=inf）时，brake_scalar
+        # 会降级返回 1.0，但旧代码仍标 idle=False + reason="ok"——这是「开关开、曲线有
+        # 数据、实际在空转」的第二条静默通道。V5X 消费点只看 scalar>=1.0 就判"熔断正常"，
+        # 不告警。现把口径异常显式标为 idle=True，让上层能看见空转。
+        if not math.isfinite(dd):
+            return BrakeState(
+                scalar=scalar, enabled=True, idle=True,
+                reason="equity_curve_unusable:回撤不可计算（peak≤0 或含 NaN）",
+                n_days=len(equity), need_days=EQUITY_MIN_DAYS,
+            )
         return BrakeState(
-            scalar=brake_scalar(equity, cfg), enabled=True, idle=False,
+            scalar=scalar, enabled=True, idle=False,
             reason="ok", n_days=len(equity), need_days=EQUITY_MIN_DAYS,
         )
     except Exception as exc:  # noqa: BLE001 —— fail-open：熔断失效可以，误杀不行
