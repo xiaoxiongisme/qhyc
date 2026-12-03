@@ -27,7 +27,7 @@ from app.execution.roll_policy import (
     select_real_contract,
 )
 from app.execution.schemas import ExecutionOrder, ReverseRequest
-from app.execution.validator import validate
+from app.execution.validator import align_to_tick, validate
 
 
 class ReverseResolutionError(Exception):
@@ -83,6 +83,25 @@ def resolve_signal_to_order(session: Session, req: ReverseRequest) -> ExecutionO
         if req.stop_px is not None:
             real_stop, _ = reverse_price(session, req.symbol, req.stop_px, when, space)
             order.stop_price = real_stop
+
+    # ---- ①.5 价格 tick 对齐（CL-20261203-13，方向性）----
+    # 反解出的 real_entry/real_stop 可能不是 tick 整数倍，券商直接拒单。方向性取整：
+    # BUY 向下、SELL 向上（对自己更有利），FLAT 四舍五入。对齐后记 warning 便于审计。
+    if order.price is not None and real_symbol:
+        _meta = real_contract_metadata(session, real_symbol)
+        tick = _meta.get("price_tick")
+        if tick:
+            aligned, changed = align_to_tick(order.price, tick, req.direction)
+            if changed:
+                order.warnings.append(
+                    f"价格 {order.price} 对齐到 tick={tick} → {aligned}（{req.direction} 方向取整）")
+                order.price = aligned
+            if order.stop_price is not None:
+                aligned_s, changed_s = align_to_tick(order.stop_price, tick, req.direction)
+                if changed_s:
+                    order.warnings.append(
+                        f"止损价 {order.stop_price} 对齐到 tick={tick} → {aligned_s}")
+                    order.stop_price = aligned_s
 
     # ---- ③ 手数（元数据回退连续 888）----
     meta = real_contract_metadata(session, real_symbol)

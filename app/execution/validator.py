@@ -3,9 +3,9 @@
 
 校验项（详见 PRD §3.4，已按 2026-10-02 实测数据模型修正）：
   1. 合约可交易：real_contract_metadata 可解析（futures_symbol 不含真实合约时回退连续 888）
-  2. tick 对齐：price_tick 缺失则跳过并告警
+  2. tick 对齐：price_tick 缺失则跳过并告警（对齐由 service 层 align_to_tick 完成）
   3. 盘口一致性（核心安全闸）：反解价 vs contract_daily 真实合约日频价偏差
-  4. 涨跌停：数据源待接入，当前仅告警不阻断
+  4. 涨跌停：由昨结算 × 板幅算涨跌停价，超板即阻断（CL-20261203-14 接线）
 """
 from __future__ import annotations
 
@@ -114,6 +114,31 @@ def check_tick(price: float, tick: Optional[float]) -> list[str]:
     return warns
 
 
+def align_to_tick(price: float, tick: Optional[float],
+                  direction: str = "BUY") -> tuple[float, bool]:
+    """把价格对齐到 tick 整数倍（CL-20261203-13）。
+
+    方向性取整：限价单应取**对自己更有利**的整数倍，避免比对手盘价更差——
+    * BUY（限价买）→ 向下取整（floor），避免多付；
+    * SELL（限价卖）→ 向上取整（ceil），避免贱卖。
+    未知方向（非 BUY/SELL）→ 就近四舍五入（round half up，交易所只要求整数倍）。
+
+    返回 ``(对齐后价格, 是否发生了取整)``。tick 缺失/非正时不取整、原样返回。
+    """
+    if tick is None or tick <= 0 or price is None:
+        return price, False
+    import math
+    q = price / tick
+    if direction == "BUY":
+        aligned = math.floor(q + 1e-9) * tick      # 防浮点 2.999999 → floor 成 2
+    elif direction == "SELL":
+        aligned = math.ceil(q - 1e-9) * tick
+    else:
+        aligned = round(q) * tick
+    changed = abs(aligned - price) > 1e-6
+    return round(aligned, 10), changed
+
+
 def check_consistency(price: float, market: Optional[float], real_symbol: str,
                       granularity: Optional[str],
                       price_space: str = "raw") -> tuple[list[str], list[str]]:
@@ -151,32 +176,60 @@ def check_consistency(price: float, market: Optional[float], real_symbol: str,
     return warns, []
 
 
-def check_limit(session: Session, real_symbol: str, price: float, when) -> list[str]:
-    """涨跌停校验：**[未接线]** price 超出 [limit_down, limit_up] 时应阻断。
+def check_limit(session: Session, real_symbol: str, price: float,
+                when) -> tuple[list[str], list[str]]:
+    """涨跌停校验：price 超出 [跌停价, 涨停价] 即**阻断**（CL-20261203-14 真正接线）。
 
-    现状（CL-20261203-13 明确）：``daily_bar`` 无 limit_up/limit_down 列，涨跌停数据
-    源未建立，本校验**不生效**。正确接法：复用 ``futures_rule.price_limit``（板幅）×
-    ``contract_daily.settle``（昨结算）算当日涨跌停价（``margin_model.limit_band``
-    已具备此能力），price 超板则阻断。此接线留待专门任务，这里只如实报告"未接线"，
-    不假装在校验。
+    涨跌停价由「昨结算 × 板幅」算出，数据源：
+    * ``contract_daily.settle`` —— 昨结算（板幅基准）；
+    * ``futures_rule.price_limit`` —— 当日板幅（百分数或小数，``normalize_rate`` 归一）。
+
+    复用 :func:`app.risk.margin_model.limit_band`（与盘前门同一口径，避免两处算板价
+    漂移）。任一数据源缺失 → 返回告警但不阻断（缺昨结算/板幅就判不了超板，不能臆断）。
     """
-    try:
-        # 必须限定 table_schema='public'：G4 分层后同名对象在两个 schema 并存
-        # （l0_raw.daily_bar 表 + public.daily_bar 兼容视图），只按 table_name 过滤
-        # 会命中 2 行，可能把"底层表新增了列"误判成"app 实际读的视图有该列"。
-        has = session.execute(
-            text("SELECT 1 FROM information_schema.columns "
-                 "WHERE table_schema='public' AND table_name='daily_bar' "
-                 "AND column_name='limit_up' LIMIT 1")
-        ).fetchone()
-        if has is None:
-            return []
-    except Exception as e:  # noqa: BLE001
-        # 探测失败不能静默：显式告警，避免"以为在校验、其实没校验"
-        logger.warning(f"[validator] 涨跌停列探测失败，本次跳过校验: {e}")
-        return []
-    # 数据源已存在但未接入比对逻辑：如实提示待补全（不阻断）
-    return [f"涨跌停数据源存在但未接入比对（{real_symbol}），下单前请人工核对是否超板"]
+    warns: list[str] = []
+    blocks: list[str] = []
+
+    # 昨结算：contract_daily 最近 ≤ when 的 settle（键用 contract_daily_keys 解析）
+    d = when.date() if isinstance(when, datetime) else when
+    settle = None
+    for form in contract_daily_keys(session, real_symbol):
+        row = session.execute(
+            text("SELECT settle FROM contract_daily WHERE symbol=:s AND trade_date <= :d "
+                 "AND settle IS NOT NULL ORDER BY trade_date DESC LIMIT 1"),
+            {"s": form, "d": d}).fetchone()
+        if row and row[0] is not None:
+            settle = float(row[0])
+            break
+    if settle is None or settle <= 0:
+        warns.append(f"{real_symbol} 缺昨结算，无法算涨跌停价（跳过超板校验）")
+        return warns, blocks
+
+    # 当日板幅：futures_rule 按品种码（用 product_of 单一真源）
+    from app.core.symbol_code import product_of
+    from app.risk.margin_model import RuleRow, limit_band
+    prod = product_of(real_symbol)
+    if not prod:
+        warns.append(f"{real_symbol} 无法解析品种码，跳过涨跌停校验")
+        return warns, blocks
+    rrow = session.execute(
+        text("SELECT price_limit FROM futures_rule WHERE code = :c AND trade_date <= :d "
+             "AND price_limit IS NOT NULL ORDER BY trade_date DESC LIMIT 1"),
+        {"c": prod, "d": d}).fetchone()
+    if rrow is None or rrow[0] is None:
+        warns.append(f"{real_symbol} 缺板幅（futures_rule.price_limit），跳过超板校验")
+        return warns, blocks
+    rule = RuleRow(price_limit=rrow[0])
+    band = limit_band(settle, rule)
+    if band is None:
+        warns.append(f"{real_symbol} 板幅/昨结算异常，无法算涨跌停价")
+        return warns, blocks
+    down, up = band
+    if price < down - 1e-9:
+        blocks.append(f"{real_symbol} 反解价 {price:.2f} 低于跌停价 {down:.2f}（超板，拒单）")
+    elif price > up + 1e-9:
+        blocks.append(f"{real_symbol} 反解价 {price:.2f} 高于涨停价 {up:.2f}（超板，拒单）")
+    return warns, blocks
 
 
 def validate(session: Session, real_symbol: str, price: float,
@@ -203,5 +256,7 @@ def validate(session: Session, real_symbol: str, price: float,
     c_warns, c_blocks = check_consistency(price, market, real_symbol, gran, price_space)
     warns += c_warns
     blocks += c_blocks
-    warns += check_limit(session, real_symbol, price, when)
+    l_warns, l_blocks = check_limit(session, real_symbol, price, when)
+    warns += l_warns
+    blocks += l_blocks
     return warns, blocks
