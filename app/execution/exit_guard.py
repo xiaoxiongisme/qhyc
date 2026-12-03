@@ -354,6 +354,12 @@ def daily_guard(session: Session, account: str, trade_date: date,
     """当日开仓许可：连亏 N 笔 或 亏损达权益 X% 即禁止开新仓（允许平仓）。
 
     返回 ``{"allow_open": bool, "reasons": [...], ...}``。
+
+    ⚠ CL-20261203-08 现状：本函数**判定逻辑完整**，但 ``trade_journal`` 表当前**无
+    任何写入方**（``trade_journal.upsert`` 零调用，平仓成交回写依赖
+    ``position_sync_enabled`` 开关，该开关默认关闭、用户 2026-11-08 拍板暂缓）。故
+    生产上 ``rows`` 恒为空 → 恒返回 ``allow_open=True``，连亏熔断**尚未真正生效**。
+    接线下单拦截前必须先接通 ``trade_journal`` 写入，否则是"看起来接好了、实际空转"。
     """
     cfg = cfg or ExitConfig()
     rows = session.execute(text(
