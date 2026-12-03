@@ -171,29 +171,42 @@ def load_positions(session: Session, account: str, trade_date: date) -> list[Pos
         "GROUP BY real_symbol"), {"a": account, "s": snap}).all()
     legs: list[PositionLeg] = []
     for sym, L, S, avg_px in rows:
-        price, exch, mult = _ref_price_and_meta(session, sym, trade_date)
+        price, exch, mult, settle_missing = _ref_price_and_meta(session, sym, trade_date)
         if price is None and avg_px is not None:
             price = float(avg_px)
         legs.append(PositionLeg(real_symbol=sym, exchange=exch or "",
                                 long_lots=int(L), short_lots=int(S),
                                 price=float(price or 0.0),
-                                multiplier=float(mult or 0.0)))
+                                multiplier=float(mult or 0.0),
+                                settle_missing=settle_missing))
     return legs
 
 
 def _ref_price_and_meta(session: Session, real_symbol: str,
-                        trade_date: date) -> tuple[float | None, str | None, float | None]:
-    """参考价（优先昨结算）与交易所、乘数。"""
+                        trade_date: date) -> tuple[float | None, str | None, float | None, bool]:
+    """参考价（优先昨结算）与交易所、乘数。
+
+    返回 ``(price, exchange, multiplier, settle_missing)``，其中 ``price`` 优先取
+    **昨结算**（settle），缺失时回退到**收盘价**（close）并置 ``settle_missing=True``。
+
+    CL-20261203-05：settle 缺失的回退会污染涨跌停距离检查——涨跌停板相对昨结算计算，
+    用 close 冒充 settle 会让 ``limit_room(close, close, rule)`` 恒满板、红灯永不触发
+    （缺陷 A 重演）。故用 ``settle_missing`` 标志由调用方显式降级告警，不静默吞掉。
+    """
     row = session.execute(text(
         "SELECT settle, close, exchange FROM contract_daily "
         "WHERE symbol = :s AND trade_date <= :d "
         "ORDER BY trade_date DESC LIMIT 1"),
         {"s": real_symbol, "d": trade_date}).first()
     settle = None
+    settle_missing = False
     exch = None
     if row:
-        settle = float(row[0]) if row[0] is not None else (
-            float(row[1]) if row[1] is not None else None)
+        if row[0] is not None:
+            settle = float(row[0])
+        elif row[1] is not None:
+            settle = float(row[1])
+            settle_missing = True      # 昨结算缺失，用收盘价兜底 → 涨跌停距离不可信
         exch = row[2]
     sym = session.execute(text(
         "SELECT exchange, multiplier FROM futures_symbol WHERE symbol = :s LIMIT 1"),
@@ -210,7 +223,7 @@ def _ref_price_and_meta(session: Session, real_symbol: str,
         mult = float(variety_spec(real_symbol, use_cache=False)["multiplier"])
     except Exception:  # noqa: BLE001
         pass
-    return settle, exch, mult
+    return settle, exch, mult, settle_missing
 
 
 def _load_last_close(session: Session, symbols: Iterable[str],
@@ -512,6 +525,15 @@ def run_gate(session: Session, *, account: str, trade_date: date,
     for l in legs:
         rule = rules.get(l.real_symbol)
         if rule is None or l.price <= 0:
+            continue
+        if l.settle_missing:
+            # CL-20261203-05：昨结算缺失、price 用收盘价兜底。涨跌停板相对昨结算计算，
+            # 用 close 冒充 settle 会让 limit_room(close, close, rule) 恒满板、红灯永不
+            # 触发（缺陷 A 重演）。不能静默当成"恒绿"，显式告警。
+            add(f"limit_room:{l.real_symbol}", False, "YELLOW",
+                "缺昨结算，用收盘价兜底，无法可靠判定距板距离（contract_daily.settle 缺失）")
+            reasons.append(f"{l.real_symbol} 缺昨结算，距停板风险未知")
+            verdict = mm.worst(verdict, "YELLOW")
             continue
         cur_px = last_close.get(l.real_symbol)
         if cur_px is None or cur_px <= 0:

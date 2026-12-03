@@ -107,6 +107,7 @@ class PositionLeg:
     short_lots: int = 0
     price: float = 0.0          # 参考价（优先昨结算，其次最新价）
     multiplier: float = 0.0
+    settle_missing: bool = False  # 昨结算缺失、price 用收盘价兜底 → 涨跌停距离不可信
 
     @property
     def gross_lots(self) -> int:
