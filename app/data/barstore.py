@@ -428,7 +428,6 @@ def coverage(symbol: Optional[str] = None) -> pd.DataFrame:
     """
     rows = []
     for (freq, cal), r in sorted(__import__("app.data.caliber", fromlist=["ROUTES"]).ROUTES.items()):
-        w = [f"symbol = :sym"] if not symbol else [f"symbol = :sym"]
         params = {"sym": symbol} if symbol else {}
         sql = (f"SELECT count(*), count(DISTINCT symbol), "
                f"min({r.time_col}), max({r.time_col}) FROM {r.table}")

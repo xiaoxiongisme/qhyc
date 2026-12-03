@@ -28,7 +28,12 @@ def validate_given_lots(lots: Optional[int]) -> tuple[int, list[str]]:
 
 def from_target_risk(target_risk: float, atr: float, multiplier: float,
                      price: float) -> tuple[int, list[str]]:
-    """按目标风险 R 反算手数：lots = floor(R / (atr × multiplier))。
+    """按目标风险 R 反算手数：``lots = floor(R / (atr × multiplier))``。
+
+    ⚠ 最小 1 手兜底：当 ``target_risk < per_lot_risk``（目标风险不足 1 手）时，
+    返回 ``1`` 而非 ``0``——这是**有意**的 floor 语义（宁可下 1 手也不空仓），
+    但代价是实际风险会超过目标 R（单手风险 > 目标）。调用方若需要严格风控，
+    应据此告警判断是否放弃该笔，而非无条件下单。
 
     [CB 待办] 合约单位风险口径：此处用 atr × multiplier（每手每点价值）；
     若需含保证金/杠杆约束，后续接入账户实时权益。
@@ -42,7 +47,9 @@ def from_target_risk(target_risk: float, atr: float, multiplier: float,
     per_lot_risk = atr * multiplier
     lots = int(math.floor(target_risk / per_lot_risk))
     if lots < 1:
-        warns.append(f"目标风险 {target_risk} 元 < 单手风险 {per_lot_risk:.0f} 元，至少 1 手")
+        warns.append(f"目标风险 {target_risk:.0f} 元 < 单手风险 {per_lot_risk:.0f} 元，"
+                     f"按最小 1 手兜底（实际风险将超目标 R 约 "
+                     f"{per_lot_risk / target_risk - 1:.0%}）")
         lots = 1
     if lots > MAX_LOTS:
         warns.append(f"反算手数 {lots} 超过上限 {MAX_LOTS}，截断")

@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.core.logging import logger
+from app.core.symbol_code import product_of
 from app.execution import persistence, position_manager
 from app.execution.broker import broker_mode
 
@@ -82,9 +83,12 @@ def check_and_trigger(
         mult = float(variety_spec(real_symbol)["multiplier"] or 0.0)
     except Exception as e:  # noqa: BLE001 —— 元数据缺失不阻断止损平仓
         logger.warning(f"[stop_loss] 取 multiplier 失败（notional 落 NULL）: {e}")
+    # CL-20261203-06：品种码提取改用 product_of() 单一真源，替代脆断 real_symbol[:-4]。
+    # 真实合约码位数不固定（MA701=5、rb2701=6），[:-4] 会切错品种（MA701→"M"）。
+    _prod = product_of(real_symbol) or product_of(symbol_continuous) or ""
     order = {
         "signal_id": signal_id or f"STOPLOSS:{real_symbol}:{last_price}",
-        "symbol_continuous": symbol_continuous or f"{real_symbol[:-4]}888",
+        "symbol_continuous": symbol_continuous or (f"{_prod}888" if _prod else ""),
         "real_symbol": real_symbol,
         "exchange": exchange,
         "action": action,
