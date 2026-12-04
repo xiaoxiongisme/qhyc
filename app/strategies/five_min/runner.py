@@ -49,7 +49,7 @@ def load_contract_meta(session, symbols: list[str]) -> dict[str, dict[str, Any]]
     """从 ``dim_variety``（唯一真源）读取 multiplier/tick。
 
     fee 不在本函数取（历史曾在此硬编码 3.0 且真正查 dim_trading_cost 的代码成死代码，
-    见 CL-20261203-07）；现由 :func:`_fee_per_side` 直接复用 ``cost.fee_yuan_per_lot``
+    见 CL-20261203-01 M2）；现由 :func:`_fee_per_side` 直接复用 ``cost.fee_yuan_per_lot``
     权威费率。
 
     CL-20261201-05：原实现读 ``public.futures_symbol`` 的 multiplier/price_tick，
@@ -73,7 +73,7 @@ def load_contract_meta(session, symbols: list[str]) -> dict[str, dict[str, Any]]
 def _fee_per_side(sym: str, last_px: float) -> float:
     """每手每边费用（元），直接取 ``cost.fee_yuan_per_lot``（唯一真源 dim_trading_cost）。
 
-    CL-20261203-07：原实现硬编码 ``fee=3.0`` 兜底，且真正查 dim_trading_cost 的代码
+    CL-20261203-01 M2：原实现硬编码 ``fee=3.0`` 兜底，且真正查 dim_trading_cost 的代码
     在提前 return 之后成了死代码——docstring 声称「fee 用 dim_trading_cost」实为写死 3 元。
     比例费率品种（RB/AG 等）被错算成固定 3 元。现直接复用权威 ``fee_yuan_per_lot``
     （含券商加收 + 万分比折算），消除硬编码与死代码。
