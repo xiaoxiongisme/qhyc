@@ -55,8 +55,9 @@ import numpy as np
 import pandas as pd
 from sqlalchemy import text
 
+from app.core.logging import logger
 from app.data.barstore import variety_spec
-from app.data.cost import fee_per_lot
+from app.data.cost import CostNotFoundError, fee_per_lot
 from app.strategies.v5x.engine import CLUSTER, CostCfg, DailyCtx
 
 __all__ = ["V5XMarketData", "load_market_data", "build_ctx", "build_cost"]
@@ -418,8 +419,19 @@ def build_cost(symbol: str, on_date: date) -> CostCfg:
         return fx, pct, float(tc.slip_ticks or 0)
 
     fo, po, st = _side("OPEN")
-    ft, pt, _ = _side("CLOSE_TODAY")
     fy, py, _ = _side("CLOSE_YEST")
+    # CL-20261204-12：CLOSE_TODAY（平今）对多数品种**未在 dim_trading_cost 登记**
+    # （实测 166 个动作里仅 81 个有平今费率）。旧代码无条件 `_side("CLOSE_TODAY")`，
+    # 无平今费率的品种会抛 CostNotFoundError，导致整个 V5X 回测/实盘在合法品种上崩溃。
+    # 正确口径：无平今费率 = 该品种「平今按平昨收费」（交易所不单独收平今），
+    # 故 CLOSE_TODAY 回退 CLOSE_YEST 的费率（而非抛错、也非按 0 成本）。
+    try:
+        ft, pt, _ = _side("CLOSE_TODAY")
+    except CostNotFoundError:
+        logger.warning(
+            f"[v5x.build_cost] {symbol} 无平今(CLOSE_TODAY)费率，回退平昨(CLOSE_YEST)"
+            f"（{on_date}）——该品种平今按平昨收费。")
+        ft, pt = fy, py
     # CL-20261203-06：tick 必须按 on_date 取（as_of），否则历史回测用当期 tick 算滑点
     # 是前视偏差（大商所 P/Y 2026-04-01 tick 2→1，04-01 前会被低估一半）。费率 _side
     # 已传 on_date，此处 tick/mult 补齐同口径。

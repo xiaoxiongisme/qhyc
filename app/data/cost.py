@@ -394,13 +394,17 @@ def fee_yuan_per_lot(symbol, action, price, *, contract=None, on_date=None, kind
     if tc.fee_type == "FREE":
         ex = 0.0
     elif tc.fee_type == "PCT":
-        mult = variety_spec(symbol)["multiplier"]
+        # CL-20261204-03：multiplier 透传 as_of=on_date（与 cost_coefficients 同口径）。
+        # 当前 multiplier 为品种级不变属性，as_of 不影响取值；但透传可消除「本函数
+        # 与 cost_coefficients 取数口径不一致」的纪律残留，且未来若 multiplier 也
+        # 时序化（如合约乘数调整）则历史回测自动正确，无需再改此处。
+        mult = variety_spec(symbol, as_of=on_date)["multiplier"]
         ex = float(price) * mult * tc.exchange_fee_yuan / PCT_DIVISOR
     else:
         ex = tc.exchange_fee_yuan
     markup = tc.broker_markup_yuan
     if tc.broker_markup_type == "PCT":
-        mult = variety_spec(symbol)["multiplier"]
+        mult = variety_spec(symbol, as_of=on_date)["multiplier"]
         markup = float(price) * mult * tc.broker_markup_yuan / PCT_DIVISOR
     return ex + markup
 

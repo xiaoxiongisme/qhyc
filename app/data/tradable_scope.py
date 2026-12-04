@@ -55,7 +55,18 @@ _SUFFIX_RE = re.compile(r"8888?$")
 
 
 def variety_of(symbol: str) -> str:
-    """``RB888`` / ``RB8888`` → ``RB``；``rb2601`` → ``rb2601``（合约不动）。"""
+    """``RB888`` / ``RB8888`` → ``RB``；``rb2601`` → ``rb2601``（合约不动）。
+
+    ⚠ CL-20261204-09 同名异义警示：本函数与 :func:`app.data.barstore.variety_of`
+    **语义不同、不可混用**——
+    * 本函数只做「去 888/8888 后缀」的**纯字符串裁剪**，用于把主连符号映射到
+      底层品种/合约（``v_tradable_scope`` 的键空间语义），对合约码（``rb2601``）
+      **原样返回**（不解析品种码）；
+    * ``barstore.variety_of`` 走 ``dim_symbol``/``dim_contract`` 两路查库，返回
+      **品种码**（``rb2601`` → ``RB``）。
+    需要「品种码」时务必用 ``barstore.variety_of``（单一真源）；本函数只服务于
+    主连后缀裁剪场景，误用于品种码提取会得到错误的完整合约码。
+    """
     return _SUFFIX_RE.sub("", symbol)
 
 

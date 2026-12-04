@@ -507,7 +507,10 @@ def run_gate(session: Session, *, account: str, trade_date: date,
             f"（{mm.norm_exchange(l.exchange) or '未知所'}，{mm.lock_policy(l.exchange)}）"
             for l in locked)
         if any(mm.lock_policy(l.exchange) == "BOTH_SIDES" for l in locked):
-            add("locked", False, "RED", detail + " —— 该所锁仓收双边保证金")
+            # CL-20261204-02：证据级别与结论对齐。锁仓双边是「应减仓、勿开新」级别
+            # （YELLOW=只减不增），不是「禁止一切操作」（RED）。旧标签打 RED 却只给
+            # YELLOW 结论，红灯证据与黄灯结论错位，审计时误读为「门禁漏了禁开」。
+            add("locked", False, "YELLOW", detail + " —— 该所锁仓收双边保证金")
             reasons.append("存在锁仓且交易所收双边：净敞口为 0 但保证金不减少")
             actions.append("解锁（平掉一边）或改做单向，勿用锁仓充当降风险工具")
             verdict = mm.worst(verdict, "YELLOW")
@@ -553,7 +556,9 @@ def run_gate(session: Session, *, account: str, trade_date: date,
         danger = room["to_up_pct"] if l.short_lots >= l.long_lots else room["to_down_pct"]
         side = "涨停" if l.short_lots >= l.long_lots else "跌停"
         if danger < lim * cfg.limit_room_warn:
-            add(f"limit_room:{l.real_symbol}", False, "RED",
+            # CL-20261204-02：距停板过近 → 只减不增（YELLOW），非禁止一切（RED）。
+            # 证据标签与结论对齐，消除「红灯证据 + 黄灯结论」的错位。
+            add(f"limit_room:{l.real_symbol}", False, "YELLOW",
                 f"距{side}仅 {danger:.2%}（板幅 {lim:.2%}，已走"
                 f"{1 - danger / lim:.0%}）")
             reasons.append(f"{l.real_symbol} 距{side}不足板幅 30%，跳空风险高")
@@ -575,7 +580,9 @@ def run_gate(session: Session, *, account: str, trade_date: date,
             continue
         ratio = cur / base
         if ratio >= cfg.margin_jump:
-            add(f"margin_jump:{p}", False, "RED",
+            # CL-20261204-02：临时提保 → 只减不增（YELLOW），非禁止一切（RED）。
+            # 证据标签与结论对齐。
+            add(f"margin_jump:{p}", False, "YELLOW",
                 f"{p} 保证金率 {base:.2%} → {cur:.2%}（{ratio:.2f}×，近 30 日中位）")
             reasons.append(f"{p} 保证金率异常上浮 {ratio:.1f} 倍，疑似临时提保")
             actions.append(f"{p} 按提保后比例重算可用手数，并预留下一档提保")
@@ -586,7 +593,9 @@ def run_gate(session: Session, *, account: str, trade_date: date,
     # ---- 8. 规则公告变动 ----
     notes = notice_changes(session, trade_date, prods)
     if notes:
-        add("notice", False, "RED", "；".join(notes[:3]))
+        # CL-20261204-02：规则公告变动 → 只减不增（YELLOW），非禁止一切（RED）。
+        # 证据标签与结论对齐。
+        add("notice", False, "YELLOW", "；".join(notes[:3]))
         reasons.append("交易所规则公告有变动")
         verdict = mm.worst(verdict, "YELLOW")
     else:
