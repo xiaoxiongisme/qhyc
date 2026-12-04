@@ -265,7 +265,7 @@ def brake_scalar(equity: list[float], cfg: BrakeConfig) -> float:
         logger.error("[portfolio_brake] 回撤不可计算（dd={}，权益口径异常或含 NaN）"
                      "→ 恒等放行，**本次未做任何减仓**".format(dd))
         return 1.0
-    # CL-20261203-07：阈值用 ``>=``（含边界）。旧 ``>`` 在回撤恰好等于 dd_stop/dd_warn
+    # CL-20261203-01：阈值用 ``>=``（含边界）。旧 ``>`` 在回撤恰好等于 dd_stop/dd_warn
     # 时漏触发（25% 回撤只降半仓而非清仓），风控方向应"宁严勿松"。
     if dd >= cfg.dd_stop:
         logger.warning(f"[portfolio_brake] 回撤 {dd:.2%} ≥ {cfg.dd_stop:.0%} → 清仓观望")
