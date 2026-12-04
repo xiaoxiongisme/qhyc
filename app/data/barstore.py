@@ -215,7 +215,9 @@ def variety_spec(symbol: str, *, use_cache: bool = True,
         否则会用当期 tick 低估历史滑点与成本。
 
     返回字段：``variety_code, variety_name, exchange, multiplier, tick_size,
-    quote_unit, main_symbol, tick_as_of``
+    quote_unit, main_symbol, tick_as_of, tick_fell_back``。
+    其中 ``tick_fell_back`` 为 ``True`` 表示该日期的历史 tick 查不到、已回退到
+    当期 ``dim_variety.tick_size``（历史回测调用方应据此告警，而非静默接受）。
 
     Raises:
         VarietySpecNotFoundError: 品种未登记、已下线（is_active=false）或乘数为空。
@@ -245,6 +247,7 @@ def variety_spec(symbol: str, *, use_cache: bool = True,
         # as_of 缺省=今天取当前有效行；历史回测**必须显式传 as_of**，否则会用当期 tick
         # 低估历史滑点/成本。表缺失时回退 dim_variety.tick_size（单值，兼容旧库）。
         tick = None
+        tick_fell_back = False
         try:
             tr = conn.execute(text(
                 "SELECT tick_size FROM dim_variety_tick_history "
@@ -257,7 +260,13 @@ def variety_spec(symbol: str, *, use_cache: bool = True,
         except Exception:
             tick = None
         if tick is None and row is not None and row[4] is not None:
+            # CL-20261204-11：tick 历史缺失时回退 dim_variety.tick_size（当期），
+            # 此前**无任何可观测标志**——调用方拿到 spec 无法区分「真取到了该日期的
+            # 历史 tick」还是「历史表没有、静默用了当期 tick」。历史回测若落在 tick
+            # 调整前的日期，会用当期 tick 低估滑点而毫无感知。现加 ``tick_fell_back``
+            # 标志，与 cost.py 的 ``fell_back_to_current`` 同构（静默失效必须可观测）。
             tick = float(row[4])
+            tick_fell_back = True
 
     if row is None:
         raise VarietySpecNotFoundError(
@@ -277,6 +286,7 @@ def variety_spec(symbol: str, *, use_cache: bool = True,
         "multiplier": float(row[3]), "tick_size": tick,
         "quote_unit": row[5], "main_symbol": row[6],
         "tick_as_of": as_of.isoformat(),
+        "tick_fell_back": tick_fell_back,
     }
     _spec_cache[ck] = (now, spec)
     return spec
@@ -332,8 +342,12 @@ def load(symbol: str, freq: str = "hourly",
                f"WHERE {' AND '.join(where)} ORDER BY {route.time_col} {order}")
         if limit:
             sql += f" LIMIT {int(limit)}"
-        # 防御：若该列实际不存在（schema 漂移），退化为不带 oi（下游补 0）
-        sql_no_oi = sql.replace(f", {oi_col} AS oi FROM", ", volume FROM")
+        # 防御：若该列实际不存在（schema 漂移），退化为不带 oi（下游补 0）。
+        # ⚠ CL-20261204-01：旧 replace 把 ", {oi_col} AS oi" 替换成 ", volume"，
+        # 而 SQL 里 volume 列已经存在 → 产生**重复 volume 列**（两列同名），
+        # schema 漂移时会得到错形 DataFrame（列名重名、取数歧义）。改为整段去掉
+        # oi 子句，不引入第二列 volume。
+        sql_no_oi = sql.replace(f", {oi_col} AS oi", "")
     else:
         sql = (f"SELECT {route.time_col} AS ts, open, high, low, close, "
                f"volume FROM {route.table} "
@@ -402,6 +416,18 @@ def _apply_adj(df: pd.DataFrame, adj: str, symbol: str, freq: str) -> pd.DataFra
     f = {"5m": "min5", "15m": "min15", "30m": "min30",
          "60m": "min60", "hourly": "min60"}.get(freq, freq)
     with _engine().connect() as conn:
+        # CL-20261204-10：roll_segment 为空（symbol 无分段记录）时，apply_back_adjust
+        # 会把 adj_offset 全置 0 → 口径写着 back_adj、实际拿到的是**未复权 raw**，
+        # 且无任何告警（map_offset 对空段返回全 0）。这是与自身「禁止静默退化」注释
+        # 矛盾的静默失效。此处显式告警，让「复权名不副实」可见而非无声。
+        n_seg = conn.execute(
+            text("SELECT count(*) FROM roll_segment WHERE symbol=:s AND freq=:f"),
+            {"s": symbol, "f": f}).scalar() or 0
+        if n_seg == 0:
+            logger.warning(
+                f"[barstore] {symbol} 在 roll_segment 无 {f} 分段记录，"
+                f"back_adj 将退化为 raw（adj_offset 全 0）。回测若依赖复权价须先 "
+                f"scripts/build_roll_segments.py 为该周期建段。")
         adj_df = apply_back_adjust(df, symbol, f, session=conn, time_col="ts")
     # adj_offset 追加在最末：老代码用 df[list(BASE_COLS)] 或按名取列不受影响
     return adj_df[list(BASE_COLS) + ["adj_offset"]].reset_index(drop=True)

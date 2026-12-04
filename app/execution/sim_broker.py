@@ -105,6 +105,12 @@ def on_tick(broker_order_id: str, market_price: float) -> dict[str, Any]:
 
     成交价取对客户更有价的一侧（跳空穿越限价时不亏于限价），与回测里
     「限价触及即成交」的乐观口径一致；未触及则保持 NEW，供上层撤单/重挂。
+
+    ⚠ CL-20261204-08 状态：本函数**生产无行情驱动方**（仅测试直接调用）。仿真
+    挂单模式（``queue_limit=True``）的成交只能靠测试手动喂 ``on_tick``，生产下单
+    链没有 tick 推送源接进来——即「挂单能挂、但没人推行情、挂单永不成交」。这是
+    仿真层的已知缺口：真实柜台（CTP/QMT）会由 OnRtnTrade 回报成交，仿真则缺了
+    等价的事件驱动。接线时需在 scheduler 的行情 tick 循环里对 NEW 挂单调本函数。
     """
     with _lock:
         rec = _orders.get(broker_order_id)

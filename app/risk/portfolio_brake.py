@@ -378,10 +378,14 @@ def equity_curve_status() -> dict:
     return dict(LAST_EQUITY_STATUS)
 
 
-def load_equity_curve(session, symbol: str | None = None,
+def load_equity_curve(session,
                       lookback: int = 250,
                       min_days: int = EQUITY_MIN_DAYS) -> list[float]:
     """从已平仓盈亏派生组合权益曲线（单位：元，起点 0 的累计盈亏）。
+
+    ⚠ CL-20261204-05：删除从未使用的 ``symbol`` 形参。它自引入起无任何调用方
+    传值（组合级权益曲线与单一品种无关，按账户聚合），属死参数——保留只会误导
+    调用方以为能按品种取权益曲线，实际被静默忽略（典型的「参数名与行为不符」）。
 
     数据源优先级：
       1. `portfolio_equity` 的 ``equity``（累计权益，口径正确）

@@ -106,6 +106,12 @@ def reverse_bar(session, symbol: str, bar: dict, when: datetime,
     bar: 含 o/h/l/c 价格的 dict（键名由 cols 指定）；返回同结构 dict，
     并附 "_offset" 与 "_space" 字段。single-point 接口的批量形态，反解整根 K 必用，
     否则高/低/收各自独立调 reverse_price 会重复查库且可能取到不同段边界。
+
+    ⚠ CL-20261204-07 状态：本函数**当前无生产调用方**（仅本文件自测 + 测试覆盖）。
+    生产下单链只反解 entry_px / stop_px 两个**单点**价（见 ``service.py`` 的
+    ``reverse_price``），尚未出现「整根 K 的 OHLC 一次性反解」的消费场景。保留
+    它作为批量形态的 API 与自测锚点，但**不再是「必用」**——接线的实际触发条件
+    是未来出现需要反解整根 K 的执行/回放路径。
     """
     space = (price_space or DEFAULT_PRICE_SPACE).lower()
     out: dict = {}

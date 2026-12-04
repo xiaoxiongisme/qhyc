@@ -143,6 +143,17 @@ def rebind_engine(
         except Exception as exc:  # noqa: BLE001
             print(f"[db] rebind_engine: 清费率缓存失败（已忽略）: {exc}")
 
+    # CL-20261204-04：换库 = 换数据，``barstore._spec_cache`` 的键同样**不含引擎/库
+    # 标识**（只有 ``品种@日期``）。跨库复用会把 A 库的乘数/tick 喂给 B 库（TTL 300s
+    # 内持续污染），与费率缓存同构的跨库缓存污染。此处一并清空，避免「换库后 5 分钟内
+    # 仍读到旧库品种规格」的静默失效。
+    try:
+        from app.data import barstore
+
+        barstore._spec_cache.clear()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[db] rebind_engine: 清品种规格缓存失败（已忽略）: {exc}")
+
     try:
         from app.core.logging import logger
 

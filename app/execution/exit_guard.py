@@ -322,6 +322,13 @@ def size_with_double_constraint(
     为什么必须双约束：只按 ATR 风险算手数（``execution/lot_sizing.py`` 现状）会在
     **低波动但高保证金**的品种上给出超额仓位——甲醇 2026-10 就是低波动建仓、
     高保证金收场。保证金占用才是硬约束，风险预算只是软约束。
+
+    ⚠ CL-20261204-06 状态：本函数**当前无生产调用方**（仅 test_risk_gate.py 覆盖）。
+    开仓手数链路目前只走 ``lot_sizing.from_target_risk``（单约束），保证金硬约束
+    **尚未接进下单链**——这是「保证金双约束已定义、未接线」的已知缺口。接线时
+    需把本函数的 ``lots``（风险/保证金取紧）替换掉 from_target_risk 的返回值，
+    并把 ``current_margin``（账户当前占用）与 ``per_lot_margin``（单手保证金，
+    来自 margin_model.leg_margin）传入。
     """
     if equity <= 0:
         raise ValueError("[fail-loud] equity 必须为正")
