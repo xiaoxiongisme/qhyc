@@ -1792,8 +1792,8 @@ def _five_min_s2_scan_job() -> None:
             if res.get("order_id") and (
                     state in ("DUPLICATE_BLOCKED", "SKIPPED")
                     or filled_lots <= 0 or fill_px is None):
-                from app.execution.persistence import get_fill_summary
-                fill_summary = get_fill_summary(int(res["order_id"]))
+                import app.execution.persistence as exec_persistence
+                fill_summary = exec_persistence.get_fill_summary(int(res["order_id"]))
                 filled_lots = int(fill_summary["filled_lots"])
                 fill_px = fill_summary["avg_fill_price"]
             logger.info(f"[scheduler] 5m S2 sim order {sym}→{order.real_symbol} "
