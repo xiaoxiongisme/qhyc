@@ -71,6 +71,18 @@ def submit(payload: dict[str, Any], *, retries: int = 0) -> dict[str, Any]:
         fill_lots = max(1, lots // 2) if sim == "partial" else lots
         status = "PARTIAL" if sim == "partial" else "FILLED"
         avg_px = price
+        # CL-20261205-05：S2 的 next_open+1tick 在实时无法预知下一根开盘，
+        # 用信号收盘价作为 next-open proxy，再按 MARKET 方向加不利滑点。
+        # 仅显式声明 sim_slip_ticks/sim_tick_size 时生效，默认行为逐字不变。
+        if ptype == "MARKET":
+            slip_ticks = float(payload.get("sim_slip_ticks") or 0.0)
+            tick_size = float(payload.get("sim_tick_size") or 0.0)
+            if slip_ticks < 0 or tick_size < 0:
+                raise ValueError("[fail-loud] sim_slip_ticks/sim_tick_size 不能为负")
+            if slip_ticks > 0 and tick_size <= 0:
+                raise ValueError("[fail-loud] sim_slip_ticks>0 时必须提供 sim_tick_size")
+            sign = 1.0 if str(payload.get("direction", "")).upper() == "BUY" else -1.0
+            avg_px = price + sign * slip_ticks * tick_size
     rec = {
         "order_id": bid,
         "real_symbol": payload.get("real_symbol"),

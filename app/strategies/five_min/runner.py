@@ -273,6 +273,9 @@ def scan_once(
             "status": "READY", "symbol_continuous": sym, "signal": s.as_dict(),
             "price_type": "LIMIT", "lots": lots, "risk_r": float(p["risk_r"]),
             "atr": a, "entry_px": entry_px, "exit_plan": payload,
+            "tick": float(m["tick"]),
+            "fill_mode": str(p.get("fill_mode", "next_open")),
+            "slip_ticks": float(p.get("slip_ticks", 1.0)),
             "fee_per_side": _fee_per_side(sym, entry_px),
             "price_space": "raw", "pool_id": pool_id,
         }

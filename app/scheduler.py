@@ -1746,11 +1746,14 @@ def _five_min_s2_scan_job() -> None:
             sym = it["symbol_continuous"]
             side = int(it["signal"]["side"])
             direction = "LONG" if side > 0 else "SHORT"
+            # CL-20261205-05：手数必须由策略意图提供，禁止执行层用 1.0*ATR 重算。
+            # 策略/回测唯一公式是 floor(R / (sl_atr*ATR*mult))，S2 sl_atr=1.75。
+            if str(it.get("fill_mode", "next_open")) != "next_open":
+                raise RuntimeError(f"[fail-loud] S2 fill_mode 漂移：{it.get('fill_mode')!r}")
             rev = ReverseRequest(
                 symbol=sym, trade_date=date.today(), direction=direction,
                 entry_px=float(it["entry_px"]),
-                atr=float(it["atr"]),
-                target_risk=float(it["risk_r"]),
+                lots=int(it["lots"]),
                 price_space="raw",
             )
             with session_scope() as s2:
@@ -1759,57 +1762,73 @@ def _five_min_s2_scan_job() -> None:
                 n_blocked += 1
                 logger.warning(f"[scheduler] 5m S2 sim {sym} 反解阻断：{order.blocking_reasons[:2]}")
                 continue
+            # next_open 在实时无法预知；用信号收盘价作为 next-open proxy，
+            # sim broker 按 MARKET 方向加 1 tick 不利滑点，避免零滑点乐观成交。
             req = SubmitOrderReq(
                 real_symbol=order.real_symbol,
                 exchange=order.exchange or "",
                 action="OPEN",
                 direction="BUY" if side > 0 else "SELL",
                 price=float(order.price or it["entry_px"]),
-                price_type="LIMIT",
+                price_type="MARKET",
                 price_space="raw",
-                lots=int(order.lots or it["lots"]),
+                lots=int(it["lots"]),
+                sim_slip_ticks=float(it.get("slip_ticks", 1.0)),
+                sim_tick_size=float(it["tick"]),
                 symbol_continuous=sym,
                 signal_id=f"5M-S2:{sym}:{it['signal']['dt']}",
                 pool_id="5m-s2-sim",
                 channel="SIM",
             )
             res = submit_sim_order(req)
-            if res.get("state") in ("ACK", "DUPLICATE_BLOCKED", "DRY_RUN"):
+            state = res.get("state")
+            if state in ("ACK", "DUPLICATE_BLOCKED", "DRY_RUN"):
                 n_ordered += 1
             else:
                 n_blocked += 1
+            # CL-20261205-05：离场计划必须使用实际成交手数/均价，不得使用请求值。
+            filled_lots = int(res.get("filled_lots") or 0)
+            fill_px = float(res["avg_fill_price"]) if res.get("avg_fill_price") is not None else None
+            if res.get("order_id") and (
+                    state in ("DUPLICATE_BLOCKED", "SKIPPED")
+                    or filled_lots <= 0 or fill_px is None):
+                from app.execution.persistence import get_fill_summary
+                fill_summary = get_fill_summary(int(res["order_id"]))
+                filled_lots = int(fill_summary["filled_lots"])
+                fill_px = fill_summary["avg_fill_price"]
             logger.info(f"[scheduler] 5m S2 sim order {sym}→{order.real_symbol} "
-                        f"lots={order.lots} state={res.get('state')} id={res.get('order_id')}")
+                        f"req_lots={req.lots} filled_lots={filled_lots} fill_px={fill_px} "
+                        f"state={state} id={res.get('order_id')}")
             # CL-20261129-16 · 开仓回执（推送是旁路：失败只记日志，不影响已下发的单）
-            if res.get("state") in ("ACK", "DUPLICATE_BLOCKED") and _push_on():
+            if filled_lots > 0 and fill_px is not None and _push_on():
                 try:
                     brief.push_entry(
                         it,
                         {"real_symbol": order.real_symbol,
-                         "price": req.price, "lots": req.lots},
+                         "price": fill_px, "lots": filled_lots},
                         now=now)
                 except Exception as e:  # noqa: BLE001
                     logger.warning(f"[scheduler] 5m S2 开仓推送失败 {sym}: {e}")
-            # 写离场计划：口径取意图 exit_plan payload（1R=3ATR / TP=1.5R，
-            # CL-20261128-01）；pool_id=5m-s2-sim 使全局离场作业按池隔离处理。
-            if res.get("state") in ("ACK", "DUPLICATE_BLOCKED"):
+            # 写离场计划：实际成交后才建；EVX tp_px=NULL 由 migration 099 放行。
+            if filled_lots > 0 and fill_px is not None:
                 try:
                     from app.strategies.five_min.exit_executor import (
                         build_exit_plan, persist_plan,
                     )
                     ep = it.get("exit_plan") or {}
                     ex_mode = str(ep.get("exit_mode", "fixed"))
+                    r_unit = float(ep["r_unit"])
+                    init_stop = float(fill_px) - side * r_unit
                     if ex_mode == "evx":
-                        # CL-20261129-02 · EVX：无止盈，吊灯/保本盘中动态维护。
                         plan = build_exit_plan(
                             signal_id=f"5M-S2:{sym}:{it['signal']['dt']}",
                             open_order_id=res.get("order_id"),
                             symbol_continuous=sym, real_symbol=order.real_symbol,
                             exchange=order.exchange or "",
                             direction="LONG" if side > 0 else "SHORT",
-                            lots=int(order.lots or it["lots"]),
-                            entry_px=float(it["entry_px"]),
-                            init_stop=float(ep["init_stop"]), r_unit=float(ep["r_unit"]),
+                            lots=filled_lots,
+                            entry_px=float(fill_px),
+                            init_stop=init_stop, r_unit=r_unit,
                             pool_id="5m-s2-sim", exit_mode="evx",
                             trail_atr=float(ep["trail_atr"]), be_atr=float(ep["be_atr"]),
                             atr=float(ep["atr"]),
@@ -1821,16 +1840,17 @@ def _five_min_s2_scan_job() -> None:
                             symbol_continuous=sym, real_symbol=order.real_symbol,
                             exchange=order.exchange or "",
                             direction="LONG" if side > 0 else "SHORT",
-                            lots=int(order.lots or it["lots"]),
-                            entry_px=float(it["entry_px"]),
-                            init_stop=float(ep["init_stop"]), r_unit=float(ep["r_unit"]),
+                            lots=filled_lots,
+                            entry_px=float(fill_px),
+                            init_stop=init_stop, r_unit=r_unit,
                             tp_r=float(ep.get("tp2_r") or 1.5),
                             pool_id="5m-s2-sim",
                         )
                     with session_scope() as sp:
                         pid = persist_plan(sp, plan)
                     logger.info(f"[scheduler] 5m S2 exit plan sym={sym} "
-                                f"plan_id={pid} mode={ex_mode} tp_px={plan.get('tp_px')}")
+                                f"plan_id={pid} mode={ex_mode} tp_px={plan.get('tp_px')} "
+                                f"lots={filled_lots} entry_px={fill_px}")
                 except Exception as e:  # noqa: BLE001 —— 建计划失败必须 fail-loud
                     logger.exception(f"[scheduler] 5m S2 exit plan write failed {sym}: {e}")
                     raise

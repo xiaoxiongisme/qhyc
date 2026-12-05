@@ -205,13 +205,45 @@ VALUES
     (:signal_id, :open_order_id, :symbol_continuous, :real_symbol, :exchange, :direction,
      :lots, :entry_px, :init_stop, :r_unit, :tp_px, :account, :channel, :pool_id, 'OPEN',
      :exit_mode, :trail_atr, :be_atr, :atr, :peak_px, :be_done, :cur_stop)
-ON CONFLICT (signal_id) DO NOTHING
+ON CONFLICT (signal_id) DO UPDATE SET
+    open_order_id = EXCLUDED.open_order_id,
+    symbol_continuous = EXCLUDED.symbol_continuous,
+    real_symbol = EXCLUDED.real_symbol,
+    exchange = EXCLUDED.exchange,
+    direction = EXCLUDED.direction,
+    lots = EXCLUDED.lots,
+    entry_px = EXCLUDED.entry_px,
+    init_stop = EXCLUDED.init_stop,
+    r_unit = EXCLUDED.r_unit,
+    tp_px = EXCLUDED.tp_px,
+    account = EXCLUDED.account,
+    channel = EXCLUDED.channel,
+    pool_id = EXCLUDED.pool_id,
+    exit_mode = EXCLUDED.exit_mode,
+    trail_atr = EXCLUDED.trail_atr,
+    be_atr = EXCLUDED.be_atr,
+    atr = EXCLUDED.atr,
+    -- 同一成交基准重复回放不得重置已推进的 EVX 状态；仅成交价/止损距变化时重建。
+    peak_px = CASE
+        WHEN abs(five_min_exit_plan.entry_px - EXCLUDED.entry_px) <= 0.000001
+         AND abs(five_min_exit_plan.init_stop - EXCLUDED.init_stop) <= 0.000001
+        THEN five_min_exit_plan.peak_px ELSE EXCLUDED.peak_px END,
+    be_done = CASE
+        WHEN abs(five_min_exit_plan.entry_px - EXCLUDED.entry_px) <= 0.000001
+         AND abs(five_min_exit_plan.init_stop - EXCLUDED.init_stop) <= 0.000001
+        THEN five_min_exit_plan.be_done ELSE EXCLUDED.be_done END,
+    cur_stop = CASE
+        WHEN abs(five_min_exit_plan.entry_px - EXCLUDED.entry_px) <= 0.000001
+         AND abs(five_min_exit_plan.init_stop - EXCLUDED.init_stop) <= 0.000001
+        THEN five_min_exit_plan.cur_stop ELSE EXCLUDED.cur_stop END,
+    updated_at = now()
+WHERE five_min_exit_plan.status = 'OPEN'
 RETURNING id
 """)
 
 
 def persist_plan(session: Session, plan: dict[str, Any]) -> int | None:
-    """落计划；同 signal_id 已存在则幂等返回 None（不覆盖、不重复）。"""
+    """落计划；同 signal_id 的 OPEN 计划按最新成交更新，CLOSED 计划不重开。"""
     row = session.execute(UPSERT_PLAN, {
         "signal_id": plan["signal_id"], "open_order_id": plan.get("open_order_id"),
         "symbol_continuous": plan["symbol_continuous"], "real_symbol": plan["real_symbol"],

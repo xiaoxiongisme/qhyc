@@ -140,10 +140,12 @@ def save_order(order: dict[str, Any]) -> int:
                         INSERT INTO execution_order
                             (signal_id, symbol_continuous, real_symbol, exchange,
                              action, direction, price, price_type, pool_id, price_space,
-                             lots, multiplier, notional, channel, account, status, idempotency_key)
+                             lots, multiplier, notional, channel, account, status, idempotency_key,
+                             sim_slip_ticks, sim_tick_size)
                         VALUES (:signal_id, :sym, :real, :ex, :action, :dir, :px,
                                 :ptype, :pool, :space, :lots,
-                                :mult, :notional, :channel, :account, 'NEW', :key)
+                                :mult, :notional, :channel, :account, 'NEW', :key,
+                                :sim_slip, :sim_tick)
                         RETURNING id
                         """
                     ),
@@ -166,6 +168,8 @@ def save_order(order: dict[str, Any]) -> int:
                         "channel": order.get("channel", "SIM"),
                         "account": order.get("account"),
                         "key": key,
+                        "sim_slip": order.get("sim_slip_ticks", 0.0),
+                        "sim_tick": order.get("sim_tick_size"),
                     },
                 ).scalar()
             )
@@ -187,6 +191,26 @@ def get_order(order_id: int) -> dict[str, Any] | None:
             text("SELECT * FROM execution_order WHERE id = :id"), {"id": order_id}
         ).mappings().first()
         return dict(row) if row else None
+
+
+def get_fill_summary(order_id: int) -> dict[str, Any]:
+    """返回订单最新累计成交快照；无成交时返回 0/None。
+
+    execution_fill 的 broker_fill_id 按「累计手数+累计均价」生成，一行是一个
+    累计快照而非增量成交；因此必须取最新一行，不能 sum，否则部分成交会重复计数。
+    """
+    with session_scope() as s:
+        row = s.execute(
+            text(
+                "SELECT fill_lots, fill_price FROM execution_fill "
+                "WHERE order_id = :id ORDER BY id DESC LIMIT 1"
+            ),
+            {"id": order_id},
+        ).mappings().first()
+        return {
+            "filled_lots": int(row["fill_lots"]) if row else 0,
+            "avg_fill_price": float(row["fill_price"]) if row else None,
+        }
 
 
 def _find_by_key(s, key: str) -> dict[str, Any] | None:

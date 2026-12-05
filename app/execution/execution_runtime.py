@@ -119,6 +119,9 @@ def submit_order(order_id: int, payload: dict[str, Any] | None = None) -> dict[s
         "lots": int(order["lots"]),
         "channel": order["channel"],
         "account": order["account"],
+        # CL-20261205-05：SIM MARKET 滑点假设随订单贯穿；真实网关忽略。
+        "sim_slip_ticks": order.get("sim_slip_ticks", 0.0),
+        "sim_tick_size": order.get("sim_tick_size"),
     }
     resp = get_broker().submit(body)
     state = resp["state"]

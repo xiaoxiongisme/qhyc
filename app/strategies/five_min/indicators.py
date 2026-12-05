@@ -79,6 +79,8 @@ S2_PRESET: dict[str, Any] = {
     "sl_atr": 1.75, "tp_atr": None,
     "trail_atr": 2.0, "be_atr": 1.0, "exit_mode": "evx",
     "limit_off_atr": 0.0, "limit_wait": 1,
+    # CL-20261205-05：回测成交口径显式化；生产 SIM 用 MARKET + 同档不利滑点贴近。
+    "fill_mode": "next_open", "slip_ticks": 1.0,
     "atr_rank_min": None,
     # CL-20261129-09 · 全池并发上限：同时在场 ≤ 10 笔。
     # 依据（生产库只读回放 2020-01~2026-11）：无上限时峰值并发 9 笔、

@@ -91,6 +91,7 @@ def resolve_signal_to_order(session: Session, req: ReverseRequest) -> ExecutionO
         _meta = real_contract_metadata(session, real_symbol)
         tick = _meta.get("price_tick")
         if tick:
+            order.tick = float(tick)
             aligned, changed = align_to_tick(order.price, tick, req.direction)
             if changed:
                 order.warnings.append(
