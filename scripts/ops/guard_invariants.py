@@ -9470,6 +9470,104 @@ def _c_5m_s2_caliber(c: Ctx) -> tuple[bool, str, str, str]:
         ("缺失/漂移：" + ",".join(bad) if bad else "")
 
 
+def _c_5m_s2_exec_parity(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261205-04/05：S2 执行链必须与回测同源，且 EVX 计划可真实落库。"""
+    sched = _5m_src("app", "scheduler.py")
+    start = sched.find("def _five_min_s2_scan_job(")
+    end = sched.find("def _five_min_exit_job(", start)
+    fn = sched[start:end] if start >= 0 and end > start else ""
+    api = _5m_src("app", "api", "routers", "execution.py")
+    runtime = _5m_src("app", "execution", "execution_runtime.py")
+    broker = _5m_src("app", "execution", "sim_broker.py")
+    persistence = _5m_src("app", "execution", "persistence.py")
+    executor = _5m_src("app", "strategies", "five_min", "exit_executor.py")
+    mig = ""
+    try:
+        from pathlib import Path as _P
+        mp = _P(__file__).resolve().parents[2] / "migrations" / "099_s2_execution_parity.sql"
+        if mp.exists():
+            mig = mp.read_text(encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+    checks = {
+        "intent_lots": fn.count('lots=int(it["lots"])') >= 2,
+        "no_target_risk_override": "target_risk=" not in fn,
+        "next_open_guard": "S2 fill_mode 漂移" in fn and '!= "next_open"' in fn,
+        "market_order": 'price_type="MARKET"' in fn,
+        "sim_slip_wired": "sim_slip_ticks=" in fn and "sim_tick_size=" in fn,
+        "actual_fill_plan": "filled_lots = int(res.get(\"filled_lots\")" in fn
+                            and "entry_px=float(fill_px)" in fn,
+        "duplicate_fill_lookup": "get_fill_summary" in fn,
+        "open_plan_upsert": "ON CONFLICT (signal_id) DO UPDATE SET" in executor,
+        "evx_state_preserved": "THEN five_min_exit_plan.peak_px" in executor
+                               and "THEN five_min_exit_plan.be_done" in executor
+                               and "THEN five_min_exit_plan.cur_stop" in executor,
+        "api_sim_fields": "sim_slip_ticks" in api and "sim_tick_size" in api,
+        "runtime_sim_payload": '"sim_slip_ticks": order.get("sim_slip_ticks"' in runtime
+                              and '"sim_tick_size": order.get("sim_tick_size")' in runtime,
+        "persist_sim_fields": "sim_slip_ticks, sim_tick_size" in persistence,
+        "broker_market_slip": 'ptype == "MARKET"' in broker and "sim_slip_ticks" in broker,
+        "migration_tp_nullable": "ALTER COLUMN tp_px DROP NOT NULL" in mig,
+        "migration_tp_mode_check": "five_min_exit_plan_tp_mode_chk" in mig,
+        "migration_sim_columns": mig.count("ADD COLUMN IF NOT EXISTS sim_") == 2,
+    }
+    db_obs = []
+    try:
+        rows = c.rows("""
+            SELECT is_nullable FROM information_schema.columns
+            WHERE table_schema='public' AND table_name='five_min_exit_plan'
+              AND column_name='tp_px'
+        """)
+        checks["db_tp_nullable"] = bool(rows) and rows[0][0] == "YES"
+        db_obs.append(f"tp_nullable={rows[0][0] if rows else 'missing'}")
+        checks["db_tp_mode_check"] = bool(c.rows("""
+            SELECT 1 FROM pg_constraint
+            WHERE conrelid='public.five_min_exit_plan'::regclass
+              AND conname='five_min_exit_plan_tp_mode_chk'
+        """))
+        n_sim_cols = int(c.scalar("""
+            SELECT count(*) FROM information_schema.columns
+            WHERE table_schema='public' AND table_name='execution_order'
+              AND column_name IN ('sim_slip_ticks','sim_tick_size')
+        """) or 0)
+        checks["db_sim_columns"] = n_sim_cols == 2
+        db_obs.append(f"sim_cols={n_sim_cols}")
+        orphan = int(c.scalar("""
+            SELECT count(*) FROM execution_order o
+            WHERE o.pool_id='5m-s2-sim' AND o.action='OPEN'
+              AND o.status IN ('FILLED','PARTIAL')
+              AND NOT EXISTS (
+                SELECT 1 FROM five_min_exit_plan p WHERE p.open_order_id=o.id
+              )
+        """) or 0)
+        checks["no_orphan_filled"] = orphan == 0
+        db_obs.append(f"orphan_filled={orphan}")
+        mismatch = int(c.scalar("""
+            SELECT count(*) FROM five_min_exit_plan p
+            JOIN execution_order o ON o.id=p.open_order_id
+            LEFT JOIN LATERAL (
+                SELECT fill_lots AS lots, fill_price AS avg_px
+                FROM execution_fill WHERE order_id=o.id ORDER BY id DESC LIMIT 1
+            ) f ON true
+            WHERE p.pool_id='5m-s2-sim'
+              AND (p.lots <> COALESCE(f.lots,0)
+                   OR abs(p.entry_px - f.avg_px) > 0.000001)
+        """) or 0)
+        checks["plan_matches_fill"] = mismatch == 0
+        db_obs.append(f"plan_fill_mismatch={mismatch}")
+    except Exception as exc:  # noqa: BLE001
+        for k in ("db_tp_nullable", "db_tp_mode_check", "db_sim_columns",
+                  "no_orphan_filled", "plan_matches_fill"):
+            checks[k] = False
+        db_obs.append(f"db_error={type(exc).__name__}")
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    if db_obs:
+        obs += ";" + ",".join(db_obs)
+    return not bad, "S2 手数/成交/离场计划与回测同源且 EVX 可落库", obs, \
+        ("缺失/漂移：" + ",".join(bad) if bad else "")
+
+
 def _c_5m_dt_beijing_caliber(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261130-02 · 5m 时间戳必须按北京墙钟判时段，且夜盘不出订单意图。
 
@@ -10474,6 +10572,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-EXIT-CALIBER", "离场口径 fixed(1R=3ATR/TP1.5R) + evx(吊灯+保本) 双路互斥（CL-20261129-02）", "block", _c_5m_exit_caliber),
     # CL-20261129-02：S2 口径改成最终策略（W_TREND+EVX+38品种），默认白盘两族不受污染。
     ("5M-S2-CALIBER", "S2口径（W_TREND+EVX+38品种）真接线且默认两族未污染", "block", _c_5m_s2_caliber),
+    # CL-20261205-04/05：EVX 计划可落库；S2 手数、MARKET 滑点、实际成交与回测同源。
+    ("5M-S2-EXEC-PARITY", "S2 手数/成交/离场计划与回测同源且 EVX 可落库", "block", _c_5m_s2_exec_parity),
     # CL-20261130-02：生产 dt 是 UTC-aware，研究是北京墙钟；不归一就会把
     # 「白盘 9-15」扫成北京 17-23，且夜盘可能消费补写的白盘 bar。
     ("5M-DT-BEIJING-CALIBER", "5m dt 按北京墙钟判时段且夜盘扫描不出订单意图", "block", _c_5m_dt_beijing_caliber),
