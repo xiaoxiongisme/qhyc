@@ -113,13 +113,13 @@ def test_b1_idempotent_no_double_order():
 
 # ------------------------------- B2 -------------------------------
 def test_b2_ack_fill_position_rolls():
-    """B2：ACK → SENT → 成交，持仓按 fill 滚动（含加权成本价）。"""
+    """B2：SIM ACK 自带成交 → FILLED；查单幂等，持仓按 fill 滚动。"""
     sig = f"TEST-B2-{uuid.uuid4().hex[:8]}"
     oid = persistence.save_order(_mk(sig, lots=2, price=3112.0))
     res = execution_runtime.submit_order(oid)
     assert res["state"] == "ACK"
     row = persistence.get_order(oid)
-    assert row["status"] == "SENT" and row["broker_order_id"]
+    assert row["status"] == "FILLED" and row["broker_order_id"]
 
     st = execution_runtime.reconcile_order(oid)
     assert st["state"] == "FILLED" and st["mapped"] == "FILLED"
