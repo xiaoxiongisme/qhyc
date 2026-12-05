@@ -42,8 +42,9 @@ K 线与基本面数据翻译成 ``DailyCtx``，并明确标注每一项的口�
 交易日归属
 ----------
 V5X 的 ``td_assign``：夜盘（``hour >= 18``）归**次一交易日**。qhyc 的 bar bucket
-是收盘时刻（夜盘 21:00/23:00/次日凌晨），故本模块用 ``trade_calendar`` 的
+是收盘时刻（夜盘 21:00/23:00/次日凌晨），故本模块用官方 ``futures_rule`` 的
 开市日序列做 ``searchsorted``，而不是简单 +1 天（否则周五夜盘会落到周六）。
+CL-20261206-04：旧 ``public.trade_calendar`` 已停更，且缺下一交易日时禁止钳到旧日期。
 """
 from __future__ import annotations
 
@@ -97,34 +98,44 @@ class V5XMarketData:
 
 # ---------------------------------------------------------------- 交易日历
 def load_open_days(session, start: date, end: date) -> np.ndarray:
-    """取开市日序列（``datetime64[D]``），用于夜盘归属。"""
+    """取官方开市日序列；日历不可用时 fail-loud，绝不退回停更的股票日历。"""
     rows = session.execute(text("""
-        SELECT DISTINCT trade_date FROM public.trade_calendar
-        WHERE is_open AND trade_date >= :a AND trade_date <= :b
+        SELECT DISTINCT trade_date FROM public.futures_rule
+        WHERE trade_date >= :a AND trade_date <= :b
         ORDER BY trade_date
     """), {"a": start - timedelta(days=30), "b": end + timedelta(days=30)}).all()
     if not rows:
-        return np.array([], dtype="datetime64[D]")
+        raise ValueError(
+            f"[fail-loud] futures_rule 交易日历为空：{start} ~ {end}；"
+            "拒绝用旧 trade_calendar 或工作日猜测夜盘归属")
     return np.array([np.datetime64(r[0], "D") for r in rows])
 
 
 def assign_td(buckets: pd.Series, open_days: np.ndarray) -> np.ndarray:
     """把 bar 的收盘时刻映射到交易日（夜盘 >=18:00 归下一交易日）。
 
-    日历缺失（空数组）时退化为「当日」，但会把这一事实写进 diagnostics ——
-    静默退化会让夜盘 bar 归错日，hvol / regime 全部错位而不报错。
+    夜盘找不到下一官方交易日时 fail-loud；日盘只按自然日归属，不依赖日历。
     """
     ts = pd.to_datetime(buckets)
     d = ts.dt.date.to_numpy()
     h = ts.dt.hour.to_numpy()
     day = np.array([np.datetime64(x, "D") for x in d])
-    if not len(open_days):
+    night = h >= NIGHT_START_HOUR
+    if not night.any():
         return day
-    need = day + np.timedelta64(1, "D")
+    if not len(open_days):
+        raise ValueError("[fail-loud] 夜盘 bar 需要官方交易日历，但 open_days 为空")
+    need = day[night] + np.timedelta64(1, "D")
     idx = np.searchsorted(open_days, need, side="left")
-    idx = np.clip(idx, 0, len(open_days) - 1)
-    nxt = open_days[idx]
-    return np.where(h >= NIGHT_START_HOUR, nxt, day)
+    missing = idx >= len(open_days)
+    if missing.any():
+        sample = pd.Timestamp(day[night][missing][0]).date()
+        raise ValueError(
+            f"[fail-loud] 官方交易日历未覆盖 {sample} 的夜盘下一交易日；"
+            "拒绝钳到旧日期（请补 futures_rule）")
+    mapped = day.copy()
+    mapped[night] = open_days[idx]
+    return mapped
 
 
 # ---------------------------------------------------------------- 取数
@@ -398,15 +409,18 @@ def _member_ts_z(session, symbols: list[str], start: date, end: date
 
 
 # ---------------------------------------------------------------- 成本
-def build_cost(symbol: str, on_date: date) -> CostCfg:
+def build_cost(symbol: str, on_date: date, *, contract: str | None = None) -> CostCfg:
     """按 qhyc ``dim_trading_cost`` 的真实费率构造 V5X ``CostCfg``。
 
     与 ``fusion_backtest`` 同一费率源（交易所 + 券商加收 + 滑点 tick），
     差异只在：V5X 的成本模型把滑点算成 ``slip_price``（价格点数×乘数）而非改写成交价。
     """
 
+    fee_meta: list[Any] = []
+
     def _side(act: str) -> tuple[float, float, float]:
-        tc = fee_per_lot(symbol, act, on_date=on_date)
+        tc = fee_per_lot(symbol, act, contract=contract, on_date=on_date)
+        fee_meta.append(tc)
         fx = pct = 0.0
         if tc.fee_type == "FIXED":
             fx += tc.exchange_fee_yuan
@@ -442,6 +456,9 @@ def build_cost(symbol: str, on_date: date) -> CostCfg:
         slip_price=st * tick,
         mult=float(sp["multiplier"]),
         tick=tick,
+        contract=contract,
+        fee_as_of=max((x.fee_as_of for x in fee_meta), default=on_date),
+        fell_back_to_current=any(x.fell_back_to_current for x in fee_meta),
     )
 
 
@@ -471,7 +488,7 @@ def load_market_data(session, symbols: list[str], start: date, end: date, *,
         "regime_mode": regime_mode,
         "gate_lag": int(gate_lag),
         "member_z_topn": MEMBER_Z_TOPN,
-        "calendar_fallback": bool(not len(open_days)),
+        "calendar_source": "public.futures_rule",
         # BA 空间健康度：真实价反解依赖 raw_c，缺失会让整行失真；
         # 非正 BA 价是负 log / 符号翻转的来源（CL-20261108-25）
         "n_bad_raw_c": int(bars["raw_c"].isna().sum()),
@@ -493,7 +510,8 @@ def load_market_data(session, symbols: list[str], start: date, end: date, *,
     return md
 
 
-def build_ctx(md: V5XMarketData, symbol: str, td) -> DailyCtx:
+def build_ctx(md: V5XMarketData, symbol: str, td, *,
+              member_z_max_lag_td: int = 1) -> DailyCtx:
     """组装某个交易日的 ``DailyCtx``（只使用 <= T-1 的信息，见模块 docstring）。
 
     ``td`` 允许传 ``datetime.date`` / ``Timestamp`` / ``datetime64``，内部统一
@@ -510,19 +528,45 @@ def build_ctx(md: V5XMarketData, symbol: str, td) -> DailyCtx:
         k = td
     else:
         k = pd.Timestamp(td).date()
+    if member_z_max_lag_td < 0:
+        raise ValueError("member_z_max_lag_td 必须 >= 0")
     z = np.nan
+    z_asof = None
+    z_ok = False
     avz = md.member_z.get(symbol)
     if avz is not None:
         days, zs = avz
         j = int(np.searchsorted(days, np.datetime64(k, "D"), side="right")) - 1
         if j >= 0:
-            z = float(zs[j]) if np.isfinite(zs[j]) else np.nan
+            z_asof = pd.Timestamp(days[j]).date()
+            # 用交易日而不是自然日计龄：周末/长假不会误判报告过期。
+            td_idx = int(np.searchsorted(md.open_days, np.datetime64(k, "D"), side="left"))
+            if td_idx < 0 or (td_idx < len(md.open_days)
+                              and md.open_days[td_idx] != np.datetime64(k, "D")):
+                # 非交易日上下文取不晚于 T 的最近交易日作为年龄基准。
+                td_idx = int(np.searchsorted(md.open_days, np.datetime64(k, "D"),
+                                             side="right")) - 1
+            cutoff_idx = td_idx - member_z_max_lag_td
+            if len(md.open_days) and td_idx >= 0 and cutoff_idx >= 0:
+                cutoff = pd.Timestamp(md.open_days[cutoff_idx]).date()
+            elif len(md.open_days):
+                # 日历前缘尚无足够历史时只能拒绝，不能凭空证明报告足够新。
+                cutoff = None
+            else:
+                # 仅供无日历的纯单测/旧 fixture；生产 load_market_data 已拒绝空日历。
+                cutoff = k - timedelta(days=member_z_max_lag_td + 3)
+            fresh = cutoff is not None and cutoff <= z_asof <= k
+            candidate = float(zs[j]) if np.isfinite(zs[j]) else np.nan
+            if fresh and np.isfinite(candidate):
+                z, z_ok = candidate, True
     cl = CLUSTER.get(symbol[:-3] if symbol.endswith("888") else symbol)
     rg, vz = md.regime.get((symbol, k), (None, None))
     return DailyCtx(
         td=k,
         hvol=bool(md.hvol.get(symbol, {}).get(k, False)),
         member_z=z,
+        member_z_asof=z_asof,
+        member_z_ok=z_ok,
         blocked=bool(cl and k in md.blocked.get(str(cl), set())),
         sess_last_hours=md.sess_last_hours.get(symbol, frozenset()),
         regime=rg,

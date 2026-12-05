@@ -4147,6 +4147,173 @@ def _c_v5x_engine_parity(c: Ctx) -> tuple[bool, str, str, str]:
         + "。V5X.3 移植已偏离冻结口径，历史回测数字不再可比（CL-20261108-22）")
 
 
+def _c_v5x_data_safety(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-04：官方日历真源 + 会员 z 过期阻断 + 定稿异常 fail-closed。"""
+    label = "V5X 数据安全：日历不降级、会员 z 有效、定稿异常全部压住"
+    bad: list[str] = []
+    observed: list[str] = []
+    try:
+        import numpy as np
+        import pandas as pd
+        from app.strategies.v5x.context import V5XMarketData, assign_td, build_ctx, load_open_days
+        from app.strategies.v5x.engine import CostCfg, DailyCtx, SymbolEngine, V5XConfig
+        from app.strategies.v5x.live import _live_cfg
+
+        class _CalendarSession:
+            def __init__(self):
+                self.sql = ""
+            def execute(self, statement, params):
+                self.sql = str(statement)
+                return self
+            def all(self):
+                return []
+
+        fake = _CalendarSession()
+        try:
+            load_open_days(fake, date(2026, 12, 1), date(2026, 12, 10))
+            bad.append("空 futures_rule 未 fail-loud")
+        except ValueError:
+            pass
+        if "public.futures_rule" not in fake.sql or "trade_calendar" in fake.sql:
+            bad.append("V5X 日历未真实引用官方 futures_rule")
+        try:
+            assign_td(pd.Series(pd.to_datetime(["2026-12-04 23:00"])),
+                      np.array(["2026-12-04"], dtype="datetime64[D]"))
+            bad.append("夜盘缺下一交易日仍静默钳制")
+        except ValueError:
+            pass
+
+        days = np.array(["2026-12-04", "2026-12-07", "2026-12-08"], dtype="datetime64[D]")
+        md = V5XMarketData(src="bar_60m_ba", open_days=days)
+        md.member_z = {"RB888": (np.array(["2026-12-03"], dtype="datetime64[D]"),
+                                 np.array([2.0]))}
+        ctx = build_ctx(md, "RB888", date(2026, 12, 7))
+        if ctx.member_z_ok or not np.isnan(ctx.member_z):
+            bad.append("过期会员 z 仍被当作有效数据")
+        try:
+            _live_cfg({"M5_FAIL_CLOSED": False, "M5_MAX_LAG_TD": 99})
+            bad.append("live 配置可关闭数据安全阀")
+        except ValueError:
+            pass
+        try:
+            _live_cfg({"M5_FAIL_CLOSED": "False"})
+            bad.append("live 字符串布尔被静默强转")
+        except ValueError:
+            pass
+        cfg = _live_cfg({"M5_FAIL_CLOSED": True, "M5_MAX_LAG_TD": 1})
+        if not cfg.M5_FAIL_CLOSED or cfg.M5_MAX_LAG_TD != 1:
+            bad.append("live 安全配置值不正确")
+        eng = SymbolEngine("RB888", V5XConfig(M5_FAIL_CLOSED=True),
+                           CostCfg({}, 0.0, 10.0, 1.0))
+        eng.ctx = DailyCtx(td=date(2026, 12, 7))
+        if eng._regime_pass(1, 0, 1, 1, 1, 1, 1):
+            bad.append("M5_FAIL_CLOSED 下缺失会员 z 仍放行")
+        eng.ctx = DailyCtx(td=date(2026, 12, 7), member_z=2.0, member_z_ok=True)
+        if not eng._regime_pass(1, 0, 1, 1, 1, 1, 1):
+            bad.append("M5_FAIL_CLOSED 误杀有效强会员 z")
+        observed.append("calendar=futures_rule member_z=fail_closed")
+    except Exception as exc:                                 # noqa: BLE001
+        bad.append(f"数据安全行为检查异常 {type(exc).__name__}: {exc}")
+
+    try:
+        from pathlib import Path
+        path = Path(__file__).resolve().parents[2] / "app" / "scheduler.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef)
+                   and n.name == "_v5x_scan_job"), None)
+        fail_closed = False
+        default_closed = False
+        if fn is not None:
+            default_closed = any(
+                isinstance(n, ast.AnnAssign)
+                and isinstance(n.target, ast.Name) and n.target.id == "finalized"
+                and isinstance(n.value, ast.Call)
+                and isinstance(n.value.func, ast.Name) and n.value.func.id == "set"
+                and not n.value.args
+                for n in ast.walk(fn))
+            for handler in (n for n in ast.walk(fn) if isinstance(n, ast.ExceptHandler)):
+                text = ast.get_source_segment(path.read_text(encoding="utf-8"), handler) or ""
+                if "定稿判定失败" in text:
+                    fail_closed = any(
+                        isinstance(n, ast.Assign)
+                        and any(isinstance(t, ast.Name) and t.id == "finalized" for t in n.targets)
+                        and isinstance(n.value, ast.Call)
+                        and isinstance(n.value.func, ast.Name) and n.value.func.id == "set"
+                        and not n.value.args
+                        for n in ast.walk(handler))
+        if not default_closed:
+            bad.append("定稿目标未知时默认值不是 finalized=set()")
+        if not fail_closed:
+            bad.append("定稿判定异常未显式设置 finalized=set()")
+        observed.append(f"finalized_default_closed={default_closed} finalized_exception_closed={fail_closed}")
+    except Exception as exc:                                 # noqa: BLE001
+        bad.append(f"定稿异常语义检查失败 {type(exc).__name__}: {exc}")
+    return not bad, label, " ".join(observed), "；".join(bad)
+
+
+def _c_research_caliber_no_lookahead(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-05：M4 默认无前视、V5X ADD 拒单作废、历史逐腿成本入口在位。"""
+    label = "研究口径：M4 冻结权重、V5X ADD 拒单作废、逐腿成本可重建"
+    bad: list[str] = []
+    observed: list[str] = []
+    try:
+        import numpy as np
+        from app.backtest.engine import BacktestParams, resolve_backtest_weights
+        from app.backtest.v5x_backtest import V5XBacktestParams
+        from app.backtest.v5x_fill import reprice_orders
+        from app.strategies.five_min.engine import run_replay
+        from app.strategies.v5x.engine import CostCfg
+
+        if BacktestParams().weight_mode != "config":
+            bad.append("M4 默认权重不是 config")
+        if resolve_backtest_weights(object(), {"a": 0.3}) != {"a": 0.3}:
+            bad.append("M4 config 模式改变了冻结权重")
+        if V5XBacktestParams().cost_mode != "legacy_start":
+            bad.append("V5X 旧基线默认口径被改变")
+        import inspect
+        if "cost_resolver" not in inspect.signature(run_replay).parameters:
+            bad.append("S2 重放缺少逐腿成本解析入口")
+        n = 8
+        closes = np.full(n, 100.0)
+        opens = closes.copy()
+        opens[3] = 120.0
+        orders = [dict(type="OPEN", dir=1, lots=1, bar_i=0),
+                  dict(type="ADD", dir=1, lots=1, bar_i=2),
+                  dict(type="CLOSE", dir=1, lots=2, bar_i=4)]
+        trades, stats = reprice_orders(
+            orders, opens=opens, closes=closes, raw_closes=closes,
+            tds=[0] * n, tss=list(range(n)), atr=[1.0] * n,
+            cost=CostCfg({"OPEN": (0.0, 0.0), "CLOSE_TODAY": (0.0, 0.0),
+                          "CLOSE_YEST": (0.0, 0.0)}, 0.0, 10.0, 1.0),
+            fill_mode="next_open", tick=0.0, gap_lim=0.5)
+        if trades or stats["n_add_gap_rejected"] != 1 or stats["n_dropped_episode"] != 1:
+            bad.append("V5X ADD 拒单后仍留下幽灵仓位")
+        observed.append("m4=config add_reject=drop_episode cost=legs")
+    except Exception as exc:                                 # noqa: BLE001
+        bad.append(f"研究口径行为检查异常 {type(exc).__name__}: {exc}")
+    try:
+        from pathlib import Path
+        root = Path(__file__).resolve().parents[2]
+        weights = (root / "app" / "backtest" / "weights.py").read_text(encoding="utf-8")
+        if 'get("weight_mode") != "config"' not in weights or "isinstance(bs, str)" not in weights:
+            bad.append("权重月更未统一解析并拒绝前视/旧口径 run")
+        if 'bs.get("weights_used") != expected' not in weights or "weights_used != config" not in weights:
+            bad.append("权重月更未逐行校验实际权重等于 config")
+        bt = (root / "app" / "backtest" / "v5x_backtest.py").read_text(encoding="utf-8")
+        if "historical_legs" not in bt or "select_real_contract" not in bt:
+            bad.append("V5X 历史成本未接真实合约真源")
+        cost = (root / "app" / "data" / "cost.py").read_text(encoding="utf-8")
+        if "fee_as_of=r[9]" not in cost or "requested_date=d" not in cost:
+            bad.append("费率诊断未记录实际生效日与请求日")
+        s2cost = (root / "scripts" / "ops" / "ab_s2_cost_rebuild.py").read_text(encoding="utf-8")
+        if "fell_back_to_current" not in s2cost or "n_cost_fallback_legs" not in s2cost:
+            bad.append("S2 成本重建未统计费率回退腿")
+        observed.append("monthly_feedback_guarded=Y")
+    except Exception as exc:                                 # noqa: BLE001
+        bad.append(f"研究口径源码检查失败 {type(exc).__name__}: {exc}")
+    return not bad, label, " ".join(observed), "；".join(bad)
+
+
 def _c_v5x_t1_gate_no_leak(c: Ctx) -> tuple[bool, str, str, str]:
     """C3 / CL-20261108-08：``gate_lag=1``（t-1 口径）三道门不得看到当日数据。
 
@@ -6106,10 +6273,15 @@ def _c_v5x_two_batch(c: Ctx) -> tuple[bool, str, str, str]:
                 if not pool:
                     return False, label, "品种池为空，无法做行为级对拍", (
                         "l3_ref.tradable_variety 无有效品种")
-                # 取最近一根有 bar 的收盘标签作基准
+                # 取官方日历覆盖内最后一根 bar。未来日历尚未播种时，最新周五夜盘
+                # 的下一交易日本来就必须 fail-closed；不能拿这个真实边界当守卫故障。
+                seeded = s.execute(text(
+                    "SELECT value FROM cfg_calendar_seed_meta WHERE key='seeded_through'"
+                )).scalar()
                 row = s.execute(text(
                     "SELECT max(bucket) FROM l2_adj.bar_60m_ba "
-                    " WHERE symbol = ANY(:syms)"), {"syms": pool}).first()
+                    " WHERE symbol = ANY(:syms) AND bucket < CAST(:cutoff AS timestamp)"
+                ), {"syms": pool, "cutoff": str(seeded)[:10] if seeded else "9999-12-31"}).first()
                 if not row or row[0] is None:
                     return False, label, "BA 无任何桶，无法做行为级对拍", (
                         "l2_adj.bar_60m_ba 为空")
@@ -9099,7 +9271,7 @@ def _c_5m_freshness_isolated(c: Ctx) -> tuple[bool, str, str, str]:
     checks = {
         "safe_no_raise": "raise BarFreshnessError" not in safe,
         "safe_warns_each": "for row in rows" in safe and "logger.warning" in safe,
-        "safe_returns_ok_only": "return [r.symbol for r in rows if r.ok], rows" in safe,
+        "safe_returns_ok_only": "return [r.symbol for r in checked if r.ok], checked" in safe,
         "runner_uses_safe": "require_fresh_safe(" in runner,
         "strict_gate_kept": "raise BarFreshnessError" in strict,
         "independent_guard_kept": "def _c_5m_bar_fresh" in (_FIVE_MIN_ROOT / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8"),
@@ -9400,7 +9572,7 @@ def _c_5m_exit_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "job_fn": "def _five_min_exit_job(" in sched,
         "job_spec": 'JobSpec("five_min_exit_scan"' in jobs,
         "uses_decide": "exit_executor.decide(" in sched,
-        "action_close": 'action="CLOSE"' in sched,
+        "action_close": "action=close_action" in sched and 'close_action = "CLOSE_TODAY"' in sched,
         "reuses_sim_endpoint": "submit_sim_order(req)" in sched,
         "broker_guard": "EXECUTION_BROKER" in sched and "离场扫描 broker 非 sim" in sched,
         "caliber_tp_1_5": "abs(float(tp_r) - 1.5)" in executor,
@@ -9520,6 +9692,7 @@ def _c_5m_s2_exec_parity(c: Ctx) -> tuple[bool, str, str, str]:
         "next_open_guard": "S2 fill_mode 漂移" in fn and '!= "next_open"' in fn,
         "market_order": 'price_type="MARKET"' in fn,
         "sim_slip_wired": "sim_slip_ticks=" in fn and "sim_tick_size=" in fn,
+        "open_fee_contract_date": "contract=order.real_symbol, on_date=date.today()" in helper,
         "actual_fill_plan": "filled_lots = int(res.get(\"filled_lots\")" in fn
                             and "entry_px=float(fill_px)" in fn,
         "duplicate_fill_lookup": "get_fill_summary" in fn,
@@ -9945,7 +10118,8 @@ def _c_review_duplicates_controlled(c: Ctx) -> tuple[bool, str, str, str]:
         "white_uses_helper": '_submit_five_min_sim_order(\n                it, pool_id="5m-sim"' in sched,
         "s2_uses_helper": '_submit_five_min_sim_order(\n                it, pool_id="5m-s2-sim"' in sched,
         "evx_single_state_machine": "update_evx_stop(evx_plan" in engine
-                                     and "decide_evx(evx_plan" in engine
+                                     and "decide_evx(" in engine
+                                     and "bars_held=k - fill_i)" in engine
                                      and "fav = (px - fill_px)" not in engine,
         "metrics_module": all(f"def {name}" in metrics for name in
                               ("profit_factor", "win_rate", "max_drawdown", "max_drawdown_pct")),
@@ -9988,6 +10162,7 @@ def _c_exec_cost_audit_wired(c: Ctx) -> tuple[bool, str, str, str]:
     sim = _5m_src("app", "execution", "sim_broker.py")
     api = _5m_src("app", "api", "routers", "execution.py")
     bridge = _5m_src("app", "api", "routers", "execution_bridge.py")
+    reporting = _5m_src("app", "execution", "reporting.py")
     sched = _5m_src("app", "scheduler.py")
     checks = {
         "fee_source_enum": '"actual", "estimated", "unknown"' in ps,
@@ -9996,8 +10171,8 @@ def _c_exec_cost_audit_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "sim_fee_payload": '"sim_fee_per_side": order.get("sim_fee_per_side", 0.0)' in rt,
         "sim_fee_estimated": 'fee_source = "estimated" if fee is not None else "unknown"' in sim,
         "api_field": "sim_fee_per_side: float" in api,
-        "bridge_actual": "def _report_fee_source" in bridge and "fee_source=_report_fee_source(req)" in bridge,
-        "scheduler_intent_fee": sched.count('sim_fee_per_side=float(it.get("fee_per_side") or 0.0)') == 1,
+        "bridge_actual": "fee_source=req.fee_source" in bridge and "fee_source=src" in reporting,
+        "scheduler_intent_fee": "sim_fee_per_side=sim_fee" in sched and "fee_yuan_per_lot(" in sched,
     }
     try:
         cols = {r[0] for r in c.rows(
@@ -10058,6 +10233,147 @@ def _c_exec_fill_writeback_wired(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, "成交回报 ACK/查单双入口写库且幂等", \
         "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
         ("缺失：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_s2_variety_exposure(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-03：S2 同品种门在扫描与最终落单两层真实接线。"""
+    runner = _5m_src("app", "strategies", "five_min", "runner.py")
+    exposure = _5m_src("app", "strategies", "five_min", "exposure.py")
+    api = _5m_src("app", "api", "routers", "execution.py")
+    pool = _5m_src("app", "strategies", "five_min", "pool_position.py")
+    checks = {
+        "scan_gate": 'pool_id == "5m-s2-sim"' in runner and "check_open(" in runner,
+        "rebuild": "def rebuild_exposures" in exposure and "reserved.add" in exposure,
+        "submit_gate": 'req.pool_id == "5m-s2-sim"' in api and "VARIETY_POSITION_BLOCKED" in api,
+        "atomic_lock": "pg_advisory_xact_lock" in api and "save_order(order, session=s)" in api,
+        "legacy_pool_not_enabled": "PoolPositionGuard" in api and "five_min_pool_position_enabled" in pool,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return (not bad, "S2 same-variety exposure gate wired at scan and submit",
+            "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+            "缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_s2_time_exit(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-03：S2 240 根 TIME 在预设、回测、计划与调度四处同源。"""
+    ind = _5m_src("app", "strategies", "five_min", "indicators.py")
+    eng = _5m_src("app", "strategies", "five_min", "engine.py")
+    ex = _5m_src("app", "strategies", "five_min", "exit_executor.py")
+    sched = _5m_src("app", "scheduler.py")
+    checks = {
+        "preset_240": '"max_bars": 240' in ind,
+        "replay_shared": "bars_held=k - fill_i)" in eng and '"max_bars": cap_bars' in eng
+                          and 'kind == "TIME"' in eng,
+        "decision": 'return "TIME"' in ex and "int(bars_held) >= int(cap)" in ex,
+        "plan_fields": '"max_bars": int(max_bars)' in ex and '"entry_bar_ts": entry_bar_ts' in ex,
+        "scheduler_eval": "persist_eval(" in sched and "bars_held=held" in sched
+                          and "entry_bar_ts=floor_5m(now) + timedelta(minutes=5)" in sched,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return (not bad, "S2 240-bar TIME shared by replay and production",
+            "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+            "缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_exit_fill_closed(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-03：ACK 不关计划，累计成交覆盖 remaining 才 CLOSED。"""
+    ex = _5m_src("app", "strategies", "five_min", "exit_executor.py")
+    sched = _5m_src("app", "scheduler.py")
+    checks = {
+        "apply_service": "def apply_close_order_state" in ex and "get_fill_summary(order_id, session=session)" in ex,
+        "full_fill_only": "if remain == 0" in ex and '"state": "CLOSED"' in ex,
+        "partial_stays_pending": 'if order["status"] not in ("REJECTED", "CANCELED")' in ex
+                                 and "if delta > remaining" in ex,
+        "terminal_partial_rejected": 'order["status"] in ("FILLED", "CLOSED")' in ex
+                                     and "终态 {order['status']} 成交未覆盖剩余手数" in ex,
+        "fill_avg_returned": '"avg_px": summary["avg_fill_price"]' in ex,
+        "fill_idempotent": "delta = filled - already" in ex
+                           and "close_order_filled_lots" in ex,
+        "open_fill_reconciles": "lots_open = EXCLUDED.lots - five_min_exit_plan.exit_filled_lots" in ex,
+        "plan_failure_isolated": "单计划失败不得饿死整池离场" in sched,
+        "pending_state": '"state": "EXIT_PENDING"' in ex,
+        "scheduler_uses_service": "apply_close_order_state(" in sched,
+        "no_ack_close": "exit_executor.close_plan(" not in sched,
+        "no_double_subtract": 'lots_open - int(plan.get("exit_filled_lots")' not in sched,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return (not bad, "exit plan closes only after cumulative fill covers remaining",
+            "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+            "缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_bucket_minute_set(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-04：完整桶必须校验五个分钟标签集合，入场/离场都调用。"""
+    gate = _5m_src("app", "data", "bar5m_gate.py")
+    runner = _5m_src("app", "strategies", "five_min", "runner.py")
+    sched = _5m_src("app", "scheduler.py")
+    checks = {
+        "set_check": "def bucket_minute_status" in gate and "expected - actual" in gate,
+        "missing_detected": '"MINUTE_SET_MISSING"' in gate,
+        "entry_wired": "max_age_min=max_age_min, session=session" in runner,
+        "exit_wired": "max_age_min=90, session=s" in sched and "data gate blocked" in sched,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return (not bad, "5m bucket minute-set gate wired at entry and exit",
+            "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+            "缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_exit_real_contract_price(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-03：CLOSE 价格来自 contract 层完整桶并显式带费用/滑点。"""
+    cp = _5m_src("app", "data", "contract_price.py")
+    sched = _5m_src("app", "scheduler.py")
+    checks = {
+        "contract_layer": "layer='contract'" in cp and "len(rows) != 5" in cp,
+        "exit_uses_contract": "load_contract_5m_close(" in sched,
+        "market_and_slip": 'price_type="MARKET"' in sched and "sim_slip_ticks=1.0" in sched,
+        "close_fee": "sim_fee_per_side=close_fee" in sched and "contract=plan[\"real_symbol\"]" in sched,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return (not bad, "CLOSE uses real-contract 5m price plus explicit cost",
+            "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+            "缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_exec_bridge_scope(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-02：桥接 pending/claim/report/health 必须绑定服务端作用域。"""
+    b = _5m_src("app", "api", "routers", "execution_bridge.py")
+    checks = {
+        "scope_helper": "def _bridge_scope" in b and "def _scope_sql" in b,
+        "pending_scoped": "WHERE status = 'NEW'" in b and "_scope_sql()" in b,
+        "claim_scoped": "AND COALESCE(retry_count, 0) = 0" in b and "_scope_sql()" in b,
+        "report_service": "reporting.apply_bridge_report" in b,
+        "no_bridge_direct_write": "persistence.update_status(" not in b and "persistence.save_fill(" not in b,
+        "health_scoped": '"channel": channel' in b and '"account": account' in b,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return (not bad, "bridge channel+account scope on every endpoint",
+            "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+            "缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_exec_fill_atomic(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-02：订单锁、累计fill、状态、持仓增量必须同事务且幂等。"""
+    r = _5m_src("app", "execution", "reporting.py")
+    p = _5m_src("app", "execution", "position_sync.py")
+    pm = _5m_src("app", "execution", "position_manager.py")
+    checks = {
+        "row_lock": "get_order(order_id, session=s, lock=True)" in r,
+        "same_session": r.count("session=s") >= 4,
+        "previous_snapshot": "get_fill_summary(order_id, session=s)" in r,
+        "delta": "delta = cumulative - previous_lots" in r and "previous_filled_lots=previous_lots" in r,
+        "position_lock": "pg_advisory_xact_lock" in r,
+        "position_delta": "delta = cumulative - previous" in p and "fill_lots=delta" in p,
+        "regression_guard": "fill_snapshot_regression" in p and "累计成交回退" in r,
+        "weighted_snapshot_price": "snapshot_px = (" in r and "fill_price=snapshot_px" in r,
+        "sync_rejection_atomic": "成交已受理但持仓同步被拒" in r,
+        "trading_day_rollover": "get_latest_position" in pm and "snapshot_date=snapshot_date" in p,
+        "close_quantity_guard": "超过可平" in pm and "超过今仓" in pm and "超过昨仓" in pm,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return (not bad, "atomic report with cumulative snapshot delta",
+            "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+            "缺失/漂移：" + ",".join(bad) if bad else "")
 
 
 def _c_exec_fill_no_orphan(c: Ctx) -> tuple[bool, str, str, str]:
@@ -10694,6 +11010,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-S2-CALIBER", "S2口径（W_TREND+EVX+38品种）真接线且默认两族未污染", "block", _c_5m_s2_caliber),
     # CL-20261205-04/05：EVX 计划可落库；S2 手数、MARKET 滑点、实际成交与回测同源。
     ("5M-S2-EXEC-PARITY", "S2 手数/成交/离场计划与回测同源且 EVX 可落库", "block", _c_5m_s2_exec_parity),
+    ("5M-S2-VARIETY-EXPOSURE", "S2 同品种敞口门在扫描与落单两层生效", "block", _c_5m_s2_variety_exposure),
+    ("5M-S2-TIME-EXIT", "S2 240根TIME在回测与生产同源", "block", _c_5m_s2_time_exit),
+    ("5M-EXIT-FILL-CLOSED", "离场计划仅累计成交覆盖余量后关闭", "block", _c_5m_exit_fill_closed),
+    ("5M-BUCKET-MINUTE-SET", "5m完整桶按分钟集合校验且入场离场均接线", "block", _c_5m_bucket_minute_set),
+    ("5M-EXIT-REAL-CONTRACT-PRICE", "CLOSE使用真实合约完整桶价格与显式成本", "block", _c_5m_exit_real_contract_price),
     # CL-20261130-02：生产 dt 是 UTC-aware，研究是北京墙钟；不归一就会把
     # 「白盘 9-15」扫成北京 17-23，且夜盘可能消费补写的白盘 bar。
     ("5M-DT-BEIJING-CALIBER", "5m dt 按北京墙钟判时段且夜盘扫描不出订单意图", "block", _c_5m_dt_beijing_caliber),
@@ -10725,6 +11046,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_exec_fill_writeback_wired),
     ("EXEC-FILL-NO-ORPHAN", "近30天成交订单均有成交明细",
      "block", _c_exec_fill_no_orphan),
+    ("EXEC-BRIDGE-SCOPE", "桥接四端点绑定channel+account且禁止直接写订单",
+     "block", _c_exec_bridge_scope),
+    ("EXEC-FILL-ATOMIC", "桥报订单锁/累计fill/状态/持仓增量同事务且幂等",
+     "block", _c_exec_fill_atomic),
     # CL-20261112-09：实时重放 1024 根历史窗口造成 337 行跨源冲突留痕。
     # 三条分别锁「不再新增冲突」「窗口真被裁切」「日终补缺真跑」，全部 block。
     ("OPS-L0-CROSS-SRC-QUIET", "实时采集不再反复重写跨源占位键",
@@ -11038,6 +11363,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 参数或门控一次静默改动就让历史数字不可比，故用行为级门控对拍钉住。
     ("V5X-ENGINE-PARITY", "V5X.3 引擎默认值=冻结参数且五道门控仍生效",
      "block", _c_v5x_engine_parity),
+    ("V5X-DATA-SAFETY", "V5X 官方日历真源、会员 z 有效、定稿异常 fail-closed",
+     "block", _c_v5x_data_safety),
+    ("RES-CALIBER-NO-LOOKAHEAD", "M4 冻结权重、V5X ADD 拒单作废、逐腿成本可重建",
+     "block", _c_research_caliber_no_lookahead),
     # C3 / CL-20261108-08：小时级推送链路。两条断言分别钉「口径」与「接线+反解」：
     # t-1 偷看当日会让回测好看但实盘做不到；接线断了或忘反解则推的是负价。
     ("V5X-T1-GATE-NO-LEAK", "V5X t-1 门控不得使用当日日线",

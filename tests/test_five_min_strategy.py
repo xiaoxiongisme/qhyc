@@ -94,6 +94,28 @@ def test_engine_replays_single_position_with_correct_caliber():
     assert summarize(tr)["n"] == 2
 
 
+def test_historical_cost_resolver_uses_fill_dates_and_close_action():
+    """S2 逐腿重建按成交日取费，跨日平仓用 CLOSE_YEST（CL-20261206-05）。"""
+    c = np.full(40, 100.0)
+    c[28] = 108.0
+    ctx = _ctx(40, close=c, start="2026-11-20 22:00")
+    calls = []
+
+    def resolver(action, on_date, price):
+        calls.append((action, on_date))
+        return {"fee": 2.0 if action == "OPEN" else 3.0,
+                "tick": 1.0, "mult": 10.0, "contract": "FG2601",
+                "fee_as_of": str(on_date), "fell_back_to_current": False}
+
+    tr = run_replay(ctx, [Signal(20, 1, 0.2, "trend_pullback")], "FG888",
+                    mult=10, tick=1, fee_per_side=99.0, slip_ticks=0.0,
+                    cost_resolver=resolver)
+    assert len(tr) == 1
+    assert calls[0][0] == "OPEN" and calls[1][0] == "CLOSE_YEST"
+    assert tr[0]["fee_open"] == 32.0 and tr[0]["fee_close"] == 48.0
+    assert tr[0]["cost"] == 80.0
+
+
 def test_limit_fill_requires_touch():
     c = np.full(30, 100.0)
     ctx = _ctx(30, close=c)

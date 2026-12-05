@@ -21,7 +21,7 @@ PASS。5m 策略若直接 ``barstore.load(..., freq='5m')``，就会拿两周前
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import Any, Iterable, Mapping
 
@@ -88,6 +88,23 @@ def complete_bucket(max_minute_ts: datetime | None) -> datetime | None:
     if max_minute_ts is None:
         return None
     return floor_5m(max_minute_ts)
+
+
+def bucket_minute_status(session, symbol: str, bucket: datetime) -> str:
+    """校验完整 5m 桶内五个分钟终点标签；只检查 max 时间戳会发现不了中间缺根。"""
+    expected = {bucket - timedelta(minutes=i) for i in range(5)}
+    rows = session.execute(text(
+        "SELECT DISTINCT ts FROM public.minute_bar "
+        "WHERE symbol=:symbol AND ts > :lo AND ts <= :hi ORDER BY ts"),
+        {"symbol": symbol, "lo": bucket - FIVE_MIN, "hi": bucket}).all()
+    actual = {_norm_ts(ts, bucket) for (ts,) in rows}
+    missing = expected - actual
+    extra = actual - expected
+    if missing:
+        return "MINUTE_SET_MISSING"
+    if extra:
+        return "MINUTE_SET_UNEXPECTED"
+    return "OK"
 
 
 def evaluate(
@@ -186,6 +203,8 @@ def require_fresh_safe(
     bar_max: Mapping[str, datetime | None],
     now: datetime | None = None,
     max_age_min: int | None = DEFAULT_MAX_AGE_MIN,
+    *,
+    session=None,
 ) -> tuple[list[str], list[SymbolFreshness]]:
     """扫描器专用：逐品种隔离，返回 ``(可出信号品种, 全判定)``。
 
@@ -194,13 +213,19 @@ def require_fresh_safe(
     :func:`require_fresh` 语义不变，数据守卫仍独立报告异常，避免掩盖数据故障。
     """
     rows = evaluate(symbols, minute_max, bar_max, now, max_age_min)
+    checked: list[SymbolFreshness] = []
     for row in rows:
+        if row.ok and session is not None and row.expected is not None:
+            status = bucket_minute_status(session, row.symbol, row.expected)
+            if status != "OK":
+                row = replace(row, status=status, ok=False)
+        checked.append(row)
         if not row.ok:
             logger.warning(
                 "[5M-P0A] 品种 {} 新鲜度门未通过：{}(bar={},expected={}) → 仅跳过该品种",
                 row.symbol, row.status, row.bar_max, row.expected,
             )
-    return [r.symbol for r in rows if r.ok], rows
+    return [r.symbol for r in checked if r.ok], checked
 
 
 def load_minute_max(session, symbols: list[str],

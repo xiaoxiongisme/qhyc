@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
@@ -92,7 +93,7 @@ def _assert_transition(src: str, dst: str) -> None:
         raise ExecutionStateError(f"非法状态迁移 {src} → {dst}（允许：{sorted(allowed)}）")
 
 
-def save_order(order: dict[str, Any]) -> int:
+def save_order(order: dict[str, Any], *, session=None) -> int:
     """落订单；同 idempotency_key 已存在则**直接返回旧 id**（幂等命中，绝不重复下单）。
 
     order 需含：signal_id, symbol_continuous, real_symbol, exchange, action, direction,
@@ -113,7 +114,7 @@ def save_order(order: dict[str, Any]) -> int:
           改用带作用域后缀的键落库，并记 error 留痕。
     """
     key = order["idempotency_key"]
-    with session_scope() as s:
+    with (nullcontext(session) if session is not None else session_scope()) as s:
         hit = _find_by_key(s, key)
         if hit is not None:
             if _same_scope(hit, order):
@@ -186,21 +187,23 @@ def save_order(order: dict[str, Any]) -> int:
             raise
 
 
-def get_order(order_id: int) -> dict[str, Any] | None:
-    with session_scope() as s:
+def get_order(order_id: int, *, session=None, lock: bool = False) -> dict[str, Any] | None:
+    """读取订单；传入 session 时复用调用方事务，lock=True 时加行锁。"""
+    with (nullcontext(session) if session is not None else session_scope()) as s:
         row = s.execute(
-            text("SELECT * FROM execution_order WHERE id = :id"), {"id": order_id}
+            text("SELECT * FROM execution_order WHERE id = :id" + (" FOR UPDATE" if lock else "")),
+            {"id": order_id},
         ).mappings().first()
         return dict(row) if row else None
 
 
-def get_fill_summary(order_id: int) -> dict[str, Any]:
+def get_fill_summary(order_id: int, *, session=None) -> dict[str, Any]:
     """返回订单最新累计成交快照；无成交时返回 0/None。
 
     execution_fill 的 broker_fill_id 按「累计手数+累计均价」生成，一行是一个
     累计快照而非增量成交；因此必须取最新一行，不能 sum，否则部分成交会重复计数。
     """
-    with session_scope() as s:
+    with (nullcontext(session) if session is not None else session_scope()) as s:
         row = s.execute(
             text(
                 "SELECT fill_lots, fill_price, fee, fee_source FROM execution_fill "
@@ -281,11 +284,15 @@ def update_status(
     *,
     broker_order_id: str | None = None,
     error: str | None = None,
+    session=None,
 ) -> None:
-    """状态迁移。**ERROR/REJECTED 必须带 error**，否则抛错（不静默）。"""
+    """状态迁移。**ERROR/REJECTED 必须带 error**，否则抛错（不静默）。
+
+    传入 session 时参与调用方事务；桥接成交应用服务据此把状态、fill、持仓一次提交。
+    """
     if status in ("ERROR", "REJECTED") and not error:
         raise ExecutionStateError(f"[fail-loud] status={status} 必须提供 error/last_error")
-    with session_scope() as s:
+    with (nullcontext(session) if session is not None else session_scope()) as s:
         cur = s.execute(
             text("SELECT status FROM execution_order WHERE id = :id"), {"id": order_id}
         ).scalar()
@@ -316,6 +323,7 @@ def save_fill(
     fill_lots: int,
     fee: Decimal | float | None = None,
     fee_source: str = "unknown",
+    session=None,
 ) -> int:
     """成交回报幂等落库，并把最新累计快照同步到订单汇总列。
 
@@ -327,7 +335,7 @@ def save_fill(
         raise ValueError(f"[fail-loud] 非法 fee_source={fee_source!r}")
     if fee is not None and float(fee) < 0:
         raise ValueError("[fail-loud] fee 不能为负")
-    with session_scope() as s:
+    with (nullcontext(session) if session is not None else session_scope()) as s:
         got = s.execute(
             text(
                 """
@@ -392,10 +400,11 @@ def upsert_position(
     channel: str = "SIM",
     account: str | None = None,
     snapshot_date: date | None = None,
+    session=None,
 ) -> None:
     """持仓快照 UPSERT（G2 聚合；开平推导依赖 net/long/short/today 四字段）。"""
     d = snapshot_date or date.today()
-    with session_scope() as s:
+    with (nullcontext(session) if session is not None else session_scope()) as s:
         s.execute(
             text(
                 """
@@ -419,11 +428,11 @@ def upsert_position(
 
 def get_position(
     real_symbol: str, *, channel: str = "SIM", account: str | None = None,
-    snapshot_date: date | None = None,
+    snapshot_date: date | None = None, session=None,
 ) -> dict[str, Any] | None:
     """取当日持仓（G2）；无记录返回 None（调用方须显式处理，不默认 0）。"""
     d = snapshot_date or date.today()
-    with session_scope() as s:
+    with (nullcontext(session) if session is not None else session_scope()) as s:
         row = s.execute(
             text(
                 """
@@ -433,6 +442,26 @@ def get_position(
                 """
             ),
             {"d": d, "sym": real_symbol, "ch": channel, "acc": account},
+        ).mappings().first()
+        return dict(row) if row else None
+
+
+def get_latest_position(
+    real_symbol: str, *, channel: str = "SIM", account: str | None = None,
+    before_date: date, session=None,
+) -> dict[str, Any] | None:
+    """读取指定交易日之前最近持仓快照，用于新交易日承接净仓。"""
+    with (nullcontext(session) if session is not None else session_scope()) as s:
+        row = s.execute(
+            text(
+                """
+                SELECT * FROM execution_position
+                 WHERE snapshot_date < :d AND real_symbol = :sym
+                   AND channel = :ch AND account IS NOT DISTINCT FROM :acc
+                 ORDER BY snapshot_date DESC LIMIT 1
+                """
+            ),
+            {"d": before_date, "sym": real_symbol, "ch": channel, "acc": account},
         ).mappings().first()
         return dict(row) if row else None
 

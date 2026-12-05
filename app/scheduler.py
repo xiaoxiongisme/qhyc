@@ -1045,7 +1045,8 @@ def _v5x_scan_job() -> dict | None:
     #   一旦固化就再也改不回来（比漏推更糟）。
     #   实测 11-11 10:00：M888 的信号直到 10:35 才出，且落库价与最终 BA
     #   逐位一致 —— 说明当时若用残缺 bar 算，结果会是**错价**且被钉死。
-    finalized: set[str] | None = None
+    # 未知目标标签也必须 fail-closed；None 在 run_v5x_scan 中表示不限定。
+    finalized: set[str] = set()
     try:
         from app.ingest.close_pipeline import current_close_label, finalized_symbols
         label = current_close_label(now, max_lag_s=RETRY_FINALIZE_LOOKBACK_S)
@@ -1053,10 +1054,10 @@ def _v5x_scan_job() -> dict | None:
             with session_scope() as s2:
                 finalized = finalized_symbols(s2, label)
     except Exception as exc:  # noqa: BLE001
-        # 判定本身失败**不能**挡住扫描（宁可漏推也不要把整条链卡死），
-        # 但必须留痕 —— 否则「安全阀失效」是静默的。
-        logger.warning(f"[scheduler] v5x scan 定稿判定失败（跳过安全阀）：{exc}")
-        finalized = None
+        # CL-20261206-04：定稿状态未知 = 全部未定稿，不能把异常解释成不限制。
+        # 扫描链继续运行以保留监控与补发，但 finalized=空集会压住全部新信号。
+        logger.warning(f"[scheduler] v5x scan 定稿判定失败（本轮全部压住）：{exc}")
+        finalized = set()
 
     try:
         with session_scope() as s:
@@ -1595,6 +1596,15 @@ def _submit_five_min_sim_order(
     if order.blocking_reasons or not order.real_symbol:
         return order, {}, 0, None
 
+    sim_fee = float(it.get("fee_per_side") or 0.0)
+    if s2_caliber:
+        from app.data.cost import fee_yuan_per_lot
+        slip = float(it.get("slip_ticks", 1.0))
+        tick = float(it["tick"])
+        proxy = float(order.price or it["entry_px"]) + (tick * slip if side > 0 else -tick * slip)
+        sim_fee = float(fee_yuan_per_lot(
+            sym, "OPEN", proxy, contract=order.real_symbol, on_date=date.today()))
+
     req = SubmitOrderReq(
         real_symbol=order.real_symbol,
         exchange=order.exchange or "",
@@ -1606,7 +1616,7 @@ def _submit_five_min_sim_order(
         lots=int(it["lots"]) if s2_caliber else int(order.lots or it["lots"]),
         sim_slip_ticks=float(it.get("slip_ticks", 1.0)) if s2_caliber else 0.0,
         sim_tick_size=float(it["tick"]) if s2_caliber else None,
-        sim_fee_per_side=float(it.get("fee_per_side") or 0.0),
+        sim_fee_per_side=sim_fee,
         symbol_continuous=sym,
         signal_id=f"{signal_prefix}{sym}:{it['signal']['dt']}",
         pool_id=pool_id,
@@ -1743,6 +1753,7 @@ def _five_min_s2_scan_job() -> None:
         logger.exception("[scheduler] EXECUTION_BROKER 非 sim → 拒绝 5m S2 模拟盘扫描")
         raise RuntimeError("[fail-loud] 5m S2 模拟盘 broker 非 sim")
 
+    from app.data.bar5m_gate import floor_5m
     from app.ingest.trading_window import is_hourly_collection_allowed
     from app.strategies.five_min import brief
     from app.strategies.five_min.indicators import S2_PRESET, S2_SYMBOLS
@@ -1823,6 +1834,9 @@ def _five_min_s2_scan_job() -> None:
                             pool_id="5m-s2-sim", exit_mode="evx",
                             trail_atr=float(ep["trail_atr"]), be_atr=float(ep["be_atr"]),
                             atr=float(ep["atr"]),
+                            max_bars=int(ep["max_bars"]) if ep.get("max_bars") is not None else None,
+                            # 研究 next_open 的成交桶是信号后的首根；TIME 从该桶之后开始计数。
+                            entry_bar_ts=floor_5m(now) + timedelta(minutes=5),
                         )
                     else:
                         plan = build_exit_plan(
@@ -1867,18 +1881,7 @@ def _five_min_s2_scan_job() -> None:
 
 
 def _five_min_exit_job() -> None:
-    """5m 模拟盘离场扫描（CL-20261124-06，P3 闭环第二环）。
-
-    盘中轮询 five_min_exit_plan 的 OPEN 计划，按 5M-EXIT-CALIBER 口径决策，
-    触发则经 /execution/sim/orders 下 CLOSE 单（强制 SIM），回写动作并关计划。
-    轮询节奏 = 每 5 分钟（CL-20261129-09），与回测的 5m bar 决策粒度对齐。
-
-    安全口径（与开仓作业对称，任一不满足即跳过/fail-loud）：
-      1. ``cfg_feature_switch.five_min_exit_scan_enabled`` 必须 on（默认 off）；
-      2. ``EXECUTION_BROKER`` 必须 sim；
-      3. 交易时段门 is_hourly_collection_allowed；
-      4. 池级在场校验 PoolPositionGuard.check_close（只平本池持仓合约）。
-    """
+    """5m 模拟盘离场扫描：完整桶门 + TIME + 成交回执驱动关计划。"""
     if not _switch_on("five_min_exit_sim_enabled", "QH_FIVE_MIN_EXIT_SCAN", default=False):
         logger.debug("[scheduler] five_min_exit_sim_enabled=off → 跳过 5m 离场扫描")
         return
@@ -1888,11 +1891,16 @@ def _five_min_exit_job() -> None:
         logger.exception("[scheduler] EXECUTION_BROKER 非 sim → 拒绝 5m 离场扫描")
         raise RuntimeError("[fail-loud] 5m 离场扫描 broker 非 sim")
 
+    from datetime import date
     from app.api.routers.execution import SubmitOrderReq, submit_sim_order
     from app.data import barstore
+    from app.data.bar5m_gate import (
+        _norm_ts, floor_5m, load_bar5m_max, load_minute_max, require_fresh_safe,
+    )
+    from app.data.contract_price import load_contract_5m_close
+    from app.data.cost import fee_yuan_per_lot
     from app.ingest.trading_window import is_hourly_collection_allowed
     from app.strategies.five_min import exit_executor
-    from app.strategies.five_min.pool_position import PoolPositionGuard
 
     now = datetime.now(_SH_TZ)
     if not is_hourly_collection_allowed(now):
@@ -1905,82 +1913,129 @@ def _five_min_exit_job() -> None:
             plans = exit_executor.open_plans(s)
         for plan in plans:
             sym = plan["symbol_continuous"]
-            # 取价：raw continuous 5m 最新 close（与入场 entry_px 同口径）
-            bars = barstore.load(sym, freq="5m", caliber="continuous", limit=3)
-            if bars.empty or "close" not in bars:
-                logger.warning(f"[scheduler] 5m exit no price for {sym}, skip")
-                continue
-            last_price = float(bars["close"].iloc[-1])
-            ex_mode = str(plan.get("exit_mode", "fixed") or "fixed")
-            if ex_mode == "evx":
-                # CL-20261129-02 · EVX：先用最新收盘推进峰值/保本/吊灯止损并落库，
-                # 再用更新后的 cur_stop 判触发（与 run_replay 因果重放同源）。
-                # CL-20261129-09：轮询改每 5 分钟，同一根 bar 可能被评估多次 →
-                # 仅在 stop/peak/保本位真的变化时才写库，避免写放大。
-                fields = exit_executor.update_evx_stop(plan, last_price=last_price)
-                changed = (
-                    abs(float(fields["cur_stop"]) - float(plan.get("cur_stop") or 0)) > 1e-9
-                    or abs(float(fields["peak_px"]) - float(plan.get("peak_px") or 0)) > 1e-9
-                    or bool(fields["be_done"]) != bool(plan.get("be_done"))
+            try:
+                kind = str(plan.get("close_kind") or "TRAIL")
+                order_id = plan.get("close_order_id")
+
+                # 已受理但未确认成交：只推进订单状态，不重复下单。
+                if plan["status"] == "EXIT_PENDING" and order_id:
+                    with session_scope() as s:
+                        result = exit_executor.apply_close_order_state(
+                            s, plan, order_id=int(order_id), kind=kind)
+                        if result["state"] != plan.get("last_exit_state"):
+                            exit_executor.record_action(
+                                s, plan["id"], kind, int(plan.get("lots_open") or plan["lots"]),
+                                float(plan.get("exit_avg_px") or plan["entry_px"]),
+                                int(order_id), result["state"], note="poll close order")
+                    if result["state"] == "CLOSED":
+                        n_exit += 1
+                        if _push_on():
+                            try:
+                                from app.strategies.five_min import brief
+                                brief.push_exit(plan, kind, float(plan.get("exit_avg_px") or plan["entry_px"]), now=now)
+                            except Exception as e:  # noqa: BLE001
+                                logger.warning(f"[scheduler] 5m 离场推送失败 {sym}: {e}")
+                    continue
+
+                # 离场与入场共用逐品种新鲜度 + 桶内分钟集合门；旧桶/缺根绝不下 CLOSE。
+                with session_scope() as s:
+                    mm = load_minute_max(s, [sym])
+                    bm = load_bar5m_max(s, [sym])
+                    fresh, _ = require_fresh_safe(
+                        [sym], mm, bm, now=now, max_age_min=90, session=s)
+                if sym not in fresh:
+                    logger.warning(f"[scheduler] 5m exit data gate blocked {sym}")
+                    continue
+                bars = barstore.load(sym, freq="5m", caliber="continuous", limit=400)
+                if bars.empty or "close" not in bars or "dt" not in bars:
+                    logger.warning(f"[scheduler] 5m exit no price for {sym}, skip")
+                    continue
+                latest_dt = bars["dt"].iloc[-1]
+                if floor_5m(_norm_ts(latest_dt, bm[sym])) != floor_5m(bm[sym]):
+                    logger.warning(f"[scheduler] 5m exit loaded bar != expected for {sym}, skip")
+                    continue
+                last_price = float(bars["close"].iloc[-1])
+                entry_ts = plan.get("entry_bar_ts")
+                if entry_ts is None:
+                    # 兼容历史 fixed 计划；S2 新计划必须显式持久化 entry_bar_ts。
+                    entry_ts = floor_5m(plan["created_at"])
+                held = int((bars["dt"] > _norm_ts(entry_ts, latest_dt)).sum())
+                with session_scope() as s:
+                    exit_executor.persist_eval(s, plan["id"], bars_held=held, bar_ts=latest_dt)
+                plan = {**plan, "bars_held": held}
+
+                ex_mode = str(plan.get("exit_mode", "fixed") or "fixed")
+                if ex_mode == "evx":
+                    fields = exit_executor.update_evx_stop(plan, last_price=last_price)
+                    changed = (
+                        abs(float(fields["cur_stop"]) - float(plan.get("cur_stop") or 0)) > 1e-9
+                        or abs(float(fields["peak_px"]) - float(plan.get("peak_px") or 0)) > 1e-9
+                        or bool(fields["be_done"]) != bool(plan.get("be_done"))
+                    )
+                    if changed:
+                        with session_scope() as su:
+                            exit_executor.persist_evx_stop(su, plan["id"], fields)
+                    plan = {**plan, **fields}
+                kind = exit_executor.decide(plan, last_price=last_price, now=now, bars_held=held)
+                n_eval += 1
+                if kind is None:
+                    continue
+                close_kind = {"HARD_STOP": "HARD_STOP", "TP": "TP", "TRAIL": "TRAIL", "TIME": "TIME"}.get(kind, kind)
+
+                # 策略触发用连续价；真实合约订单价格只取 contract 层完整 5m 桶。
+                with session_scope() as s:
+                    order_price = load_contract_5m_close(
+                        s, plan["real_symbol"], bar_ts=latest_dt)
+                spec = barstore.variety_spec(plan["real_symbol"])
+                tick = float(spec["tick_size"])
+                entry_date = entry_ts.date() if hasattr(entry_ts, "date") else date.today()
+                if plan["exchange"] == "CZCE":
+                    close_action = "CLOSE"
+                else:
+                    close_action = "CLOSE_TODAY" if entry_date == now.date() else "CLOSE_YEST"
+                close_fee = float(fee_yuan_per_lot(
+                    sym, close_action, order_price, contract=plan["real_symbol"], on_date=now.date()))
+
+                direction = "SELL" if plan["direction"] == "LONG" else "BUY"
+                exit_prefix = "5M-S2-EXIT:" if plan.get("pool_id") == "5m-s2-sim" else "5M:EXIT:"
+                attempt = int(plan.get("exit_attempts") or 0) + 1
+                suffix = f"#a{attempt}" if attempt > 1 else ""
+                exit_signal_id = f"{exit_prefix}{sym}:{plan['signal_id']}{suffix}"
+                # lots_open 已是“原入场手数 - 累计已平手数”的剩余敞口，禁止再次扣减。
+                lots_open = int(plan.get("lots_open") or plan["lots"])
+                req = SubmitOrderReq(
+                    real_symbol=plan["real_symbol"], exchange=plan["exchange"],
+                    action=close_action, direction=direction, price=order_price,
+                    price_type="MARKET", price_space="raw", lots=lots_open,
+                    sim_slip_ticks=1.0, sim_tick_size=tick, sim_fee_per_side=close_fee,
+                    symbol_continuous=sym, signal_id=exit_signal_id,
+                    pool_id=plan.get("pool_id"), channel="SIM",
                 )
-                if changed:
-                    with session_scope() as su:
-                        exit_executor.persist_evx_stop(su, plan["id"], fields)
-                plan = {**plan, **fields}
-            kind = exit_executor.decide(plan, last_price=last_price, now=now)
-            n_eval += 1
-            if kind is None:
-                continue
-
-            # 池级在场校验：只平本池当前持仓合约，防跨合约平仓开反向裸仓
-            guard = PoolPositionGuard()
-            ok, reason = guard.check_close(plan.get("pool_id"), plan["real_symbol"])
-            if not ok:
-                logger.warning(f"[scheduler] 5m exit 池闸阻断 {sym}: {reason}")
-                continue
-
-            direction = "SELL" if plan["direction"] == "LONG" else "BUY"
-            # CL-20261129-02 · S2 池离场信号前缀隔离（5M-S2-EXIT:），避免与白盘撞幂等键
-            exit_prefix = "5M-S2-EXIT:" if plan.get("pool_id") == "5m-s2-sim" else "5M:EXIT:"
-            exit_signal_id = f"{exit_prefix}{sym}:{plan['signal_id']}"
-            req = SubmitOrderReq(
-                real_symbol=plan["real_symbol"],
-                exchange=plan["exchange"],
-                action="CLOSE",
-                direction=direction,
-                price=last_price,
-                price_type="LIMIT",
-                price_space="raw",
-                lots=int(plan["lots"]),
-                symbol_continuous=sym,
-                signal_id=exit_signal_id,
-                pool_id=plan.get("pool_id"),
-                channel="SIM",
-            )
-            res = submit_sim_order(req)
-            state = res.get("state")
-            order_id = res.get("order_id")
-            close_kind = {"HARD_STOP": "HARD_STOP", "TP": "TP", "TRAIL": "TRAIL"}.get(kind, kind)
-            with session_scope() as s:
-                exit_executor.record_action(
-                    s, plan["id"], close_kind,
-                    int(plan["lots"]), last_price, order_id, str(state),
-                    note=f"last_price={last_price:g} signal={plan['signal_id']} mode={ex_mode}")
-                # 只有成功下单或幂等命中才算平掉，DRY_RUN/REJECT 不动计划状态
-                if state in ("ACK", "DUPLICATE_BLOCKED"):
-                    exit_executor.close_plan(
-                        s, plan["id"], close_kind,
-                        order_id)
+                res = submit_sim_order(req)
+                state = str(res.get("state"))
+                order_id = res.get("order_id")
+                plan = {**plan, "exit_attempts": attempt}
+                result = {"state": state, "filled_lots": 0, "remaining_lots": lots_open}
+                with session_scope() as s:
+                    exit_executor.record_action(
+                        s, plan["id"], close_kind, lots_open, order_price, order_id, state,
+                        note=f"contract_px={order_price:g} signal={plan['signal_id']} mode={ex_mode} attempt={attempt}")
+                    if order_id:
+                        result = exit_executor.apply_close_order_state(
+                            s, plan, order_id=int(order_id), kind=close_kind)
+                if result["state"] == "CLOSED":
                     n_exit += 1
-            logger.info(f"[scheduler] 5m exit {sym} kind={kind} "
-                        f"state={state} order_id={order_id} price={last_price:g}")
-            # CL-20261129-16 · 离场回执（推送旁路：失败只记日志，绝不影响平仓结果）
-            if state in ("ACK", "DUPLICATE_BLOCKED") and _push_on():
-                try:
-                    from app.strategies.five_min import brief
-                    brief.push_exit(plan, close_kind, last_price, now=now)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[scheduler] 5m 离场推送失败 {sym}: {e}")
+                logger.info(f"[scheduler] 5m exit {sym} kind={kind} state={state} "
+                            f"order_id={order_id} contract_px={order_price:g} result={result['state']}")
+                if result["state"] == "CLOSED" and _push_on():
+                    try:
+                        from app.strategies.five_min import brief
+                        brief.push_exit(plan, close_kind, float(result.get("avg_px") or order_price), now=now)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(f"[scheduler] 5m 离场推送失败 {sym}: {e}")
+            except Exception as e:  # noqa: BLE001 —— 单计划失败不得饿死整池离场
+                logger.exception(f"[scheduler] 5m exit plan={plan.get('id')} {sym} 失败，跳过并继续下一计划：{e}")
+                continue
     except Exception as e:  # noqa: BLE001
         logger.exception(f"[scheduler] 5m exit scan failed: {e}")
         raise

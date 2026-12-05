@@ -63,9 +63,10 @@ class _FakeEngine:
 def patched(monkeypatch):
     """把重放的外部依赖全部替换成可控桩。"""
     monkeypatch.setattr(live, "SymbolEngine", _FakeEngine)
-    monkeypatch.setattr(live, "build_ctx", lambda md, sym, td: None)
+    monkeypatch.setattr(live, "build_ctx", lambda md, sym, td, **kw: None)
     monkeypatch.setattr(live, "build_cost", lambda sym, d: 0.0)
-    monkeypatch.setattr(live, "config_from", lambda ov: None)
+    monkeypatch.setattr(live, "config_from",
+                        lambda ov: SimpleNamespace(M5_MAX_LAG_TD=1))
     monkeypatch.setattr(live, "assign_td",
                         lambda buckets, open_days: np.array(
                             [pd.Timestamp(x).date() for x in buckets], dtype=object))

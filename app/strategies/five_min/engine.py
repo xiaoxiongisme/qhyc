@@ -45,6 +45,7 @@ class ExitPlan:
     exit_mode: str = "fixed"
     trail_atr: float | None = None
     be_atr: float | None = None
+    max_bars: int | None = None
 
     @property
     def r_unit(self) -> float:
@@ -83,6 +84,7 @@ class ExitPlan:
                 "exit_mode": "evx",
                 "trail_atr": float(self.trail_atr or 0.0),
                 "be_atr": float(self.be_atr or 0.0),
+                "max_bars": self.max_bars,
             }
         return {
             "init_stop": round(self.stop_px, 6),
@@ -110,8 +112,9 @@ def run_replay(
     cfg: dict[str, Any] | None = None,
     fill_mode: str = "next_open",
     slip_ticks: float = 1.0,
+    cost_resolver=None,
 ) -> list[dict[str, Any]]:
-    """单持仓因果重放，返回逐笔交易 dict（可直接落研究 CSV 口径）。"""
+    """单持仓因果重放。cost_resolver(action,on_date,price) 可逐日/逐合约重建成本；缺省保持旧口径。"""
     p = dict(DEFAULT_CFG)
     if cfg:
         p.update(cfg)
@@ -176,9 +179,21 @@ def run_replay(
                     if l[j] <= sig_px <= h[j]:
                         fill_px, fill_i = sig_px, j
                 if fill_px is not None:
+                    entry_leg = exit_leg = None
+                    leg_mult, entry_tick = float(mult), float(tick)
+                    if cost_resolver is not None:
+                        entry_dt = dts[fill_i]
+                        entry_date = entry_dt.date() if hasattr(entry_dt, "date") else entry_dt
+                        entry_leg = cost_resolver("OPEN", entry_date, fill_px)
+                        leg_mult = float(entry_leg["mult"])
+                        lots = lot_size(float(p["risk_r"]), a, leg_mult, sl)
+                        if lots < 1:
+                            i += 1
+                            continue
+                        entry_tick = float(entry_leg["tick"])
                     plan = ExitPlan(fill_px, sig.side, a, sl, tp, lots,
                                     exit_mode=exit_mode, trail_atr=trail_atr or None,
-                                    be_atr=be_atr or None)
+                                    be_atr=be_atr or None, max_bars=cap_bars)
                     k, exit_i, exit_px, reason = fill_i + 1, None, None, None
                     if exit_mode == "evx":
                         # CL-20261205-09：EVX 状态机只保留一份，回测与实盘计划共用
@@ -195,14 +210,18 @@ def run_replay(
                             "atr": a, "trail_atr": trail_atr, "be_atr": be_atr,
                             "peak_px": fill_px, "be_done": False,
                             "cur_stop": fill_px - sig.side * sl * a,
+                            "max_bars": cap_bars,
                         }
                         while k < n:
                             px = float(c[k])
                             evx_plan.update(update_evx_stop(evx_plan, last_price=px))
-                            if decide_evx(evx_plan, last_price=px):
+                            # 成交当根不计入持有桶数：首根持有桶=1，与实盘 dt>entry_bar_ts 同口径。
+                            kind = decide_evx(
+                                evx_plan, last_price=px, bars_held=k - fill_i)
+                            if kind == "TRAIL":
                                 exit_i, exit_px, reason = k, float(evx_plan["cur_stop"]), "TRAIL"
                                 break
-                            if cap_bars is not None and (k - fill_i + 1 >= cap_bars):
+                            if kind == "TIME":
                                 exit_i, exit_px, reason = k, px, "TIME"
                                 break
                             k += 1
@@ -224,8 +243,22 @@ def run_replay(
                             k += 1
                     if exit_i is None:
                         exit_i, exit_px, reason = n - 1, float(c[n - 1]), "EOD"
-                    gross = sig.side * (exit_px - fill_px) * float(mult) * lots
-                    cost = 2.0 * (fee_per_side + slip_ticks * tick * mult) * lots
+                    gross = sig.side * (exit_px - fill_px) * leg_mult * lots
+                    cost_legs = []
+                    if cost_resolver is not None:
+                        exit_dt = dts[exit_i]
+                        exit_date = exit_dt.date() if hasattr(exit_dt, "date") else exit_dt
+                        entry_date = dts[fill_i].date() if hasattr(dts[fill_i], "date") else dts[fill_i]
+                        close_action = "CLOSE_TODAY" if entry_date == exit_date else "CLOSE_YEST"
+                        exit_leg = cost_resolver(close_action, exit_date, exit_px)
+                        entry_fee = float(entry_leg["fee"]) * lots
+                        exit_fee = float(exit_leg["fee"]) * lots
+                        slippage = slip_ticks * (entry_tick + float(exit_leg["tick"])) * leg_mult * lots
+                        cost = entry_fee + exit_fee + slippage
+                        cost_legs = [entry_leg, {**exit_leg, "action": close_action}]
+                    else:
+                        entry_fee = exit_fee = slippage = None
+                        cost = 2.0 * (fee_per_side + slip_ticks * tick * mult) * lots
                     trades.append({
                         "symbol": symbol, "entry_dt": str(dts[fill_i]),
                         "exit_dt": str(dts[exit_i]), "side": "L" if sig.side > 0 else "S",
@@ -234,6 +267,8 @@ def run_replay(
                         "gross": float(gross), "cost": float(cost),
                         "pnl": float(gross - cost), "hist_atr": sig.hist_atr,
                         "family": sig.family, "exit_plan": plan.to_exit_guard_payload(),
+                        "fee_open": entry_fee, "fee_close": exit_fee,
+                        "slippage": slippage, "cost_legs": cost_legs,
                     })
                     i = exit_i + 1
                     continue

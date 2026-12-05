@@ -252,7 +252,26 @@ def submit_sim_order(req: SubmitOrderReq) -> dict:
             return {"order_id": dup["id"], "idempotency_key": dup["idempotency_key"],
                     "state": "DUPLICATE_BLOCKED", "channel": channel}
     order = build_order_dict(req, account, channel, key)
-    order_id = persistence.save_order(order)
+    # CL-20261206-03：S2 同品种门与落单同事务，NEW 订单本身作为在途预留。
+    # 不使用 PoolPositionGuard（其语义是整池最多一笔，与 S2 多品种并行冲突）。
+    if req.pool_id == "5m-s2-sim" and req.action == "OPEN" and persistence.find_order_by_key(key) is None:
+        from sqlalchemy import text
+        from app.core.db import session_scope
+        from app.strategies.five_min.exposure import check_open, variety_code
+
+        variety = variety_code(req.symbol_continuous or req.real_symbol)
+        with session_scope() as s:
+            s.execute(text("SELECT pg_advisory_xact_lock(hashtext(:k))"),
+                      {"k": f"5m-s2-exposure:{variety}"})
+            allowed, reason = check_open(
+                s, pool_id=req.pool_id, account=account, channel=channel,
+                variety=variety, real_symbol=req.real_symbol)
+            if not allowed:
+                return {"order_id": None, "state": "VARIETY_POSITION_BLOCKED",
+                        "pool_id": req.pool_id, "reason": reason}
+            order_id = persistence.save_order(order, session=s)
+    else:
+        order_id = persistence.save_order(order)
     if req.dry_run:
         return {"order_id": order_id, "state": "DRY_RUN", "idempotency_key": key,
                 "channel": channel}

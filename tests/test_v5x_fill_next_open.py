@@ -63,7 +63,8 @@ def _bars(closes, opens=None, span=6.0, mult_spread=0.5) -> pd.DataFrame:
     })
 
 
-def _run_reprice(bars, orders, atr, *, cost, fill_mode, tick=1.0, gap=0.5, tds=None):
+def _run_reprice(bars, orders, atr, *, cost, fill_mode, tick=1.0, gap=0.5, tds=None,
+                 cost_resolver=None):
     n = len(bars)
     return reprice_orders(
         orders,
@@ -78,6 +79,7 @@ def _run_reprice(bars, orders, atr, *, cost, fill_mode, tick=1.0, gap=0.5, tds=N
         tick=tick,
         gap_lim=gap,
         sl_atr=1.75,
+        cost_resolver=cost_resolver,
     )
 
 
@@ -175,6 +177,67 @@ def test_next_open_rejects_chasing_entry_and_drops_episode():
     assert trades == []
     assert stats["n_open_gap_rejected"] == 1
     assert stats["n_dropped_episode"] == 1
+
+
+def test_next_open_rejected_add_drops_entire_episode():
+    """ADD 拒单后不能留下首仓幽灵仓位继续产生后续盈亏（CL-20261206-05）。"""
+    n = 12
+    closes = np.array([100.0] * n)
+    opens = np.array([100.0] * n)
+    opens[3] = 120.0        # ADD 信号根 2 → 下一根 3 跳空 +20
+    bars = pd.DataFrame({
+        "bucket": pd.date_range("2026-01-05 09:00", periods=n, freq="h"),
+        "open": opens, "high": closes + 0.5, "low": closes - 0.5,
+        "close": closes, "volume": 1000.0, "raw_c": closes,
+    })
+    orders = [dict(type="OPEN", dir=1.0, price=100.0, lots=1.0, bar_i=0),
+              dict(type="ADD", dir=1.0, price=100.0, lots=1.0, bar_i=2),
+              dict(type="CLOSE", dir=1.0, price=100.0, lots=2.0, bar_i=4,
+                   reason="stop")]
+    trades, stats = _run_reprice(bars, orders, [1.0] * n, cost=_cost(),
+                                 fill_mode="next_open")
+    assert trades == []
+    assert stats["n_add_gap_rejected"] == 1
+    assert stats["n_dropped_episode"] == 1
+
+
+def test_historical_legs_charges_each_add_and_close_action_separately():
+    """逐腿成本：OPEN/ADD 各按成交日计费，平仓按各腿日期判平今/平昨。"""
+    n = 8
+    closes = np.array([100.0] * n)
+    bars = pd.DataFrame({
+        "bucket": pd.date_range("2026-01-05 09:00", periods=n, freq="h"),
+        "open": closes, "high": closes, "low": closes,
+        "close": closes, "volume": 1000.0, "raw_c": closes,
+    })
+    orders = [dict(type="OPEN", dir=1.0, price=100.0, lots=1.0, bar_i=0),
+              dict(type="ADD", dir=1.0, price=100.0, lots=1.0, bar_i=2),
+              dict(type="CLOSE", dir=1.0, price=100.0, lots=2.0, bar_i=4,
+                   reason="stop")]
+    days = list(range(1, 9))
+    calls = []
+
+    def resolver(td, _raw):
+        calls.append(td)
+        # OPEN 费随日变；平昨费固定 3，平今固定 7。
+        return CostCfg(fee_row={"OPEN": (float(td), 0.0),
+                                "CLOSE_TODAY": (7.0, 0.0),
+                                "CLOSE_YEST": (3.0, 0.0)},
+                       slip_price=0.0, mult=10.0, tick=1.0,
+                       contract=f"RB{td:04d}"), 0.0
+
+    trades, _ = _run_reprice(bars, orders, [1.0] * n, cost=_cost(),
+                             fill_mode="next_open", tick=0.0, gap=0.0,
+                             tds=days, cost_resolver=resolver)
+    assert len(trades) == 1
+    t = trades[0]
+    # 列表下标 1/3 的交易日是 2/4：开仓 2 元、加仓 4 元；两腿均非平今 → 3+3 元。
+    assert t["gross"] == 0.0
+    assert t["fee_open_yuan"] == 6.0
+    assert t["fee_close_yuan"] == 6.0
+    assert t["cost_yuan"] == 12.0
+    assert [leg["action"] for leg in t["cost_legs"]] == ["CLOSE_YEST", "CLOSE_YEST"]
+    assert t["cross_contract_episode"] is True
 
 
 # --------------------------------------------------------- 4. 滑点不双计

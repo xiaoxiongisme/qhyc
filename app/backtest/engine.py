@@ -39,6 +39,27 @@ class BacktestParams:
     step: int = 3              # 评估点间隔（根）
     min_bars: int = 60
     lstm_retrain_every: int = 60   # M4.1：LSTM walk-forward 重训节奏（根，≈线上周训节奏的近似）
+    # CL-20261206-05：历史评估默认只用冻结 config 权重；当前 DB 权重含前视，仅显式研究可用。
+    weight_mode: str = "config"   # config | lookahead_current_db
+
+
+def resolve_backtest_weights(session: Session, config_weights: dict,
+                             weight_mode: str = "config") -> dict:
+    """CL-20261206-05：默认不读当前 DB；显式前视模式才合并运行开始时权重。"""
+    if weight_mode not in ("config", "lookahead_current_db"):
+        raise ValueError(f"未知 weight_mode={weight_mode!r}")
+    weights = dict(config_weights)
+    if weight_mode == "config":
+        return weights
+    try:
+        from app.backtest.weights import get_model_weights
+        from app.engine.service import merge_model_weights
+
+        db_w = get_model_weights(session)
+        return merge_model_weights(weights, db_w) if db_w else weights
+    except Exception as e:
+        logger.debug(f"[backtest] DB 权重读取失败（回落 config）: {e}")
+        return weights
 
 
 def _next_ret(session: Session, symbol: str, df: pd.DataFrame, t, metric: str) -> float | None:
@@ -82,6 +103,8 @@ def backtest_symbol(
     （配合 run_backtest.py --run-id 复用原 run 续跑剩余品种）
     """
     p = params or BacktestParams()
+    if p.weight_mode not in ("config", "lookahead_current_db"):
+        raise ValueError(f"未知 weight_mode={p.weight_mode!r}")
     cfg = get_settings().yaml.predict
     cfg_bt = get_settings().yaml.backtest
 
@@ -96,19 +119,8 @@ def backtest_symbol(
         if exists:
             return {"symbol": symbol, "skipped": "already in run (resume)"}
 
-    # P2 权重来源统一：与线上一致（model_weights 表优先，回落 config）
-    # CL-20261129-06：合并规则与 engine 同源（config <=0 具否决权），否则回测会把
-    # 线上不投票的模型算进来，破坏"回测实盘同源"
-    weights = dict(cfg.weights)
-    try:
-        from app.backtest.weights import get_model_weights
-        from app.engine.service import merge_model_weights
-
-        db_w = get_model_weights(session)
-        if db_w:
-            weights = merge_model_weights(weights, db_w)
-    except Exception as e:
-        logger.debug(f"[backtest] DB 权重读取失败（回落 config）: {e}")
+    # CL-20261206-05：当前 DB 权重用于全部历史点即前视；默认 config 不查询 DB。
+    weights = resolve_backtest_weights(session, cfg.weights, p.weight_mode)
 
     df, source = load_canonical_series(session, symbol)
     if len(df) < p.test_days + p.min_bars:
@@ -125,6 +137,7 @@ def backtest_symbol(
         p = BacktestParams(
             window=p.window, test_days=adjusted, step=p.step,
             min_bars=p.min_bars, lstm_retrain_every=p.lstm_retrain_every,
+            weight_mode=p.weight_mode,
         )
 
     # 传导特征一次构造（滞后口径，逐日切片无前视 §16.7 ①）
@@ -415,6 +428,8 @@ def backtest_symbol(
             by_state={
                 "states": m.get("by_state", {}),
                 "recent60_dir_acc": _clean(m.get("recent60_dir_acc")),
+                "weight_mode": p.weight_mode,
+                "weights_used": {str(k): float(v) for k, v in weights.items()},
                 # §18.3（v1.3）指标升级
                 "dir_acc_weighted": _clean(m.get("dir_acc_weighted")),
                 "ic": _clean(m.get("ic")),

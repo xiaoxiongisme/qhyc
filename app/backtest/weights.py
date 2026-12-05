@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import json
+
 from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
@@ -84,19 +86,38 @@ def update_model_weights(session: Session, run_id: str | None = None) -> dict:
         select(BacktestResult).where(BacktestResult.run_id == run_id)
     ).scalars().all()
 
+    # 每一行都必须在任何写入前证明实际权重等于 config；SQL 无序，不能只查首行。
+    expected = dict(get_settings().yaml.predict.weights or {})
     # 跨品种聚合：每 model 收集 (acc, sample_n)
     by_model: dict[str, list[tuple[float, int]]] = {}
     skipped = 0
     for r in rows:
         if r.model == "ensemble":
             continue  # ensemble 是融合结果，不给投票权重
+        # CL-20261206-05：前视 run 或旧口径 run 不得反过来污染线上权重。
+        # by_state 在不同驱动/历史行中可能是 JSONB dict 或 JSON 字符串；两者按同一口径解析。
+        bs = r.by_state or {}
+        if isinstance(bs, str):
+            try:
+                bs = json.loads(bs)
+            except (TypeError, ValueError):
+                bs = {}
+        if not isinstance(bs, dict) or bs.get("weight_mode") != "config":
+            logger.warning(
+                f"[weights] run {run_id} 的 {r.symbol}/{r.model} 不是 config 权重口径，拒绝纳入")
+            return {"updated": 0, "run_id": run_id,
+                    "rejected": "weight_mode != config（拒绝前视/旧口径自反馈）"}
+        if bs.get("weights_used") != expected:
+            logger.warning(
+                f"[weights] run {run_id} 的 {r.symbol}/{r.model} 实际权重不等于 config，整批拒绝")
+            return {"updated": 0, "run_id": run_id,
+                    "rejected": "weights_used != config（拒绝非 config 实际权重自反馈）"}
         # P1-2 样本门槛：新 run（250 日短窗口 step=3）每品种 ~84 评估点 > 60 通过；
         # 少数品种（LG/PR 等新品种）样本 < 10 → 跳过；[10,60) → 降权参与
         if (r.sample_n or 0) < 10:
             skipped += 1
             continue
         # §18.7（v1.3.2）：优先 recent60（月更用），兜底 dir_acc
-        bs = r.by_state or {}
         recent60 = bs.get("recent60_dir_acc")
         acc = recent60 if recent60 is not None else r.dir_acc
         if acc is None:

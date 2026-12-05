@@ -10,6 +10,7 @@ G2（持仓真源）：持仓以本模块聚合结果为准（DDL 030 `execution
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 
 from app.execution import persistence
 
@@ -31,16 +32,24 @@ class Position:
 
 
 def load_position(real_symbol: str, *, channel: str = "SIM",
-                  account: str | None = None) -> Position:
-    """从 execution_position 读当日持仓；**无记录即视为空仓**（新品种首次开仓场景）。"""
-    row = persistence.get_position(real_symbol, channel=channel, account=account)
+                  account: str | None = None, snapshot_date: date | None = None,
+                  session=None) -> Position:
+    """读指定交易日持仓；新交易日承接最近快照的净仓，但今仓必须归零。"""
+    d = snapshot_date or date.today()
+    row = persistence.get_position(
+        real_symbol, channel=channel, account=account, snapshot_date=d, session=session)
+    carried = False
+    if row is None:
+        row = persistence.get_latest_position(
+            real_symbol, channel=channel, account=account, before_date=d, session=session)
+        carried = row is not None
     if row is None:
         return Position()
     return Position(
         net_lots=int(row["net_lots"]),
         long_lots=int(row["long_lots"]),
         short_lots=int(row["short_lots"]),
-        today_lots=int(row["today_lots"]),
+        today_lots=0 if carried else int(row["today_lots"]),
     )
 
 
@@ -74,17 +83,46 @@ def derive_action(*, direction: str, pos: Position, exchange: str) -> str:
 
 def apply_fill(*, real_symbol: str, action: str, direction: str, fill_lots: int,
                fill_price: float | None = None,
-               channel: str = "SIM", account: str | None = None) -> Position:
+               channel: str = "SIM", account: str | None = None,
+               snapshot_date: date | None = None, session=None) -> Position:
     """成交后滚动持仓（写回 execution_position），返回新快照。
 
     ``fill_price`` 给出时按**加权平均**维护 avg_open_price（G3 止损的成本价基准；
     缺失则不更新该字段——止损读不到成本价时须 fail-loud，不猜）。
     """
-    pos = load_position(real_symbol, channel=channel, account=account)
+    d = snapshot_date or date.today()
+    if direction not in ("BUY", "SELL"):
+        raise ValueError(f"[fail-loud] direction 非法 {direction!r}")
+    if int(fill_lots) <= 0:
+        raise ValueError("[fail-loud] fill_lots 必须为正")
+    pos = load_position(real_symbol, channel=channel, account=account,
+                        snapshot_date=d, session=session)
     sign = 1 if direction == "BUY" else -1
     net, lng, shrt, today = pos.net_lots, pos.long_lots, pos.short_lots, pos.today_lots
-    row = persistence.get_position(real_symbol, channel=channel, account=account)
+    row = persistence.get_position(
+        real_symbol, channel=channel, account=account, snapshot_date=d, session=session)
+    if row is None:
+        row = persistence.get_latest_position(
+            real_symbol, channel=channel, account=account, before_date=d, session=session)
     avg = (row or {}).get("avg_open_price")
+
+    if action in ("CLOSE", "CLOSE_TODAY", "CLOSE_YEST"):
+        if net == 0:
+            raise ValueError(f"[fail-loud] {real_symbol} 空仓拒绝 CLOSE 成交")
+        expected = "SELL" if net > 0 else "BUY"
+        if direction != expected:
+            raise ValueError(
+                f"[fail-loud] {real_symbol} 平仓方向错误：net={net} 应 {expected}，收到 {direction}")
+        available = lng if direction == "SELL" else shrt
+        if int(fill_lots) > available:
+            raise ValueError(
+                f"[fail-loud] {real_symbol} 平仓 {fill_lots} 手超过可平 {available} 手")
+        if action == "CLOSE_TODAY" and int(fill_lots) > today:
+            raise ValueError(
+                f"[fail-loud] {real_symbol} 平今 {fill_lots} 手超过今仓 {today} 手")
+        if action == "CLOSE_YEST" and int(fill_lots) > available - today:
+            raise ValueError(
+                f"[fail-loud] {real_symbol} 平昨 {fill_lots} 手超过昨仓 {available - today} 手")
 
     if action == "OPEN":
         net_before = net
@@ -126,5 +164,6 @@ def apply_fill(*, real_symbol: str, action: str, direction: str, fill_lots: int,
     persistence.upsert_position(
         real_symbol=real_symbol, net_lots=net, long_lots=lng, short_lots=shrt,
         today_lots=today, avg_open_price=avg, channel=channel, account=account,
+        snapshot_date=d, session=session,
     )
     return Position(net_lots=net, long_lots=lng, short_lots=shrt, today_lots=today)

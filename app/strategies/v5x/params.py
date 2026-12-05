@@ -61,6 +61,8 @@ FROZEN_V5X3: dict[str, Any] = {
 #: 不在冻结 json 里，故单独列出来提醒「改这些同样是改策略」。
 FROZEN_ONLY_KEYS: tuple[str, ...] = (
     "M5_ON",             # 会员净持仓门总开关
+    "M5_FAIL_CLOSED",    # 实盘数据安全：缺失/过期时禁止开仓（默认关以兼容历史回测）
+    "M5_MAX_LAG_TD",    # 会员报告最大滞后（交易日）
     "M1A_ON",            # MACD 柱同号门总开关
     "ENTRY_MIN_I",       # 预热根数
     "FIB_RATIOS",        # 斐波那契回撤位

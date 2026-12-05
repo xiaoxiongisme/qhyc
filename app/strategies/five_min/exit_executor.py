@@ -52,6 +52,8 @@ def build_exit_plan(
     trail_atr: float | None = None,
     be_atr: float | None = None,
     atr: float | None = None,
+    max_bars: int | None = None,
+    entry_bar_ts: datetime | None = None,
 ) -> dict[str, Any]:
     """按 5M-EXIT-CALIBER 构造一份离场计划（纯计算，不落库）。
 
@@ -63,6 +65,8 @@ def build_exit_plan(
         raise ValueError(f"[fail-loud] direction 必须 LONG/SHORT，收到 {direction!r}")
     if int(lots) <= 0:
         raise ValueError(f"[fail-loud] lots 必须为正，收到 {lots!r}")
+    if max_bars is not None and int(max_bars) <= 0:
+        raise ValueError(f"[fail-loud] max_bars 必须为正，收到 {max_bars!r}")
     if float(entry_px) <= 0 or float(init_stop) <= 0 or float(r_unit) <= 0:
         raise ValueError("[fail-loud] entry_px/init_stop/r_unit 必须为正")
     # 自洽校验：init_stop 必须与 entry 相距正好 1R（否则 R 口径被污染）
@@ -102,6 +106,15 @@ def build_exit_plan(
         "trail_atr": float(trail_atr) if trail_atr is not None else None,
         "be_atr": float(be_atr) if be_atr is not None else None,
         "atr": float(atr) if atr is not None else None,
+        "max_bars": int(max_bars) if max_bars is not None else None,
+        "entry_bar_ts": entry_bar_ts,
+        "bars_held": 0,
+        "lots_open": int(lots),
+        "exit_attempts": 0,
+        "exit_filled_lots": 0,
+        "close_order_filled_lots": 0,
+        "exit_avg_px": None,
+        "last_exit_state": None,
         # 动态字段（EVX 盘中更新）
         "peak_px": float(entry_px),
         "be_done": False,
@@ -123,7 +136,7 @@ def to_guard_plan(plan: dict[str, Any]) -> dict[str, Any]:
         "entry_px": float(plan["entry_px"]),
         "init_stop": float(plan["init_stop"]),
         "r_unit": float(plan["r_unit"]),
-        "lots_open": int(plan["lots"]),
+        "lots_open": int(plan.get("lots_open") or plan["lots"]),
         "tp1_px": None,
         "tp1_lots": None,
         "tp2_px": float(plan["tp_px"]),
@@ -164,26 +177,32 @@ def update_evx_stop(plan: dict[str, Any], *, last_price: float) -> dict[str, Any
     return {"peak_px": peak, "be_done": be_done, "cur_stop": stop}
 
 
-def decide_evx(plan: dict[str, Any], *, last_price: float) -> str | None:
-    """EVX 触发判定：最新收盘触及 cur_stop → TRAIL（全手数平仓）。"""
+def decide_evx(plan: dict[str, Any], *, last_price: float,
+               bars_held: int | None = None) -> str | None:
+    """EVX 触发判定：TRAIL 优先，其次按完整 5m 桶数触发 TIME。"""
     if plan.get("exit_mode") != "evx":
         raise ValueError("[fail-loud] decide_evx 仅用于 EVX 计划")
     stop = float(plan.get("cur_stop", plan["init_stop"]))
     d = str(plan["direction"]).upper()
     px = float(last_price)
     hit = (px <= stop) if d == "LONG" else (px >= stop)
-    return "TRAIL" if hit else None
+    if hit:
+        return "TRAIL"
+    cap = plan.get("max_bars")
+    if cap is not None and bars_held is not None and int(bars_held) >= int(cap):
+        return "TIME"
+    return None
 
 
 def decide(plan: dict[str, Any], *, last_price: float, mult: float = 1.0,
-           now: datetime | None = None) -> str | None:
+           now: datetime | None = None, bars_held: int | None = None) -> str | None:
     """返回应触发的离场类型。
 
     * EVX 模式：先 update_evx_stop（调用方负责落库）后用 decide_evx，返回 TRAIL/None；
     * fixed 模式：exit_guard.evaluate，返回 HARD_STOP / TP / None。
     """
     if plan.get("exit_mode") == "evx":
-        return decide_evx(plan, last_price=last_price)
+        return decide_evx(plan, last_price=last_price, bars_held=bars_held)
     from app.execution.exit_guard import evaluate
 
     sigs = evaluate(
@@ -200,11 +219,14 @@ UPSERT_PLAN = text("""
 INSERT INTO five_min_exit_plan
     (signal_id, open_order_id, symbol_continuous, real_symbol, exchange, direction,
      lots, entry_px, init_stop, r_unit, tp_px, account, channel, pool_id, status,
-     exit_mode, trail_atr, be_atr, atr, peak_px, be_done, cur_stop)
+     exit_mode, trail_atr, be_atr, atr, peak_px, be_done, cur_stop,
+     max_bars, entry_bar_ts, bars_held, lots_open, exit_attempts, exit_filled_lots,
+     exit_avg_px, last_exit_state)
 VALUES
     (:signal_id, :open_order_id, :symbol_continuous, :real_symbol, :exchange, :direction,
      :lots, :entry_px, :init_stop, :r_unit, :tp_px, :account, :channel, :pool_id, 'OPEN',
-     :exit_mode, :trail_atr, :be_atr, :atr, :peak_px, :be_done, :cur_stop)
+     :exit_mode, :trail_atr, :be_atr, :atr, :peak_px, :be_done, :cur_stop,
+     :max_bars, :entry_bar_ts, 0, :lots, 0, 0, NULL, NULL)
 ON CONFLICT (signal_id) DO UPDATE SET
     open_order_id = EXCLUDED.open_order_id,
     symbol_continuous = EXCLUDED.symbol_continuous,
@@ -212,6 +234,8 @@ ON CONFLICT (signal_id) DO UPDATE SET
     exchange = EXCLUDED.exchange,
     direction = EXCLUDED.direction,
     lots = EXCLUDED.lots,
+    -- 开仓累计成交增长时同步重算剩余手数；已离场部分不能被后续开仓回报抹掉。
+    lots_open = EXCLUDED.lots - five_min_exit_plan.exit_filled_lots,
     entry_px = EXCLUDED.entry_px,
     init_stop = EXCLUDED.init_stop,
     r_unit = EXCLUDED.r_unit,
@@ -223,6 +247,8 @@ ON CONFLICT (signal_id) DO UPDATE SET
     trail_atr = EXCLUDED.trail_atr,
     be_atr = EXCLUDED.be_atr,
     atr = EXCLUDED.atr,
+    max_bars = EXCLUDED.max_bars,
+    entry_bar_ts = COALESCE(five_min_exit_plan.entry_bar_ts, EXCLUDED.entry_bar_ts),
     -- 同一成交基准重复回放不得重置已推进的 EVX 状态；仅成交价/止损距变化时重建。
     peak_px = CASE
         WHEN abs(five_min_exit_plan.entry_px - EXCLUDED.entry_px) <= 0.000001
@@ -238,6 +264,7 @@ ON CONFLICT (signal_id) DO UPDATE SET
         THEN five_min_exit_plan.cur_stop ELSE EXCLUDED.cur_stop END,
     updated_at = now()
 WHERE five_min_exit_plan.status = 'OPEN'
+  AND EXCLUDED.lots > five_min_exit_plan.exit_filled_lots
 RETURNING id
 """)
 
@@ -257,6 +284,8 @@ def persist_plan(session: Session, plan: dict[str, Any]) -> int | None:
         "atr": plan.get("atr"), "peak_px": plan.get("peak_px"),
         "be_done": bool(plan.get("be_done", False)),
         "cur_stop": plan.get("cur_stop", plan["init_stop"]),
+        "max_bars": plan.get("max_bars"),
+        "entry_bar_ts": plan.get("entry_bar_ts"),
     }).first()
     return int(row[0]) if row else None
 
@@ -278,7 +307,8 @@ def persist_evx_stop(session: Session, plan_id: int, fields: dict[str, Any]) -> 
 
 def open_plans(session: Session) -> list[dict[str, Any]]:
     rows = session.execute(text(
-        "SELECT * FROM five_min_exit_plan WHERE status='OPEN' ORDER BY id")).mappings().all()
+        "SELECT * FROM five_min_exit_plan WHERE status IN ('OPEN','EXIT_PENDING') ORDER BY id"
+    )).mappings().all()
     return [dict(r) for r in rows]
 
 
@@ -291,10 +321,11 @@ def count_open_plans(session: Session, pool_id: str | None = None) -> int:
     if pool_id:
         n = session.execute(text(
             "SELECT count(*) FROM five_min_exit_plan "
-            "WHERE status='OPEN' AND pool_id=:p"), {"p": pool_id}).scalar()
+            "WHERE status IN ('OPEN','EXIT_PENDING') AND pool_id=:p"), {"p": pool_id}).scalar()
     else:
         n = session.execute(text(
-            "SELECT count(*) FROM five_min_exit_plan WHERE status='OPEN'")).scalar()
+            "SELECT count(*) FROM five_min_exit_plan WHERE status IN ('OPEN','EXIT_PENDING')"
+        )).scalar()
     return int(n or 0)
 
 
@@ -309,12 +340,101 @@ def record_action(session: Session, plan_id: int, kind: str, lots: int,
          "oid": order_id, "st": str(state), "note": note})
 
 
+def persist_eval(session: Session, plan_id: int, *, bars_held: int,
+                 bar_ts: datetime) -> None:
+    """同一完整桶只推进一次 TIME 计数；缺桶不提前计时。"""
+    session.execute(text(
+        "UPDATE five_min_exit_plan SET bars_held=:n, last_eval_bar_ts=:ts, updated_at=now() "
+        "WHERE id=:i AND status='OPEN' "
+        "AND (last_eval_bar_ts IS NULL OR last_eval_bar_ts < :ts)"),
+        {"i": plan_id, "n": int(bars_held), "ts": bar_ts})
+
+
+def mark_exit_pending(session: Session, plan_id: int, *, order_id: int | None,
+                      attempt: int, state: str) -> None:
+    session.execute(text(
+        "UPDATE five_min_exit_plan SET status='EXIT_PENDING', close_order_id=:oid, "
+        "exit_attempts=:a, close_order_filled_lots=0, last_exit_state=:st, updated_at=now() "
+        "WHERE id=:i AND status='OPEN'"),
+        {"i": plan_id, "oid": order_id, "a": int(attempt), "st": state})
+
+
+def apply_close_order_state(session: Session, plan: dict[str, Any], *, order_id: int,
+                            kind: str) -> dict[str, Any]:
+    """按 CLOSE 订单最新累计成交快照推进计划；ACK 本身绝不关计划。"""
+    from app.execution import persistence
+
+    order = persistence.get_order(order_id, session=session)
+    if order is None:
+        raise ValueError(f"[fail-loud] CLOSE 订单不存在 id={order_id}")
+    summary = persistence.get_fill_summary(order_id, session=session)
+    filled = int(summary["filled_lots"])
+    remaining = int(plan.get("lots_open") or plan["lots"])
+    same_order = int(plan.get("close_order_id") or 0) == int(order_id)
+    already = int(plan.get("close_order_filled_lots") or 0) if same_order else 0
+    if filled < already:
+        raise ValueError(
+            f"[fail-loud] CLOSE 累计成交回退：上次 {already}，本次 {filled} plan={plan['id']}")
+    # 同一订单的累计快照只应用增量；重复轮询不得再次扣减 lots_open。
+    delta = filled - already
+    if delta > remaining:
+        raise ValueError(
+            f"[fail-loud] CLOSE 新增成交 {delta} 超过剩余 {remaining} plan={plan['id']}")
+    remain = remaining - delta
+    base = {
+        "close_order_id": order_id, "exit_attempts": int(plan.get("exit_attempts") or 0),
+        "close_order_filled_lots": filled,
+        "exit_filled_lots": int(plan.get("exit_filled_lots") or 0) + delta,
+        "exit_avg_px": summary["avg_fill_price"], "last_exit_state": order["status"],
+        "updated_at": "now()",
+    }
+    if remain == 0:
+        session.execute(text(
+            "UPDATE five_min_exit_plan SET status='CLOSED', close_kind=:k, lots_open=0, "
+            "close_order_id=:close_order_id, exit_attempts=:exit_attempts, "
+            "close_order_filled_lots=:close_order_filled_lots, "
+            "exit_filled_lots=:exit_filled_lots, exit_avg_px=:exit_avg_px, "
+            "last_exit_state=:last_exit_state, closed_at=now(), updated_at=now() "
+            "WHERE id=:i AND status IN ('OPEN','EXIT_PENDING')"),
+            {"i": plan["id"], "k": kind, **base})
+        return {"state": "CLOSED", "filled_lots": filled,
+                "new_filled_lots": delta, "avg_px": summary["avg_fill_price"], "remaining_lots": 0}
+    if remain > 0 and order["status"] in ("FILLED", "CLOSED"):
+        raise ValueError(
+            f"[fail-loud] 终态 {order['status']} 成交未覆盖剩余手数 {remain} plan={plan['id']}，等待对账")
+    # 部分成交且订单仍未终态：保持 EXIT_PENDING，等同一订单剩余成交，绝不并发重下。
+    if order["status"] not in ("REJECTED", "CANCELED"):
+        session.execute(text(
+            "UPDATE five_min_exit_plan SET status='EXIT_PENDING', lots_open=:remain, "
+            "close_order_id=:close_order_id, exit_attempts=:exit_attempts, "
+            "close_order_filled_lots=:close_order_filled_lots, "
+            "exit_filled_lots=:exit_filled_lots, exit_avg_px=:exit_avg_px, "
+            "last_exit_state=:last_exit_state, updated_at=now() "
+            "WHERE id=:i AND status IN ('OPEN','EXIT_PENDING')"),
+            {"i": plan["id"], "remain": remain, **base})
+        return {"state": "EXIT_PENDING", "filled_lots": filled,
+                "new_filled_lots": delta, "avg_px": summary["avg_fill_price"], "remaining_lots": remain}
+    if remain > 0:
+        session.execute(text(
+            "UPDATE five_min_exit_plan SET status='OPEN', lots_open=:remain, "
+            "close_order_id=:close_order_id, exit_attempts=:exit_attempts, "
+            "close_order_filled_lots=:close_order_filled_lots, "
+            "exit_filled_lots=:exit_filled_lots, exit_avg_px=:exit_avg_px, "
+            "last_exit_state=:last_exit_state, updated_at=now() "
+            "WHERE id=:i AND status IN ('OPEN','EXIT_PENDING')"),
+            {"i": plan["id"], "remain": remain, **base})
+        return {"state": "OPEN", "filled_lots": filled,
+                "new_filled_lots": delta, "avg_px": summary["avg_fill_price"], "remaining_lots": remain}
+    raise ValueError(f"[fail-loud] FILLED 订单未覆盖剩余手数 plan={plan['id']}")
+
+
 def close_plan(session: Session, plan_id: int, kind: str, close_order_id: int | None,
                ) -> None:
+    """仅用于已确认无成交的人工取消/旧测试兼容；正常离场必须走成交状态机。"""
     session.execute(text(
         "UPDATE five_min_exit_plan SET status='CLOSED', close_order_id=:oid, "
-        "close_kind=:k, closed_at=now(), updated_at=now() "
-        "WHERE id=:i AND status='OPEN'"),
+        "close_kind=:k, lots_open=0, closed_at=now(), updated_at=now() "
+        "WHERE id=:i AND status IN ('OPEN','EXIT_PENDING')"),
         {"i": plan_id, "k": kind, "oid": close_order_id})
 
 

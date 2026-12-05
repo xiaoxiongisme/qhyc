@@ -79,6 +79,8 @@ class V5XBacktestParams:
     # 不利跳空拒绝阈值（ATR 倍数）。0 = 关闭（与 close 老基线对拍时用）。
     max_adverse_gap_atr: float = DEFAULT_GAP_ATR
     overrides: dict[str, Any] = field(default_factory=dict)
+    # CL-20261206-05：legacy_start 复现旧基线；historical_legs 按成交日/真实合约逐腿重建。
+    cost_mode: str = "legacy_start"  # legacy_start | historical_legs
     # —— 三道「上下文门」的开关（对应 V5X 的 ctx.hvol / ctx.blocked / ctx.regime）——
     # 默认全开 = 逐位复现 V5X.3。消融时关掉即可，不必改引擎。
     # ⚠ 实测（38 池 / 12 年）：hvol 单独打开净利 -819,634（严重有害），
@@ -133,6 +135,8 @@ def run_v5x_backtest(session, symbols: list[str] | None = None,
     if p.fill_mode not in VALID_FILL_MODES:
         raise ValueError(f"未知 fill_mode={p.fill_mode!r}"
                          f"（只支持 {' / '.join(VALID_FILL_MODES)}）")
+    if p.cost_mode not in ("legacy_start", "historical_legs"):
+        raise ValueError(f"未知 cost_mode={p.cost_mode!r}")
     cfg = config_from(p.overrides)
     if symbols is None:
         pool = load_tradable_pool(session)
@@ -184,7 +188,22 @@ def run_v5x_backtest(session, symbols: list[str] | None = None,
             atr_series.append(float(eng.atr.v) if eng.atr.v is not None
                               else float("nan"))
 
-        if p.fill_mode == "close":
+        cost_resolver = None
+        if p.cost_mode == "historical_legs":
+            from app.execution.roll_policy import select_real_contract
+
+            cost_cache: dict[tuple[date, str], Any] = {}
+
+            def cost_resolver(td, _raw_price):
+                td = pd.Timestamp(td).date()
+                key = (td, sym)
+                if key not in cost_cache:
+                    contract, _exchange, _changed, _main = select_real_contract(session, sym, td)
+                    cost_cache[key] = build_cost(sym, td, contract=contract)
+                leg_cost = cost_cache[key]
+                return leg_cost, float(leg_cost.tick) * float(p.fill_slip_ticks)
+
+        if p.fill_mode == "close" and p.cost_mode == "legacy_start":
             tr = eng.trades          # 零回归：历史锚点原样返回
         else:
             tr, st = reprice_orders(
@@ -197,6 +216,7 @@ def run_v5x_backtest(session, symbols: list[str] | None = None,
                 tick=float(cost.tick) * float(p.fill_slip_ticks),
                 gap_lim=float(p.max_adverse_gap_atr),
                 sl_atr=float(cfg.SL_ATR),
+                cost_resolver=cost_resolver,
             )
             for kk, vv in st.items():
                 fill_stats[kk] = fill_stats.get(kk, 0) + int(vv)
@@ -217,7 +237,11 @@ def run_v5x_backtest(session, symbols: list[str] | None = None,
     agg["params"] = describe(cfg)
     agg["overrides"] = dict(p.overrides)
     agg["fill_mode"] = p.fill_mode
+    agg["cost_mode"] = p.cost_mode
     agg["fill_stats"] = fill_stats
+    agg["n_cross_contract_episodes"] = sum(bool(t.get("cross_contract_episode")) for t in all_trades)
+    agg["n_cost_fallback_legs"] = sum(
+        bool(leg.get("fell_back_to_current")) for t in all_trades for leg in t.get("cost_legs", []))
     agg["price_space"] = {
         "src": p.src,
         "signal": "后复权（去换月跳空）" if "ba" in p.src else "原始主连价",

@@ -211,8 +211,10 @@ class TradingCost:
     effective_from: date
     source: str
     note: Optional[str] = None
-    #: 本次取费率的**口径日**（= 传入的 as_of，或降级时的当期）
+    #: 实际命中费率的生效日；回退时指向当期费率行，而不是请求的历史日期。
     fee_as_of: Optional[date] = None
+    #: 调用方请求的费率日期，用于区分“按历史费率”与“回退当前费率”。
+    requested_date: Optional[date] = None
     #: True 表示该 as_of 无历史费率、已按用户裁定退到**当期**费率。
     #: ⚠ 必须可观测 —— 静默降级是本项目最主要的缺陷类型。
     fell_back_to_current: bool = False
@@ -377,7 +379,7 @@ def fee_per_lot(symbol, action, *, contract=None, on_date=None, kind="FUTURE"):
         broker_markup_yuan=(float(r[7] or 0) if (r[6] or "NONE") in ("FIXED", "PCT") else 0.0),
         slip_ticks=float(r[8] or 0), scope_kind=r[0], effective_from=r[9],
         source=r[10], note=r[11],
-        fee_as_of=d, fell_back_to_current=fell_back)
+        fee_as_of=r[9], requested_date=d, fell_back_to_current=fell_back)
     if len(_FEE_CACHE) >= _FEE_CACHE_MAX:
         # 简单的容量上限：费率键空间有限（品种×动作×日期），正常不会触顶；
         # 触顶时整体清空重来，宁可多查也不让内存无界增长。
