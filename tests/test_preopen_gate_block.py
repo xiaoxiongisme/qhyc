@@ -9,7 +9,7 @@
 from __future__ import annotations
 
 from app.api.routers import execution as ex
-from app.core import feature_switch, db
+from app.core import feature_switch
 from app.risk import preopen_gate as pg
 
 
@@ -26,7 +26,7 @@ class _FakeSessionCtx:
 
 def _patch(monkeypatch, *, enabled, verdict):
     monkeypatch.setattr(feature_switch, "is_enabled", lambda key, default=False: enabled)
-    monkeypatch.setattr(db, "session_scope", lambda: _FakeSessionCtx(verdict))
+    monkeypatch.setattr(ex, "session_scope", lambda: _FakeSessionCtx(verdict))
     monkeypatch.setattr(pg, "read_today_verdict", lambda s, account: verdict)
 
 
@@ -82,7 +82,7 @@ def test_read_error_fails_closed(monkeypatch):
         raise RuntimeError("db down")
         yield  # pragma: no cover
 
-    monkeypatch.setattr(db, "session_scope", _boom)
+    monkeypatch.setattr(ex, "session_scope", _boom)
     r = ex._preopen_gate_block("acct", "OPEN")
     assert r["state"] == "PREOPEN_GATE_BLOCKED"
     assert "读取失败" in r["reason"]
