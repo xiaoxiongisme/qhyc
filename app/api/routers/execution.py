@@ -115,6 +115,7 @@ class SubmitOrderReq(BaseModel):
     # CL-20261205-05：仅 sim broker 消费的成交假设；真实网关忽略。
     sim_slip_ticks: float = Field(0.0, ge=0, description="SIM MARKET 单不利滑点 tick 数")
     sim_tick_size: Optional[float] = Field(None, gt=0, description="SIM 滑点计算使用的合约 tick")
+    sim_fee_per_side: float = Field(0.0, ge=0, description="SIM 单边估算手续费（元/手）")
 
 
 def build_order_dict(req: SubmitOrderReq, account: str | None,
@@ -136,6 +137,7 @@ def build_order_dict(req: SubmitOrderReq, account: str | None,
         "notional": (req.price * req.lots * req.multiplier) if req.multiplier else None,
         "sim_slip_ticks": req.sim_slip_ticks,
         "sim_tick_size": req.sim_tick_size,
+        "sim_fee_per_side": req.sim_fee_per_side,
         "channel": channel,
         "account": account,
         "idempotency_key": key,

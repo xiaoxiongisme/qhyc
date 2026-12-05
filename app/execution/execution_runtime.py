@@ -17,7 +17,7 @@ from typing import Any
 
 from app.core.logging import logger
 from app.execution import persistence
-from app.execution.broker import get_broker
+from app.execution.broker import SIM_MODES, broker_mode, get_broker
 
 #: 启动恢复时需回查的未终态
 POLL_STATES = ("NEW", "SENT", "PARTIAL")
@@ -79,12 +79,25 @@ def _record_broker_fill(order: dict[str, Any], resp: dict[str, Any]) -> int:
             f"[fail-loud] 成交回执字段不完整/非法：filled_lots={lots_raw!r}, "
             f"avg_fill_price={px_raw!r}（拒绝按 0 兜底）")
 
+    fee_raw = resp.get("fee")
+    try:
+        fee = Decimal(str(fee_raw)) if fee_raw is not None else None
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"[fail-loud] 成交回执 fee 非法：{fee_raw!r}") from exc
+    if fee is not None and fee < 0:
+        raise ValueError("[fail-loud] 成交回执 fee 不能为负")
+    fee_source = str(resp.get("fee_source") or ("actual" if fee is not None else "unknown")).lower()
+    if fee_source not in ("actual", "estimated", "unknown"):
+        raise ValueError(f"[fail-loud] 成交回执 fee_source 非法：{fee_source!r}")
+
     persistence.save_fill(
         int(order["id"]),
         broker_fill_id=_broker_fill_id(str(broker_id), lots, px),
         fill_ts=datetime.now(timezone.utc),
         fill_price=px,
         fill_lots=lots,
+        fee=fee,
+        fee_source=fee_source,
     )
     return lots
 
@@ -122,6 +135,7 @@ def submit_order(order_id: int, payload: dict[str, Any] | None = None) -> dict[s
         # CL-20261205-05：SIM MARKET 滑点假设随订单贯穿；真实网关忽略。
         "sim_slip_ticks": order.get("sim_slip_ticks", 0.0),
         "sim_tick_size": order.get("sim_tick_size"),
+        "sim_fee_per_side": order.get("sim_fee_per_side", 0.0),
     }
     resp = get_broker().submit(body)
     state = resp["state"]
@@ -197,10 +211,26 @@ def reconcile_order(order_id: int) -> dict[str, Any]:
             "fill_lots_saved": fill_lots_saved}
 
 
+def recover_on_startup(*, role: str) -> int:
+    """按进程角色执行启动恢复，避免跨进程查询错误的仿真订单簿。
+
+    生产由 ``qhyc-scheduler`` 持有 SIM 进程内订单簿，因此 API 进程在 SIM 模式下
+    不得回查（会查不到而把已成交单误判为 ERROR）。真实 HTTP 网关无此进程状态，
+    API 与 scheduler 均可安全回查。NEW 且无 broker_order_id 代表从未提交，保持
+    原状，交由桥接认领或正常提交。
+    """
+    mode = broker_mode().strip().lower()
+    if str(role).lower() == "api" and mode in SIM_MODES:
+        logger.info("[exec] API 启动恢复跳过：SIM 订单簿由 scheduler 进程持有")
+        return 0
+    return recover_on_boot()
+
+
 def recover_on_boot() -> int:
     """进程启动时回查所有未终态订单，补齐状态。返回处理条数。
 
     无 broker_order_id 的 SENT/PARTIAL 判 ERROR 并留痕（需人工核对），**绝不静默重下**。
+    NEW 且无 broker_order_id 是尚未提交的订单，不在此函数中臆造终态。
     """
     rows = persistence.list_open_orders(POLL_STATES)
     n = 0

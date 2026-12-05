@@ -1,0 +1,87 @@
+# -*- coding: utf-8 -*-
+"""CL-20261205-07：费用来源、SIM 估算与订单汇总闭环。"""
+from __future__ import annotations
+
+from datetime import date, datetime, timezone
+
+import pytest
+
+from app.api.routers.execution import SubmitOrderReq, build_order_dict
+from app.execution import persistence, sim_broker
+
+
+def _req():
+    return SubmitOrderReq(
+        real_symbol="FG2701", exchange="CZCE", action="OPEN", direction="BUY",
+        price=1200.0, lots=2, price_type="MARKET", sim_fee_per_side=3.5,
+    )
+
+
+def test_sim_fee_is_estimated_not_actual():
+    sim_broker.reset()
+    res = sim_broker.submit({
+        "real_symbol": "FG2701", "direction": "BUY", "action": "OPEN",
+        "price": 1200.0, "lots": 2, "price_type": "LIMIT",
+        "sim_fee_per_side": 3.5,
+    })
+    assert res["fee"] == 7.0
+    assert res["fee_source"] == "estimated"
+
+
+def test_order_request_carries_fee_assumption():
+    d = build_order_dict(_req(), "SIM", "sim", "COST-1")
+    assert d["sim_fee_per_side"] == 3.5
+
+
+def test_save_fill_rejects_invalid_fee_source():
+    with pytest.raises(ValueError, match="fee_source"):
+        persistence.save_fill(
+            1, broker_fill_id="X", fill_ts=datetime.now(timezone.utc),
+            fill_price=1.0, fill_lots=1, fee_source="guessed",
+        )
+
+
+def test_bridge_fee_defaults_to_actual_when_amount_supplied():
+    from app.api.routers.execution_bridge import ReportReq, _report_fee_source
+
+    req = ReportReq(order_id=1, status="FILLED", filled_lots=1, avg_price=1200, fee=3.5)
+    assert req.fee == 3.5 and req.fee_source == "unknown"
+    assert _report_fee_source(req) == "actual"
+    assert _report_fee_source(ReportReq(order_id=1, status="FILLED")) == "unknown"
+
+
+@pytest.mark.requires_db
+def test_fill_updates_order_summary_and_actual_overrides_estimated():
+    from sqlalchemy import text
+    from app.core.db import session_scope
+
+    sig = f"TEST-COST-{__import__('uuid').uuid4().hex[:12]}"
+    order = dict(
+        signal_id=sig, symbol_continuous="TEST888", real_symbol="TEST2701",
+        exchange="SHFE", action="OPEN", direction="BUY", price=1200.0,
+        price_space="raw", lots=2, multiplier=10, notional=24000.0,
+        channel="SIM", account="SIM", sim_fee_per_side=3.5,
+    )
+    order["idempotency_key"] = persistence.build_idempotency_key(
+        sig, "TEST2701", "OPEN", date.today())
+    oid = persistence.save_order(order)
+    try:
+        now = datetime.now(timezone.utc)
+        persistence.save_fill(
+            oid, broker_fill_id="COST-SAME", fill_ts=now, fill_price=1200.0,
+            fill_lots=2, fee=7.0, fee_source="estimated",
+        )
+        row = persistence.get_order(oid)
+        assert row["filled_lots"] == 2 and float(row["avg_fill_price"]) == 1200.0
+        assert float(row["fee"]) == 7.0 and row["fee_source"] == "estimated"
+        persistence.save_fill(
+            oid, broker_fill_id="COST-SAME", fill_ts=now, fill_price=1200.0,
+            fill_lots=2, fee=6.8, fee_source="actual",
+        )
+        summary = persistence.get_fill_summary(oid)
+        row = persistence.get_order(oid)
+        assert summary["fee"] == 6.8 and summary["fee_source"] == "actual"
+        assert float(row["fee"]) == 6.8 and row["fee_source"] == "actual"
+    finally:
+        with session_scope() as s:
+            s.execute(text("DELETE FROM execution_order WHERE id=:i"), {"i": oid})

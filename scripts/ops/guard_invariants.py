@@ -9090,6 +9090,26 @@ def _c_5m_bar_grid(c: Ctx) -> tuple[bool, str, str, str]:
         ("" if n == 0 else f"{n} 根非网格标签 → CL-20261121-04 完备性门失效")
 
 
+def _c_5m_freshness_isolated(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261205-08：扫描新鲜度门逐品种隔离，严格门与独立数据守卫仍保留。"""
+    gate = _5m_src("app", "data", "bar5m_gate.py")
+    runner = _5m_src("app", "strategies", "five_min", "runner.py")
+    safe = gate[gate.find("def require_fresh_safe"):gate.find("def load_minute_max")]
+    strict = gate[gate.find("def require_fresh("):gate.find("def require_fresh_safe")]
+    checks = {
+        "safe_no_raise": "raise BarFreshnessError" not in safe,
+        "safe_warns_each": "for row in rows" in safe and "logger.warning" in safe,
+        "safe_returns_ok_only": "return [r.symbol for r in rows if r.ok], rows" in safe,
+        "runner_uses_safe": "require_fresh_safe(" in runner,
+        "strict_gate_kept": "raise BarFreshnessError" in strict,
+        "independent_guard_kept": "def _c_5m_bar_fresh" in (_FIVE_MIN_ROOT / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8"),
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, "5m 扫描新鲜度门逐品种隔离且严格门保留", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
+        ("缺失：" + ",".join(bad) if bad else "")
+
+
 def _c_5m_complete_gate(c: Ctx) -> tuple[bool, str, str, str]:
     """完备性门必须真实接线：判定模块存在、扫描器调用、守卫逐品种（防建了没人读）。"""
     gate = _5m_src("app", "data", "bar5m_gate.py")
@@ -9475,7 +9495,10 @@ def _c_5m_s2_exec_parity(c: Ctx) -> tuple[bool, str, str, str]:
     sched = _5m_src("app", "scheduler.py")
     start = sched.find("def _five_min_s2_scan_job(")
     end = sched.find("def _five_min_exit_job(", start)
-    fn = sched[start:end] if start >= 0 and end > start else ""
+    helper_start = sched.find("def _submit_five_min_sim_order(")
+    helper_end = sched.find("def _five_min_scan_job(", helper_start)
+    helper = sched[helper_start:helper_end] if helper_start >= 0 and helper_end > helper_start else ""
+    fn = (sched[start:end] if start >= 0 and end > start else "") + helper
     api = _5m_src("app", "api", "routers", "execution.py")
     runtime = _5m_src("app", "execution", "execution_runtime.py")
     broker = _5m_src("app", "execution", "sim_broker.py")
@@ -9491,7 +9514,9 @@ def _c_5m_s2_exec_parity(c: Ctx) -> tuple[bool, str, str, str]:
         pass
     checks = {
         "intent_lots": fn.count('lots=int(it["lots"])') >= 2,
-        "no_target_risk_override": "target_risk=" not in fn,
+        "no_target_risk_override": "if s2_caliber:" in helper
+                                   and 'lots=int(it["lots"])' in helper
+                                   and "s2_caliber=True" in fn,
         "next_open_guard": "S2 fill_mode 漂移" in fn and '!= "next_open"' in fn,
         "market_order": 'price_type="MARKET"' in fn,
         "sim_slip_wired": "sim_slip_ticks=" in fn and "sim_tick_size=" in fn,
@@ -9866,7 +9891,7 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
             checks["ast_s2_fn"] = True
             names = {x.id for x in _ast.walk(s2_fn) if isinstance(x, _ast.Name)}
             checks["ast_s2_cfg"] = "S2_PRESET" in names and "S2_SYMBOLS" in names
-            checks["ast_reuse_endpoint"] = "submit_sim_order" in names
+            checks["ast_reuse_endpoint"] = "_submit_five_min_sim_order" in names
             # CL-20261202-06：函数体内白盘门必须先于 scan_once 调用
             _body = _ast.get_source_segment(sched, s2_fn) or ""
             checks["ast_session_gate_before_scan"] = (
@@ -9906,6 +9931,100 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
         ("缺失/漂移：" + ",".join(bad) if bad else "")
 
 
+def _c_review_duplicates_controlled(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261205-09：5m 落单、EVX 状态机与研究指标各自单一真源。"""
+    sched = _5m_src("app", "scheduler.py")
+    engine = _5m_src("app", "strategies", "five_min", "engine.py")
+    metrics = _5m_src("app", "research", "trade_metrics.py")
+    ab = _5m_src("app", "research", "ab_framework.py")
+    fusion = _5m_src("app", "backtest", "fusion_backtest.py")
+    v5x = _5m_src("app", "backtest", "v5x_backtest.py")
+    checks = {
+        "shared_order_helper": "def _submit_five_min_sim_order(" in sched,
+        "single_submit_endpoint": sched[:sched.find("def _five_min_exit_job(")].count("submit_sim_order(req)") == 1,
+        "white_uses_helper": '_submit_five_min_sim_order(\n                it, pool_id="5m-sim"' in sched,
+        "s2_uses_helper": '_submit_five_min_sim_order(\n                it, pool_id="5m-s2-sim"' in sched,
+        "evx_single_state_machine": "update_evx_stop(evx_plan" in engine
+                                     and "decide_evx(evx_plan" in engine
+                                     and "fav = (px - fill_px)" not in engine,
+        "metrics_module": all(f"def {name}" in metrics for name in
+                              ("profit_factor", "win_rate", "max_drawdown", "max_drawdown_pct")),
+        "ab_uses_metrics": "from app.research.trade_metrics import" in ab,
+        "fusion_uses_metrics": "from app.research.trade_metrics import" in fusion,
+        "v5x_uses_metrics": "from app.research.trade_metrics import" in v5x,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, "5m落单/EVX状态机/研究指标单一真源", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
+        ("缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_exec_startup_recovery_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261205-06：启动恢复必须在真实启动链被调用，且 SIM 按进程归属隔离。"""
+    rt = _5m_src("app", "execution", "execution_runtime.py")
+    main = _5m_src("app", "main.py")
+    sched = _5m_src("app", "scheduler.py")
+    checks = {
+        "role_policy": "def recover_on_startup" in rt and "SIM_MODES" in rt,
+        "api_sim_skip": 'str(role).lower() == "api"' in rt,
+        "api_wired": "recover_on_startup(role=settings.env.ROLE or \"api\")" in main,
+        "scheduler_wired": "recover_on_startup(role=settings.env.ROLE or \"scheduler\")" in sched,
+        "api_before_yield": main.find("recover_on_startup(role=") >= 0
+                              and main.find("recover_on_startup(role=") < main.find("    yield"),
+        "scheduler_before_start": sched.find("recover_on_startup(role=") >= 0
+                                   and sched.find("recover_on_startup(role=") < sched.find("        sched.start()"),
+        "no_auto_resubmit": "submit_order(" not in rt[rt.find("def recover_on_boot"):],
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, "启动恢复在 API/scheduler 真实接线且 SIM 不跨进程回查", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
+        ("缺失：" + ",".join(bad) if bad else "")
+
+
+def _c_exec_cost_audit_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261205-07：费用来源可区分，SIM 估算落库，订单汇总跟随最新成交快照。"""
+    ps = _5m_src("app", "execution", "persistence.py")
+    rt = _5m_src("app", "execution", "execution_runtime.py")
+    sim = _5m_src("app", "execution", "sim_broker.py")
+    api = _5m_src("app", "api", "routers", "execution.py")
+    bridge = _5m_src("app", "api", "routers", "execution_bridge.py")
+    sched = _5m_src("app", "scheduler.py")
+    checks = {
+        "fee_source_enum": '"actual", "estimated", "unknown"' in ps,
+        "actual_not_overwritten": "WHEN execution_fill.fee_source = 'actual' THEN execution_fill.fee" in ps,
+        "order_summary_latest": "UPDATE execution_order o" in ps and "max(f2.id)" in ps,
+        "sim_fee_payload": '"sim_fee_per_side": order.get("sim_fee_per_side", 0.0)' in rt,
+        "sim_fee_estimated": 'fee_source = "estimated" if fee is not None else "unknown"' in sim,
+        "api_field": "sim_fee_per_side: float" in api,
+        "bridge_actual": "def _report_fee_source" in bridge and "fee_source=_report_fee_source(req)" in bridge,
+        "scheduler_intent_fee": sched.count('sim_fee_per_side=float(it.get("fee_per_side") or 0.0)') == 1,
+    }
+    try:
+        cols = {r[0] for r in c.rows(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema=current_schema() AND table_name IN ('execution_fill','execution_order')")}
+        checks["db_columns"] = {"fee", "fee_source", "sim_fee_per_side"}.issubset(cols)
+        mismatches = c.rows("""
+            SELECT o.id FROM execution_order o
+            JOIN LATERAL (
+                SELECT fill_lots, fill_price, fee, fee_source FROM execution_fill
+                WHERE order_id=o.id ORDER BY id DESC LIMIT 1
+            ) f ON true
+            WHERE o.filled_lots <> f.fill_lots
+               OR o.avg_fill_price IS DISTINCT FROM f.fill_price
+               OR o.fee IS DISTINCT FROM f.fee
+               OR o.fee_source <> f.fee_source
+            LIMIT 20
+        """)
+        checks["summary_consistent"] = not mismatches
+    except Exception:  # noqa: BLE001
+        checks["db_columns"] = checks["summary_consistent"] = False
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, "费用来源与订单成交汇总闭环", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
+        ("缺失/漂移：" + ",".join(bad) if bad else "")
+
+
 def _c_exec_fill_writeback_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261123-03：成交回报必须在 ACK 与查单**两个入口**都写 execution_fill。
 
@@ -9923,7 +10042,7 @@ def _c_exec_fill_writeback_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "reconcile_entry": "fill_lots_saved = _record_broker_fill(order, resp)" in rt,
         "idempotent_key": "_broker_fill_id(" in rt and "broker_order_id" in rt,
         "save_call": "persistence.save_fill(" in rt,
-        "db_conflict_guard": "ON CONFLICT (order_id, broker_fill_id) DO NOTHING" in ps,
+        "db_conflict_guard": "ON CONFLICT (order_id, broker_fill_id) DO UPDATE" in ps,
         "no_position_write": "position_sync.sync_from_fill(" not in rt
                              and "from app.execution import position_sync" not in rt,
     }
@@ -10569,6 +10688,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-BAR-FRESH", "策略池逐品种 bar_5m 追平已收完桶", "block", _c_5m_bar_fresh),
     ("5M-BAR-GRID", "策略池 bar_5m 标签全在合法网格", "block", _c_5m_bar_grid),
     ("5M-COMPLETE-GATE", "完备性门存在且被扫描器真实调用", "block", _c_5m_complete_gate),
+    ("5M-FRESHNESS-ISOLATED", "扫描新鲜度异常逐品种隔离且严格门保留", "block", _c_5m_freshness_isolated),
     ("5M-EXIT-CALIBER", "离场口径 fixed(1R=3ATR/TP1.5R) + evx(吊灯+保本) 双路互斥（CL-20261129-02）", "block", _c_5m_exit_caliber),
     # CL-20261129-02：S2 口径改成最终策略（W_TREND+EVX+38品种），默认白盘两族不受污染。
     ("5M-S2-CALIBER", "S2口径（W_TREND+EVX+38品种）真接线且默认两族未污染", "block", _c_5m_s2_caliber),
@@ -10595,6 +10715,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-LOGGER-BOUND-WIRED", "logger 调用模块均已绑定 logger", "block", _c_logger_bound),
     # CL-20261124-06：5m 离场执行两环（开仓写计划 + 盘中下 CLOSE）+ 口径/实盘隔离。
     ("5M-EXIT-WIRED", "5m 离场执行两环接线且口径/实盘隔离", "block", _c_5m_exit_wired),
+    # CL-20261205-06：启动恢复必须接在真实启动链，SIM 订单簿归 scheduler 所有。
+    ("EXEC-STARTUP-RECOVERY-WIRED", "启动恢复真实接线且 SIM 按进程归属隔离",
+     "block", _c_exec_startup_recovery_wired),
+    ("EXEC-COST-AUDIT-WIRED", "费用来源可区分且订单汇总跟随最新成交",
+     "block", _c_exec_cost_audit_wired),
     # CL-20261123-03：成交回报写库——ACK/查单双入口 + 幂等 + 无孤儿成交单。
     ("EXEC-FILL-WRITEBACK-WIRED", "成交回报 ACK/查单双入口写库且幂等",
      "block", _c_exec_fill_writeback_wired),
@@ -10962,6 +11087,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261130-01：所有策略研究必须复用同一套四关框架，且只手工触发。
     ("RES-AB-GATES-ENFORCED", "A/B 四关框架已接线且保持手工触发",
      "block", _c_res_ab_gates_enforced),
+    ("RES-DUPLICATE-CALIBER-CONTROLLED", "5m落单/EVX状态机/研究指标单一真源",
+     "block", _c_review_duplicates_controlled),
     # CL-20261110-05：11-09 总行数 -26% 只有 DCE 一个所塌陷，旧新鲜度断言
     # 被「其它三所有数据」掩盖。按交易所各自中位数比，才看得见单所静默断档。
     ("OPS-MPR-EXCHANGE-COVERAGE", "各交易所持仓排名覆盖未塌陷",

@@ -45,6 +45,10 @@ EXPECTED_KEYS = {
     "5M-ORPHAN-PLAN-FREE",
     # CL-20261130-02：UTC dt 归一北京时间 + 夜盘扫描硬门
     "5M-DT-BEIJING-CALIBER",
+    # CL-20261205-04/05：S2 执行口径与 EVX 计划
+    "5M-S2-EXEC-PARITY",
+    # CL-20261205-08：新鲜度异常逐品种隔离
+    "5M-FRESHNESS-ISOLATED",
 }
 
 
@@ -65,7 +69,8 @@ def test_nine_guards_registered_as_block():
 def test_source_wiring_guards_pass():
     c = FakeCtx()
     for fn in (gi._c_5m_complete_gate, gi._c_5m_exit_caliber,
-               gi._c_5m_risk_r, gi._c_5m_limit_order, gi._c_5m_s2_caliber):
+               gi._c_5m_risk_r, gi._c_5m_limit_order, gi._c_5m_s2_caliber,
+               gi._c_5m_freshness_isolated):
         ok, label, obs, detail = fn(c)
         assert ok, f"{label}: {obs} {detail}"
 

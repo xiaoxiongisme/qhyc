@@ -68,14 +68,18 @@ def test_inflight_partial_bucket_is_in_progress_not_signal():
     assert allowed == [] and rows[0].status == "IN_PROGRESS"
 
 
-def test_ahead_two_buckets_is_hard_failure():
-    """领先 >=2 根不是正常在途，仍必须 fail-loud。"""
-    mm = {"FG888": datetime(2026, 11, 21, 14, 30, tzinfo=TZ)}
-    bm = {"FG888": datetime(2026, 11, 21, 14, 40, tzinfo=TZ)}
-    row = evaluate(mm, mm, bm, now=NOW)[0]
+def test_ahead_two_buckets_is_isolated_not_pool_failure():
+    """领先 >=2 根是真异常，但只跳过该品种，不拖垮健康品种。"""
+    mm = {"FG888": datetime(2026, 11, 21, 14, 30, tzinfo=TZ),
+          "EB888": datetime(2026, 11, 21, 14, 37, tzinfo=TZ)}
+    bm = {"FG888": datetime(2026, 11, 21, 14, 40, tzinfo=TZ),
+          "EB888": datetime(2026, 11, 21, 14, 35, tzinfo=TZ)}
+    row = {r.symbol: r for r in evaluate(mm, mm, bm, now=NOW)}["FG888"]
     assert row.status == "AHEAD_UNSAFE" and not row.ok
-    with pytest.raises(BarFreshnessError, match="FG888"):
-        require_fresh_safe(mm, mm, bm, now=NOW, max_age_min=None)
+    allowed, rows = require_fresh_safe(mm, mm, bm, now=NOW, max_age_min=None)
+    assert allowed == ["EB888"]
+    assert {r.symbol: r.status for r in rows} == {
+        "FG888": "AHEAD_UNSAFE", "EB888": "OK"}
 
 
 def test_in_progress_skipped_while_other_symbol_trades():
@@ -99,6 +103,16 @@ def test_missing_bar_and_stale_minute_are_rejected():
     old = {"FG888": datetime(2026, 11, 18, 10, 0, tzinfo=TZ)}
     assert evaluate(old, old, {"FG888": datetime(2026, 11, 18, 9, 55, tzinfo=TZ)},
                     now=NOW)[0].status == "STALE"
+
+
+def test_stale_symbol_is_isolated_while_fresh_symbol_trades():
+    old = datetime(2026, 11, 18, 10, 0, tzinfo=TZ)
+    mm = {"FG888": old, "EB888": datetime(2026, 11, 21, 14, 37, tzinfo=TZ)}
+    bm = {"FG888": datetime(2026, 11, 18, 9, 55, tzinfo=TZ),
+          "EB888": datetime(2026, 11, 21, 14, 35, tzinfo=TZ)}
+    allowed, rows = require_fresh_safe(mm, mm, bm, now=NOW, max_age_min=90)
+    assert allowed == ["EB888"]
+    assert {r.symbol: r.status for r in rows} == {"FG888": "STALE", "EB888": "OK"}
 
 
 def test_naive_aware_mix_does_not_crash():

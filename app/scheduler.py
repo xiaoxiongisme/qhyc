@@ -1560,6 +1560,71 @@ def _fusion_scan_job() -> None:
         logger.exception(f"[scheduler] fusion scan failed: {e}")
 
 
+def _submit_five_min_sim_order(
+    it: dict, *, pool_id: str, signal_prefix: str, s2_caliber: bool,
+) -> tuple[object, dict, int, float | None]:
+    """5m 白盘/S2 共用的反解与 SIM 落单编排（CL-20261205-09）。
+
+    只允许策略口径在这里分叉：S2 使用意图手数 + MARKET + 1tick 滑点；旧白盘
+    保留 LIMIT 与执行层反解手数。幂等、反解、提交端点、成交汇总只有一份实现。
+    """
+    from datetime import date
+
+    from app.api.routers.execution import SubmitOrderReq, submit_sim_order
+    from app.execution.schemas import ReverseRequest
+    from app.execution.service import resolve_signal_to_order
+
+    sym = it["symbol_continuous"]
+    side = int(it["signal"]["side"])
+    direction = "LONG" if side > 0 else "SHORT"
+    if s2_caliber:
+        if str(it.get("fill_mode", "next_open")) != "next_open":
+            raise RuntimeError(f"[fail-loud] S2 fill_mode 漂移：{it.get('fill_mode')!r}")
+        rev = ReverseRequest(
+            symbol=sym, trade_date=date.today(), direction=direction,
+            entry_px=float(it["entry_px"]), lots=int(it["lots"]), price_space="raw",
+        )
+    else:
+        rev = ReverseRequest(
+            symbol=sym, trade_date=date.today(), direction=direction,
+            entry_px=float(it["entry_px"]), atr=float(it["atr"]),
+            target_risk=float(it["risk_r"]), price_space="raw",
+        )
+    with session_scope() as s2:
+        order = resolve_signal_to_order(s2, rev)
+    if order.blocking_reasons or not order.real_symbol:
+        return order, {}, 0, None
+
+    req = SubmitOrderReq(
+        real_symbol=order.real_symbol,
+        exchange=order.exchange or "",
+        action="OPEN",
+        direction="BUY" if side > 0 else "SELL",
+        price=float(order.price or it["entry_px"]),
+        price_type="MARKET" if s2_caliber else "LIMIT",
+        price_space="raw",
+        lots=int(it["lots"]) if s2_caliber else int(order.lots or it["lots"]),
+        sim_slip_ticks=float(it.get("slip_ticks", 1.0)) if s2_caliber else 0.0,
+        sim_tick_size=float(it["tick"]) if s2_caliber else None,
+        sim_fee_per_side=float(it.get("fee_per_side") or 0.0),
+        symbol_continuous=sym,
+        signal_id=f"{signal_prefix}{sym}:{it['signal']['dt']}",
+        pool_id=pool_id,
+        channel="SIM",
+    )
+    res = submit_sim_order(req)
+    filled_lots = int(res.get("filled_lots") or 0)
+    fill_px = float(res["avg_fill_price"]) if res.get("avg_fill_price") is not None else None
+    if res.get("order_id") and (
+            res.get("state") in ("DUPLICATE_BLOCKED", "SKIPPED")
+            or filled_lots <= 0 or fill_px is None):
+        import app.execution.persistence as exec_persistence
+        summary = exec_persistence.get_fill_summary(int(res["order_id"]))
+        filled_lots = int(summary["filled_lots"])
+        fill_px = summary["avg_fill_price"]
+    return order, res, filled_lots, fill_px
+
+
 def _five_min_scan_job() -> None:
     """5m 策略模拟盘扫描（CL-20261123-02）：复用 runner.scan_once 产出意图，
     经 reverse 反解真实合约后落 SIM 单。全程不碰 EXECUTION_ENABLED 与实盘开关。
@@ -1581,13 +1646,8 @@ def _five_min_scan_job() -> None:
         logger.exception("[scheduler] EXECUTION_BROKER 非 sim → 拒绝 5m 模拟盘扫描")
         raise RuntimeError("[fail-loud] 5m 模拟盘 broker 非 sim")
 
-    from datetime import date
-
-    from app.api.routers.execution import SubmitOrderReq, submit_sim_order
-    from app.execution.schemas import ReverseRequest
-    from app.execution.service import resolve_signal_to_order
     from app.ingest.trading_window import is_hourly_collection_allowed
-    from app.strategies.five_min.runner import DEFAULT_SYMBOLS, scan_once, to_order_intent
+    from app.strategies.five_min.runner import DEFAULT_SYMBOLS, scan_once
 
     now = datetime.now(_SH_TZ)
     if not is_hourly_collection_allowed(now):
@@ -1605,36 +1665,12 @@ def _five_min_scan_job() -> None:
             n_ready += 1
             sym = it["symbol_continuous"]
             side = int(it["signal"]["side"])
-            direction = "LONG" if side > 0 else "SHORT"
-            rev = ReverseRequest(
-                symbol=sym, trade_date=date.today(), direction=direction,
-                entry_px=float(it["entry_px"]),
-                atr=float(it["atr"]),
-                target_risk=float(it["risk_r"]),
-                price_space="raw",
-            )
-            # resolve_signal_to_order 需要 Session；每个意图用短事务，避免长事务持锁
-            with session_scope() as s2:
-                order = resolve_signal_to_order(s2, rev)
+            order, res, _filled_lots, _fill_px = _submit_five_min_sim_order(
+                it, pool_id="5m-sim", signal_prefix="5M:", s2_caliber=False)
             if order.blocking_reasons or not order.real_symbol:
                 n_blocked += 1
                 logger.warning(f"[scheduler] 5m sim {sym} 反解阻断：{order.blocking_reasons[:2]}")
                 continue
-            req = SubmitOrderReq(
-                real_symbol=order.real_symbol,
-                exchange=order.exchange or "",
-                action="OPEN",
-                direction="BUY" if side > 0 else "SELL",
-                price=float(order.price or it["entry_px"]),
-                price_type="LIMIT",
-                price_space="raw",
-                lots=int(order.lots or it["lots"]),
-                symbol_continuous=sym,
-                signal_id=f"5M:{sym}:{it['signal']['dt']}",
-                pool_id="5m-sim",
-                channel="SIM",
-            )
-            res = submit_sim_order(req)
             if res.get("state") in ("ACK", "DUPLICATE_BLOCKED", "DRY_RUN"):
                 n_ordered += 1
             else:
@@ -1681,11 +1717,11 @@ def _push_on() -> bool:
 
 
 def _five_min_s2_scan_job() -> None:
-    """5m S2 夜盘动能模拟盘扫描（CL-20261128-02）：与白盘扫描**完全独立**的作业。
+    """5m S2 白盘模拟盘扫描（CL-20261128-02）：独立扫描，共用落单编排。
 
-    与 :func:`_five_min_scan_job` 的差异仅在四处（其余逐字同源）：
+    与 :func:`_five_min_scan_job` 的差异仅在四处：
       * 独立开关 ``five_min_s2_sim_enabled``（默认 off）；
-      * 扫描口径 cfg=S2_PRESET / symbols=S2_SYMBOLS（EB 夜盘动能，CL-20261128-01）；
+      * 扫描口径 cfg=S2_PRESET / symbols=S2_SYMBOLS（W_TREND+EVX，白盘）；
       * pool_id=5m-s2-sim（与白盘 5m-sim 隔离，离场作业按 plan 的 pool 隔离）；
       * 幂等信号前缀 ``5M-S2:``（避免与白盘 EB888 信号撞幂等键）。
 
@@ -1707,11 +1743,6 @@ def _five_min_s2_scan_job() -> None:
         logger.exception("[scheduler] EXECUTION_BROKER 非 sim → 拒绝 5m S2 模拟盘扫描")
         raise RuntimeError("[fail-loud] 5m S2 模拟盘 broker 非 sim")
 
-    from datetime import date
-
-    from app.api.routers.execution import SubmitOrderReq, submit_sim_order
-    from app.execution.schemas import ReverseRequest
-    from app.execution.service import resolve_signal_to_order
     from app.ingest.trading_window import is_hourly_collection_allowed
     from app.strategies.five_min import brief
     from app.strategies.five_min.indicators import S2_PRESET, S2_SYMBOLS
@@ -1745,59 +1776,19 @@ def _five_min_s2_scan_job() -> None:
             n_ready += 1
             sym = it["symbol_continuous"]
             side = int(it["signal"]["side"])
-            direction = "LONG" if side > 0 else "SHORT"
-            # CL-20261205-05：手数必须由策略意图提供，禁止执行层用 1.0*ATR 重算。
-            # 策略/回测唯一公式是 floor(R / (sl_atr*ATR*mult))，S2 sl_atr=1.75。
-            if str(it.get("fill_mode", "next_open")) != "next_open":
-                raise RuntimeError(f"[fail-loud] S2 fill_mode 漂移：{it.get('fill_mode')!r}")
-            rev = ReverseRequest(
-                symbol=sym, trade_date=date.today(), direction=direction,
-                entry_px=float(it["entry_px"]),
-                lots=int(it["lots"]),
-                price_space="raw",
-            )
-            with session_scope() as s2:
-                order = resolve_signal_to_order(s2, rev)
+            order, res, filled_lots, fill_px = _submit_five_min_sim_order(
+                it, pool_id="5m-s2-sim", signal_prefix="5M-S2:", s2_caliber=True)
             if order.blocking_reasons or not order.real_symbol:
                 n_blocked += 1
                 logger.warning(f"[scheduler] 5m S2 sim {sym} 反解阻断：{order.blocking_reasons[:2]}")
                 continue
-            # next_open 在实时无法预知；用信号收盘价作为 next-open proxy，
-            # sim broker 按 MARKET 方向加 1 tick 不利滑点，避免零滑点乐观成交。
-            req = SubmitOrderReq(
-                real_symbol=order.real_symbol,
-                exchange=order.exchange or "",
-                action="OPEN",
-                direction="BUY" if side > 0 else "SELL",
-                price=float(order.price or it["entry_px"]),
-                price_type="MARKET",
-                price_space="raw",
-                lots=int(it["lots"]),
-                sim_slip_ticks=float(it.get("slip_ticks", 1.0)),
-                sim_tick_size=float(it["tick"]),
-                symbol_continuous=sym,
-                signal_id=f"5M-S2:{sym}:{it['signal']['dt']}",
-                pool_id="5m-s2-sim",
-                channel="SIM",
-            )
-            res = submit_sim_order(req)
             state = res.get("state")
             if state in ("ACK", "DUPLICATE_BLOCKED", "DRY_RUN"):
                 n_ordered += 1
             else:
                 n_blocked += 1
-            # CL-20261205-05：离场计划必须使用实际成交手数/均价，不得使用请求值。
-            filled_lots = int(res.get("filled_lots") or 0)
-            fill_px = float(res["avg_fill_price"]) if res.get("avg_fill_price") is not None else None
-            if res.get("order_id") and (
-                    state in ("DUPLICATE_BLOCKED", "SKIPPED")
-                    or filled_lots <= 0 or fill_px is None):
-                import app.execution.persistence as exec_persistence
-                fill_summary = exec_persistence.get_fill_summary(int(res["order_id"]))
-                filled_lots = int(fill_summary["filled_lots"])
-                fill_px = fill_summary["avg_fill_price"]
             logger.info(f"[scheduler] 5m S2 sim order {sym}→{order.real_symbol} "
-                        f"req_lots={req.lots} filled_lots={filled_lots} fill_px={fill_px} "
+                        f"req_lots={it['lots']} filled_lots={filled_lots} fill_px={fill_px} "
                         f"state={state} id={res.get('order_id')}")
             # CL-20261129-16 · 开仓回执（推送是旁路：失败只记日志，不影响已下发的单）
             if filled_lots > 0 and fill_px is not None and _push_on():
@@ -2502,7 +2493,7 @@ def _build_scheduler() -> BlockingScheduler:
     )
     logger.info("[scheduler] registered five_min_scan at :05/:35 (sim only, switch-gated)")
 
-    # 5m S2 夜盘动能模拟盘扫描（CL-20261128-02）：与白盘同节奏 :05/:35，
+    # 5m S2 白盘模拟盘扫描（CL-20261128-02）：每 5 分钟扫描，
     # 内部独立开关 five_min_s2_sim_enabled 控制；默认 off，注册 ≠ 会下单。
     # 与白盘作业完全独立（symbols/cfg/pool_id/信号前缀均不同），互不串仓。
     sched.add_job(
@@ -4416,6 +4407,17 @@ def main() -> None:
             record_config_snapshot(s, role=settings.env.ROLE or "scheduler")
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[scheduler] 启动参数快照写入失败（守卫会报 FAIL）：{exc}")
+
+    # CL-20261205-06：scheduler 是 SIM 进程内订单簿的持有者，必须在任何作业
+    # 开跑前恢复未终态订单；真实网关也在此统一回查。失败必须留痕，不静默跳过。
+    if settings.env.ROLE != "api":
+        try:
+            from app.execution.execution_runtime import recover_on_startup
+
+            recovered = recover_on_startup(role=settings.env.ROLE or "scheduler")
+            logger.info(f"[scheduler] execution startup recovery processed={recovered}")
+        except Exception as exc:  # noqa: BLE001
+            logger.exception(f"[scheduler] 启动订单恢复失败（未重下，需人工核对）：{exc}")
 
     def _shutdown(*_):
         logger.info("[scheduler] shutdown signal received")

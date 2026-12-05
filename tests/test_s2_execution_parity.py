@@ -44,18 +44,19 @@ def test_s2_preset_declares_live_like_fill_assumptions():
 
 
 def test_s2_job_uses_intent_lots_and_market_slippage():
-    src = _scheduler_fn("_five_min_s2_scan_job")
+    src = _scheduler_fn("_submit_five_min_sim_order")
     assert src.count('lots=int(it["lots"])') >= 2
-    assert "target_risk=" not in src
-    assert 'price_type="MARKET"' in src
-    assert "sim_slip_ticks=float(it.get(\"slip_ticks\", 1.0))" in src
-    assert "sim_tick_size=float(it[\"tick\"])" in src
+    assert 'price_type="MARKET" if s2_caliber else "LIMIT"' in src
+    assert "sim_slip_ticks=float(it.get(\"slip_ticks\", 1.0)) if s2_caliber else 0.0" in src
+    assert "sim_tick_size=float(it[\"tick\"]) if s2_caliber else None" in src
+    assert "s2_caliber=True" in _scheduler_fn("_five_min_s2_scan_job")
 
 
 def test_s2_plan_uses_actual_fill_not_request():
     src = _scheduler_fn("_five_min_s2_scan_job")
-    assert "filled_lots = int(res.get(\"filled_lots\")" in src
-    assert "get_fill_summary" in src
+    helper = _scheduler_fn("_submit_five_min_sim_order")
+    assert "filled_lots = int(res.get(\"filled_lots\")" in helper
+    assert "get_fill_summary" in helper
     assert "entry_px=float(fill_px)" in src
     assert "lots=filled_lots" in src
     assert "init_stop = float(fill_px) - side * r_unit" in src
@@ -212,6 +213,8 @@ def test_fill_summary_uses_latest_cumulative_snapshot():
     persistence.save_fill(oid, broker_fill_id="SNAP-2", fill_ts=datetime.now(timezone.utc),
                           fill_price=1203.0, fill_lots=2)
     summary = persistence.get_fill_summary(oid)
-    assert summary == {"filled_lots": 2, "avg_fill_price": 1203.0}
+    assert summary["filled_lots"] == 2
+    assert summary["avg_fill_price"] == 1203.0
+    assert summary["fee"] is None and summary["fee_source"] == "unknown"
     with session_scope() as s:
         s.execute(text("DELETE FROM execution_order WHERE id=:i"), {"i": oid})

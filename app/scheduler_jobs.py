@@ -114,7 +114,7 @@ def build_job_registry() -> list[JobSpec]:
         # CL-20261123-02：5m 模拟盘扫描。开关 five_min_sim_scan_enabled 默认 off；
         # 作业常驻注册表但整轮 return，不写 task_run，留痕靠 execution_order。
         JobSpec("five_min_scan", "five_min_scan", "sim", _GAP_DAILY, True, False),
-        # CL-20261128-02：5m S2 夜盘动能扫描。开关 five_min_s2_sim_enabled 默认 off；
+        # CL-20261128-02：5m S2 白盘扫描。开关 five_min_s2_sim_enabled 默认 off；
         # 与白盘扫描完全独立（cfg=S2_PRESET/symbols=S2_SYMBOLS/pool=5m-s2-sim）。
         JobSpec("five_min_s2_scan", "five_min_s2_scan", "sim", _GAP_DAILY, True, False),
         # CL-20261124-06：5m 离场扫描，开关默认 off，注册 ≠ 会平仓。

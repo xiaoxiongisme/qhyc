@@ -47,8 +47,14 @@ async def lifespan(app: FastAPI):
             record_config_snapshot(s, role=settings.env.ROLE or "api")
         with session_scope() as s:
             sync_symbols(s)
+        # CL-20261205-06：启动恢复必须真实接线。SIM 订单簿由 scheduler 持有，
+        # API 角色会按策略跳过；真实网关则在 API 启动时回查未终态订单。
+        from app.execution.execution_runtime import recover_on_startup
+
+        recovered = recover_on_startup(role=settings.env.ROLE or "api")
+        logger.info(f"[main] execution startup recovery processed={recovered}")
     except Exception as e:
-        logger.error(f"[main] DB connection failed: {e}")
+        logger.error(f"[main] startup initialization failed: {e}")
     # ★ 2026-11-06 接线：网关模式 fail-loud（此前 log_mode_once 无任何调用方
     #   → 启动时不打印网关模式，"误把仿真当实盘"无从发现）。
     try:
