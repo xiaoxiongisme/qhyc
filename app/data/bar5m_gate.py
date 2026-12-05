@@ -27,6 +27,8 @@ from typing import Any, Iterable, Mapping
 
 from sqlalchemy import text
 
+from app.core.logging import logger
+
 FIVE_MIN = timedelta(minutes=5)
 DEFAULT_MAX_AGE_MIN = 90
 _LOOKBACK_DAYS = 3
@@ -185,20 +187,19 @@ def require_fresh_safe(
     now: datetime | None = None,
     max_age_min: int | None = DEFAULT_MAX_AGE_MIN,
 ) -> tuple[list[str], list[SymbolFreshness]]:
-    """扫描器专用：返回 ``(可出信号品种, 全判定)``。
+    """扫描器专用：逐品种隔离，返回 ``(可出信号品种, 全判定)``。
 
-    CL-20261124-02：合成器为 V5X 及时性写「在途桶」（bar 恰领先一格），
-    交易时段扫描必然撞上。这类品种只跳过、不 fail-loud；真异常
-    （LAGGING / NO_BAR / STALE / 领先>=2 根）仍抛 :class:`BarFreshnessError`。
-    保留 ``require_fresh`` 原样供严格口径调用方使用。
+    CL-20261205-08：任一品种的 STALE/LAGGING/NO_BAR/AHEAD_UNSAFE 只跳过该品种，
+    不再抛错拖垮整池；每个被跳过品种都写 warning，保留可观测性。严格
+    :func:`require_fresh` 语义不变，数据守卫仍独立报告异常，避免掩盖数据故障。
     """
     rows = evaluate(symbols, minute_max, bar_max, now, max_age_min)
-    hard_bad = [r for r in rows if not r.ok and r.status != "IN_PROGRESS"]
-    if hard_bad:
-        detail = ", ".join(
-            f"{r.symbol}:{r.status}(bar={r.bar_max},expected={r.expected})"
-            for r in hard_bad)
-        raise BarFreshnessError(f"[5M-P0A] bar_5m 逐品种门未通过：{detail}")
+    for row in rows:
+        if not row.ok:
+            logger.warning(
+                "[5M-P0A] 品种 %s 新鲜度门未通过：%s(bar=%s,expected=%s) → 仅跳过该品种",
+                row.symbol, row.status, row.bar_max, row.expected,
+            )
     return [r.symbol for r in rows if r.ok], rows
 
 

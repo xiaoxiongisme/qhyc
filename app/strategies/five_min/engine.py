@@ -181,25 +181,26 @@ def run_replay(
                                     be_atr=be_atr or None)
                     k, exit_i, exit_px, reason = fill_i + 1, None, None, None
                     if exit_mode == "evx":
-                        # CL-20261129-02 · EVX 因果重放（与 prod_combo_research._exit 同源）：
-                        # 每根收盘更新峰值→吊灯止损，浮盈达 be_atr 后保本；收盘价判定触发。
-                        init_stop = fill_px - sig.side * sl * a
-                        stop = init_stop
-                        peak = fill_px
-                        be_done = False
+                        # CL-20261205-09：EVX 状态机只保留一份，回测与实盘计划共用
+                        # exit_executor 的纯函数，避免保本/吊灯公式长期漂移。
+                        from app.strategies.five_min.exit_executor import (
+                            decide_evx, update_evx_stop,
+                        )
+
+                        evx_plan = {
+                            "exit_mode": "evx",
+                            "direction": "LONG" if sig.side > 0 else "SHORT",
+                            "entry_px": fill_px,
+                            "init_stop": fill_px - sig.side * sl * a,
+                            "atr": a, "trail_atr": trail_atr, "be_atr": be_atr,
+                            "peak_px": fill_px, "be_done": False,
+                            "cur_stop": fill_px - sig.side * sl * a,
+                        }
                         while k < n:
                             px = float(c[k])
-                            fav = (px - fill_px) if sig.side > 0 else (fill_px - px)
-                            if fav >= be_atr * a:
-                                be_done = True
-                            peak = max(peak, px) if sig.side > 0 else min(peak, px)
-                            trail = (peak - trail_atr * a) if sig.side > 0 else (peak + trail_atr * a)
-                            stop = max(init_stop, trail) if sig.side > 0 else min(init_stop, trail)
-                            if be_done:
-                                stop = max(stop, fill_px) if sig.side > 0 else min(stop, fill_px)
-                            hit = (px <= stop) if sig.side > 0 else (px >= stop)
-                            if hit:
-                                exit_i, exit_px, reason = k, stop, "TRAIL"
+                            evx_plan.update(update_evx_stop(evx_plan, last_price=px))
+                            if decide_evx(evx_plan, last_price=px):
+                                exit_i, exit_px, reason = k, float(evx_plan["cur_stop"]), "TRAIL"
                                 break
                             if cap_bars is not None and (k - fill_i + 1 >= cap_bars):
                                 exit_i, exit_px, reason = k, px, "TIME"

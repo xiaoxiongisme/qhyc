@@ -41,9 +41,11 @@ def test_s2_job_passes_exact_s2_caliber():
 
 def test_s2_job_reuses_sim_endpoint_and_isolates_id():
     src = _fn_src("_five_min_s2_scan_job")
-    assert "submit_sim_order(req)" in src          # 同一落单端点，非另起逻辑
-    assert "signal_id=f\"5M-S2:" in src            # 与白盘 5M: 前缀隔离
-    assert "channel=\"SIM\"" in src
+    helper = _fn_src("_submit_five_min_sim_order")
+    assert "_submit_five_min_sim_order(" in src    # 共用落单编排，非另起逻辑
+    assert "submit_sim_order(req)" in helper
+    assert 'signal_prefix="5M-S2:"' in src         # 与白盘 5M: 前缀隔离
+    assert "channel=\"SIM\"" in helper
     assert "build_exit_plan(" in src               # 写离场计划（P3 闭环）
 
 

@@ -50,6 +50,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from app.research.trade_metrics import max_drawdown, profit_factor, win_rate
+
 REQUIRED_GATES: tuple[str, ...] = (
     "full_pool", "concentration", "parameter_sensitivity", "yearly",
 )
@@ -121,17 +123,21 @@ def summarize_trades(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     tl = list(trades)
     if not tl:
         return {"n": 0}
-    net = sum(float(t["net"]) for t in tl)
+    pnl = [float(t["net"]) for t in tl]
+    net = sum(pnl)
     wins = [t for t in tl if float(t["net"]) > 0]
     losses = [t for t in tl if float(t["net"]) <= 0]
     pos = sum(float(t["net"]) for t in wins)
     neg = -sum(float(t["net"]) for t in losses)
 
-    eq = peak = dd = 0.0
+    eq = 0.0
+    equity: list[float] = []
     for t in sorted(tl, key=lambda x: str(x.get("xdt"))):
         eq += float(t["net"])
-        peak = max(peak, eq)
-        dd = max(dd, peak - eq)
+        equity.append(eq)
+    dd = max_drawdown(equity)
+    pf = profit_factor(pnl)
+    wr = win_rate(pnl)
 
     risk, r_ok = 0.0, 0
     for t in tl:
@@ -154,8 +160,8 @@ def summarize_trades(trades: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return {
         "n": len(tl),
         "net": round(net, 2),
-        "win": round(len(wins) / len(tl), 4),
-        "pf": round(pos / neg, 4) if neg > 0 else None,
+        "win": round(wr, 4) if wr is not None else None,
+        "pf": round(pf, 4) if pf is not None else None,
         "dd": round(dd, 2),
         "risk": round(risk, 2),
         "net_per_risk": round(net / risk, 4) if risk > 0 else None,

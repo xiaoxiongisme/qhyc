@@ -32,7 +32,7 @@ claim 用单条 SQL 的条件更新保证**只有一个认领者**（rows affect
 from __future__ import annotations
 
 from decimal import Decimal
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -77,7 +77,20 @@ class ReportReq(BaseModel):
     broker_order_id: Optional[str] = None
     filled_lots: int = 0
     avg_price: float = 0.0
+    fee: Optional[float] = Field(None, ge=0, description="经纪商实际手续费（元），未提供则保持 unknown")
+    fee_source: Literal["actual", "estimated", "unknown"] = Field(
+        "unknown", description="actual/estimated/unknown；提供 fee 时默认 actual")
     error: Optional[str] = None
+
+
+def _report_fee_source(req: ReportReq) -> str:
+    """桥报提供费用金额即视为实际费用；显式来源优先，非法值 fail-loud。"""
+    source = str(req.fee_source or "unknown").lower()
+    if source not in ("actual", "estimated", "unknown"):
+        raise ValueError(f"[fail-loud] 非法 fee_source={req.fee_source!r}")
+    if req.fee is not None and source == "unknown":
+        return "actual"
+    return source
 
 
 # ------------------------------------------------------------------ pending
@@ -258,6 +271,8 @@ def bridge_report(req: ReportReq) -> dict:
                 fill_ts=datetime.now(timezone.utc),
                 fill_price=Decimal(str(req.avg_price)),
                 fill_lots=req.filled_lots,
+                fee=Decimal(str(req.fee)) if req.fee is not None else None,
+                fee_source=_report_fee_source(req),
             )
         except Exception as e:
             fill_warning = "成交明细未落 execution_fill：{0!r}".format(e)

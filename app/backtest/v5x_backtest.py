@@ -48,6 +48,7 @@ from app.core.logging import logger
 from app.backtest.v5x_fill import DEFAULT_GAP_ATR, reprice_orders
 from app.contracts.execution import VALID_FILL_MODES
 from app.data.tradable_scope import load_tradable_pool
+from app.research.trade_metrics import profit_factor, win_rate
 from app.strategies.v5x.context import (
     V5XMarketData,
     assign_td,
@@ -101,16 +102,16 @@ def _metrics(trades: list[dict]) -> dict:
     net = np.array([float(t["net"]) for t in trades], dtype=float)
     rs = np.array([float(t["r"]) for t in trades], dtype=float)
     rs = rs[np.isfinite(rs)]
-    pos = float(net[net > 0].sum())
-    neg = float(-net[net < 0].sum())
+    pf = profit_factor(net.tolist())
+    wr = win_rate(net.tolist())
     return {
         "n_trades": int(len(trades)),
         "net_yuan": round(float(net.sum()), 2),
         "gross_yuan": round(float(sum(float(t["gross"]) for t in trades)), 2),
-        "win_rate": round(float((net > 0).mean()), 4),
+        "win_rate": round(wr, 4) if wr is not None else None,
         "avg_yuan": round(float(net.mean()), 2),
         "avg_r": round(float(rs.mean()), 4) if len(rs) else None,
-        "profit_factor": round(pos / neg, 4) if neg > 0 else None,
+        "profit_factor": round(pf, 4) if pf is not None else None,
     }
 
 

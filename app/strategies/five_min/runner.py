@@ -181,8 +181,8 @@ def scan_once(
     # 导致「整体停更」时策略仍在过期数据上出信号。
     if now is None:
         now = datetime.now(_SH_TZ)
-    # CL-20261124-02：在途桶（bar 恰领先一格）跳过而非整轮 fail-loud；
-    # 真异常（落后/停更/领先>=2根）仍由 require_fresh_safe 抛错。
+    # CL-20261205-08：新鲜度门逐品种隔离；在途桶与真异常都只跳过对应品种，
+    # 异常写 warning 且由独立 5M-BAR-FRESH 守卫报告，不再拖垮整池。
     fresh_syms, gate_rows = require_fresh_safe(
         syms, mm, bm, now=now, max_age_min=max_age_min)
     if not fresh_syms:

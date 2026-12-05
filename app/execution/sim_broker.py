@@ -83,6 +83,11 @@ def submit(payload: dict[str, Any], *, retries: int = 0) -> dict[str, Any]:
                 raise ValueError("[fail-loud] sim_slip_ticks>0 时必须提供 sim_tick_size")
             sign = 1.0 if str(payload.get("direction", "")).upper() == "BUY" else -1.0
             avg_px = price + sign * slip_ticks * tick_size
+    fee_per_side = float(payload.get("sim_fee_per_side") or 0.0)
+    if fee_per_side < 0:
+        raise ValueError("[fail-loud] sim_fee_per_side 不能为负")
+    fee = round(fee_per_side * fill_lots, 6) if fill_lots > 0 else None
+    fee_source = "estimated" if fee is not None else "unknown"
     rec = {
         "order_id": bid,
         "real_symbol": payload.get("real_symbol"),
@@ -95,12 +100,15 @@ def submit(payload: dict[str, Any], *, retries: int = 0) -> dict[str, Any]:
         "status": status,
         "filled_lots": fill_lots,
         "avg_fill_price": avg_px,
+        "fee": fee,
+        "fee_source": fee_source,
         "created_at": time.time(),
     }
     with _lock:
         _orders[bid] = rec
     return {"state": "ACK", "broker_order_id": bid,
-            "filled_lots": fill_lots, "avg_fill_price": avg_px, "raw": dict(rec)}
+            "filled_lots": fill_lots, "avg_fill_price": avg_px,
+            "fee": fee, "fee_source": fee_source, "raw": dict(rec)}
 
 
 def query_order(broker_order_id: str) -> dict[str, Any]:

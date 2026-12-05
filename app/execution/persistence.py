@@ -141,11 +141,11 @@ def save_order(order: dict[str, Any]) -> int:
                             (signal_id, symbol_continuous, real_symbol, exchange,
                              action, direction, price, price_type, pool_id, price_space,
                              lots, multiplier, notional, channel, account, status, idempotency_key,
-                             sim_slip_ticks, sim_tick_size)
+                             sim_slip_ticks, sim_tick_size, sim_fee_per_side)
                         VALUES (:signal_id, :sym, :real, :ex, :action, :dir, :px,
                                 :ptype, :pool, :space, :lots,
                                 :mult, :notional, :channel, :account, 'NEW', :key,
-                                :sim_slip, :sim_tick)
+                                :sim_slip, :sim_tick, :sim_fee)
                         RETURNING id
                         """
                     ),
@@ -170,6 +170,7 @@ def save_order(order: dict[str, Any]) -> int:
                         "key": key,
                         "sim_slip": order.get("sim_slip_ticks", 0.0),
                         "sim_tick": order.get("sim_tick_size"),
+                        "sim_fee": order.get("sim_fee_per_side", 0.0),
                     },
                 ).scalar()
             )
@@ -202,7 +203,7 @@ def get_fill_summary(order_id: int) -> dict[str, Any]:
     with session_scope() as s:
         row = s.execute(
             text(
-                "SELECT fill_lots, fill_price FROM execution_fill "
+                "SELECT fill_lots, fill_price, fee, fee_source FROM execution_fill "
                 "WHERE order_id = :id ORDER BY id DESC LIMIT 1"
             ),
             {"id": order_id},
@@ -210,6 +211,8 @@ def get_fill_summary(order_id: int) -> dict[str, Any]:
         return {
             "filled_lots": int(row["fill_lots"]) if row else 0,
             "avg_fill_price": float(row["fill_price"]) if row else None,
+            "fee": float(row["fee"]) if row and row["fee"] is not None else None,
+            "fee_source": str(row["fee_source"]) if row else "unknown",
         }
 
 
@@ -312,32 +315,70 @@ def save_fill(
     fill_price: Decimal | float,
     fill_lots: int,
     fee: Decimal | float | None = None,
+    fee_source: str = "unknown",
 ) -> int:
-    """成交回报；UNIQUE(order_id, broker_fill_id) 幂等（网关重复推送不重复记账）。"""
+    """成交回报幂等落库，并把最新累计快照同步到订单汇总列。
+
+    ``fee_source`` 取 actual/estimated/unknown。重复回报只允许费用来源按
+    actual > estimated > unknown 升级，不允许估算值覆盖真实费用。
+    """
+    source = str(fee_source or "unknown").lower()
+    if source not in ("actual", "estimated", "unknown"):
+        raise ValueError(f"[fail-loud] 非法 fee_source={fee_source!r}")
+    if fee is not None and float(fee) < 0:
+        raise ValueError("[fail-loud] fee 不能为负")
     with session_scope() as s:
         got = s.execute(
             text(
                 """
                 INSERT INTO execution_fill
-                    (order_id, broker_fill_id, fill_ts, fill_price, fill_lots, fee)
-                VALUES (:oid, :fid, :ts, :px, :lots, :fee)
-                ON CONFLICT (order_id, broker_fill_id) DO NOTHING
+                    (order_id, broker_fill_id, fill_ts, fill_price, fill_lots, fee, fee_source)
+                VALUES (:oid, :fid, :ts, :px, :lots, :fee, :src)
+                ON CONFLICT (order_id, broker_fill_id) DO UPDATE SET
+                    fee_source = CASE
+                        WHEN execution_fill.fee_source = 'actual'
+                          OR EXCLUDED.fee_source = 'actual' THEN 'actual'
+                        WHEN execution_fill.fee_source = 'estimated'
+                          OR EXCLUDED.fee_source = 'estimated' THEN 'estimated'
+                        ELSE 'unknown' END,
+                    fee = CASE
+                        WHEN execution_fill.fee_source = 'actual' THEN execution_fill.fee
+                        WHEN EXCLUDED.fee_source = 'actual' THEN EXCLUDED.fee
+                        WHEN execution_fill.fee_source = 'estimated' THEN execution_fill.fee
+                        WHEN EXCLUDED.fee_source = 'estimated' THEN EXCLUDED.fee
+                        ELSE COALESCE(EXCLUDED.fee, execution_fill.fee) END
                 RETURNING id
                 """
             ),
             {
                 "oid": order_id, "fid": broker_fill_id, "ts": fill_ts,
-                "px": fill_price, "lots": fill_lots, "fee": fee,
+                "px": fill_price, "lots": fill_lots, "fee": fee, "src": source,
             },
         ).scalar()
-        if got:
-            return int(got)
-        return int(
-            s.execute(
+        if not got:
+            got = s.execute(
                 text("SELECT id FROM execution_fill WHERE order_id=:oid AND broker_fill_id=:fid"),
                 {"oid": order_id, "fid": broker_fill_id},
             ).scalar()
+        # execution_fill 是累计成交快照：订单汇总必须取最新一行，不能 SUM。
+        s.execute(
+            text(
+                """
+                UPDATE execution_order o
+                SET filled_lots = f.fill_lots,
+                    avg_fill_price = f.fill_price,
+                    fee = f.fee,
+                    fee_source = f.fee_source,
+                    updated_at = now()
+                FROM execution_fill f
+                WHERE o.id = :oid
+                  AND f.id = (SELECT max(f2.id) FROM execution_fill f2
+                              WHERE f2.order_id = :oid)
+                """
+            ),
+            {"oid": order_id},
         )
+        return int(got)
 
 
 def upsert_position(

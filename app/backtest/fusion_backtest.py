@@ -31,6 +31,7 @@ from app.core.config import get_settings
 from app.core.logging import logger
 from app.data.tradable_scope import load_tradable_pool, variety_of
 from app.models import HourlyBar
+from app.research.trade_metrics import max_drawdown_pct, win_rate
 from app.strategies.fusion_signal import walk_fusion_states
 
 TZ = "Asia/Shanghai"
@@ -816,8 +817,8 @@ def _metrics_from_trades(trades: list[dict]) -> dict:
     wins = [t for t in closed if t["pnl"] > 0]
     pcts = np.array([t["pnl_pct"] for t in closed], dtype=float)
     eq = np.cumprod(1.0 + pcts / 100.0)
-    peak = np.maximum.accumulate(eq)
-    dd = (peak - eq) / peak * 100.0
+    dd = max_drawdown_pct(eq.tolist())
+    wr = win_rate([t["pnl"] for t in closed])
     mean = float(pcts.mean())
     std = float(pcts.std(ddof=1)) if n > 1 else 0.0
     sharpe = round(mean / std * np.sqrt(50), 3) if std > 0 else None  # ≈ 50 笔/年近似年化
@@ -825,10 +826,10 @@ def _metrics_from_trades(trades: list[dict]) -> dict:
         "n_trades": n,
         "n_wins": len(wins),
         "n_addons": sum(1 for t in closed if t.get("addon")),  # V3.4 加码手数
-        "win_rate": round(len(wins) / n, 4),
+        "win_rate": round(wr, 4) if wr is not None else None,
         "avg_pnl_pct": round(mean, 4),
         "total_return_pct": round(float((eq[-1] - 1.0) * 100.0), 4),
-        "max_drawdown_pct": round(float(dd.max()), 4),
+        "max_drawdown_pct": round(dd, 4),
         "sharpe": sharpe,
         "equity_curve": [round(float(x), 4) for x in eq.tolist()],
     }
