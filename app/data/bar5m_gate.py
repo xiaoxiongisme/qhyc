@@ -197,7 +197,7 @@ def require_fresh_safe(
     for row in rows:
         if not row.ok:
             logger.warning(
-                "[5M-P0A] 品种 %s 新鲜度门未通过：%s(bar=%s,expected=%s) → 仅跳过该品种",
+                "[5M-P0A] 品种 {} 新鲜度门未通过：{}(bar={},expected={}) → 仅跳过该品种",
                 row.symbol, row.status, row.bar_max, row.expected,
             )
     return [r.symbol for r in rows if r.ok], rows
