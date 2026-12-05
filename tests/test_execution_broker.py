@@ -72,7 +72,15 @@ def _clean():
     from app.core.db import session_scope
 
     with session_scope() as s:
-        s.execute(text("DELETE FROM execution_order WHERE signal_id LIKE 'TEST-%'"))
+        # B8 止损单的 signal_id 以 STOPLOSS: 开头，必须同时按真实测试品种清理。
+        # 先删成交明细，避免留下孤儿 fill。
+        s.execute(text(
+            "DELETE FROM execution_fill WHERE order_id IN ("
+            "SELECT id FROM execution_order WHERE signal_id LIKE 'TEST-%' "
+            "OR real_symbol LIKE 'TEST%')"))
+        s.execute(text(
+            "DELETE FROM execution_order WHERE signal_id LIKE 'TEST-%' "
+            "OR real_symbol LIKE 'TEST%'"))
         s.execute(text("DELETE FROM execution_position WHERE real_symbol LIKE 'TEST%'"))
 
 
