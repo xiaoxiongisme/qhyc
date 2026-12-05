@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""P2 · 5M-* 九条守卫：注册与默认兼容行为单测（离线）。"""
+"""P2 · 5M-* 守卫：注册与默认兼容行为单测（离线）。"""
 from __future__ import annotations
 
 import ast
@@ -49,6 +49,9 @@ EXPECTED_KEYS = {
     "5M-S2-EXEC-PARITY",
     # CL-20261205-08：新鲜度异常逐品种隔离
     "5M-FRESHNESS-ISOLATED",
+    # CL-20261206-03：同品种敞口、TIME、成交关计划、桶集合、真实合约价
+    "5M-S2-VARIETY-EXPOSURE", "5M-S2-TIME-EXIT", "5M-EXIT-FILL-CLOSED",
+    "5M-BUCKET-MINUTE-SET", "5M-EXIT-REAL-CONTRACT-PRICE",
 }
 
 

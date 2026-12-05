@@ -1,7 +1,7 @@
 """/backtest - M4 回测（PRD §6）"""
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
 from pydantic import BaseModel, Field
@@ -25,6 +25,8 @@ class BacktestRequest(BaseModel):
     test_days: int = Field(60, ge=20, le=250, description="回测覆盖的最近交易日数")
     step: int = Field(3, ge=1, le=20, description="评估点间隔（根）")
     async_run: bool = True
+    weight_mode: Literal["config", "lookahead_current_db"] = Field(
+        "config", description="config=冻结权重无前视；lookahead_current_db=显式含前视研究模式")
 
 
 @router.post("")
@@ -42,7 +44,8 @@ def run_backtest(req: BacktestRequest, bg: BackgroundTasks):
                     "backtest", label="manual",
                     payload={k: v for k, v in req.model_dump().items() if v is not None},
                 )
-                params = BacktestParams(test_days=req.test_days, step=req.step)
+                params = BacktestParams(test_days=req.test_days, step=req.step,
+                                        weight_mode=req.weight_mode)
                 out = backtest_symbols(s, symbols=req.symbols, params=params)
                 ok = sum(1 for r in out if "error" not in r and "skipped" not in r)
                 repo.finish(run, "success", f"{ok}/{len(out)} symbols")

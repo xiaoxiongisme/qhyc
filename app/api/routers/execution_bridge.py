@@ -41,6 +41,7 @@ from sqlalchemy import text
 # 注意：鉴权依赖由 app/api/__init__.py 注册时统一注入（这里是 from app.api import _auth
 # 会形成循环导入），本文件内不重复声明。
 from app.core.db import session_scope
+from app.execution import persistence, reporting
 
 router = APIRouter()
 
@@ -65,6 +66,23 @@ def _require_enabled() -> None:
         )
 
 
+def _bridge_scope() -> tuple[str, str | None]:
+    """桥接实例唯一可认领/回报的 channel + account，禁止调用方跨作用域指定。"""
+    from app.core.config import get_settings
+
+    cfg = get_settings().execution
+    channel = str(cfg.channel or "").strip().upper()
+    account = str(cfg.account or "").strip() or None
+    if not channel:
+        raise HTTPException(503, "EXECUTION_CHANNEL 未配置，桥接拒绝跨通道取单")
+    return channel, account
+
+
+def _scope_sql(alias: str = "") -> str:
+    prefix = f"{alias}." if alias else ""
+    return f" AND {prefix}channel = :channel AND {prefix}account IS NOT DISTINCT FROM :account"
+
+
 class ClaimReq(BaseModel):
     order_id: int = Field(..., gt=0, description="qhyc 订单内部 id（execution_order.id）")
     client_token: Optional[str] = Field(
@@ -84,13 +102,8 @@ class ReportReq(BaseModel):
 
 
 def _report_fee_source(req: ReportReq) -> str:
-    """桥报提供费用金额即视为实际费用；显式来源优先，非法值 fail-loud。"""
-    source = str(req.fee_source or "unknown").lower()
-    if source not in ("actual", "estimated", "unknown"):
-        raise ValueError(f"[fail-loud] 非法 fee_source={req.fee_source!r}")
-    if req.fee is not None and source == "unknown":
-        return "actual"
-    return source
+    """兼容旧测试/调用方；费用语义真源仍在 reporting 应用服务。"""
+    return reporting.resolve_fee_source(req.fee, req.fee_source)
 
 
 # ------------------------------------------------------------------ pending
@@ -98,6 +111,7 @@ def _report_fee_source(req: ReportReq) -> str:
 def bridge_pending(limit: int = 20) -> dict:
     """列出待执行订单（status=NEW）。**只读，不认领**。"""
     limit = max(1, min(int(limit), 200))
+    channel, account = _bridge_scope()
     with session_scope() as s:
         rows = s.execute(
             text(
@@ -107,11 +121,12 @@ def bridge_pending(limit: int = 20) -> dict:
                        multiplier, notional, channel, account
                   FROM execution_order
                  WHERE status = 'NEW'
+                """ + _scope_sql() + """
                  ORDER BY id
                  LIMIT :limit
                 """
             ),
-            {"limit": limit},
+            {"limit": limit, "channel": channel, "account": account},
         ).mappings().all()
     return {
         "count": len(rows),
@@ -151,6 +166,7 @@ def bridge_claim(req: ClaimReq) -> dict:
     现加上 ``COALESCE(retry_count, 0) = 0``，与提交侧的闸门对齐。
     """
     _require_enabled()
+    channel, account = _bridge_scope()
     with session_scope() as s:
         row = s.execute(
             text(
@@ -161,22 +177,24 @@ def bridge_claim(req: ClaimReq) -> dict:
                  WHERE id = :id
                    AND status = 'NEW'
                    AND COALESCE(retry_count, 0) = 0
+                """ + _scope_sql() + """
                 RETURNING id, real_symbol, exchange, direction, action,
-                          price, lots, multiplier
+                          price, lots, multiplier, channel, account
                 """
             ),
-            {"id": req.order_id, "dst": _CLAIMED_STATUS},
+            {"id": req.order_id, "dst": _CLAIMED_STATUS,
+             "channel": channel, "account": account},
         ).mappings().first()
 
         if row is None:
             # 抢不到：查一下当前状态与提交次数，给调用方一个可诊断的理由
             cur = s.execute(
                 text("SELECT status, COALESCE(retry_count, 0) "
-                     "FROM execution_order WHERE id = :id"),
-                {"id": req.order_id},
+                     "FROM execution_order WHERE id = :id" + _scope_sql()),
+                {"id": req.order_id, "channel": channel, "account": account},
             ).first()
             if cur is None:
-                raise HTTPException(status_code=404, detail=f"订单不存在：{req.order_id}")
+                raise HTTPException(status_code=404, detail=f"订单不存在或不属于当前桥接作用域：{req.order_id}")
             status, retries = cur[0], int(cur[1] or 0)
             if status == "NEW" and retries > 0:
                 # 已提交过但仍停在 NEW：提交后未确认/超时，绝不能再认领下单。
@@ -205,6 +223,8 @@ def bridge_claim(req: ClaimReq) -> dict:
             "price": _f(rec["price"]),
             "lots": int(rec["lots"] or 0),
             "multiplier": _f(rec["multiplier"]),
+            "channel": rec["channel"],
+            "account": rec["account"],
         },
     }
 
@@ -230,72 +250,24 @@ def bridge_report(req: ReportReq) -> dict:
       * 开关开启（后期）：成交后滚动 ``execution_position``。
     """
     _require_enabled()
-    # 延迟导入：避免在中途依赖循环（persistence 用 app.core.db）
-    from app.execution import persistence
-
-    order = persistence.get_order(req.order_id)
-    if order is None:
-        raise HTTPException(status_code=404, detail=f"订单不存在：{req.order_id}")
-
-    status = (req.status or "").upper()
-    # DRYRUN 只留痕，不改状态（无限易侧演练时用）
-    if status == "DRYRUN":
-        return {"ok": True, "order_id": req.order_id, "action": "logged_only",
-                "note": "dryRun 回报，未改动订单状态"}
-
+    channel, account = _bridge_scope()
     try:
-        persistence.update_status(
-            req.order_id,
-            status,
+        return reporting.apply_bridge_report(
+            order_id=req.order_id,
+            status=req.status,
+            channel=channel,
+            account=account,
             broker_order_id=req.broker_order_id,
+            filled_lots=req.filled_lots,
+            avg_price=req.avg_price,
+            fee=req.fee,
+            fee_source=req.fee_source,
             error=req.error,
         )
-    except persistence.ExecutionStateError as e:
-        # 非法迁移：多半是晚到的旧回报，按幂等处理而非报错（避免刷屏 500）
-        return {"ok": False, "order_id": req.order_id, "action": "skipped",
-                "reason": f"状态迁移被拒（幂等）：{e}"}
-
-    fill_warning = None
-    sync_result: dict[str, Any] = {"applied": False, "reason": "no_fill"}
-    if status in ("PARTIAL", "FILLED") and req.filled_lots > 0:
-        # save_fill 要求显式 broker_fill_id（UNIQUE(order_id, broker_fill_id) 做幂等）；
-        # 无限易侧若未提供成交号，用 broker_order_id + 手数+均价合成，保证重复推送不重复记账。
-        fid = req.broker_order_id or "unknown"
-        broker_fill_id = "{0}#{1}@{2}".format(fid, req.filled_lots, req.avg_price)
-        from datetime import datetime, timezone
-
-        try:
-            persistence.save_fill(
-                order_id=req.order_id,
-                broker_fill_id=broker_fill_id,
-                fill_ts=datetime.now(timezone.utc),
-                fill_price=Decimal(str(req.avg_price)),
-                fill_lots=req.filled_lots,
-                fee=Decimal(str(req.fee)) if req.fee is not None else None,
-                fee_source=_report_fee_source(req),
-            )
-        except Exception as e:
-            fill_warning = "成交明细未落 execution_fill：{0!r}".format(e)
-            return {"ok": False, "order_id": req.order_id, "action": "status_only",
-                    "warning": fill_warning,
-                    "position_sync": {"applied": False, "reason": "fill_not_saved"}}
-
-        # 成交已可靠落库之后才允许动持仓 —— 顺序不能反：持仓是成交的派生，
-        # 成交都没记上就改持仓，等于凭一个没落地的回报改了台账。
-        from app.execution import position_sync
-
-        sync_result = position_sync.sync_from_fill(
-            real_symbol=str(order.get("real_symbol") or ""),
-            action=str(order.get("action") or ""),
-            direction=str(order.get("direction") or ""),
-            fill_lots=int(req.filled_lots),
-            fill_price=float(req.avg_price) if req.avg_price else None,
-            channel=str(order.get("channel") or "SIM"),
-            account=order.get("account"),
-        ).as_dict()
-
-    return {"ok": True, "order_id": req.order_id, "action": "updated", "status": status,
-            "fill_warning": fill_warning, "position_sync": sync_result}
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except (ValueError, persistence.ExecutionStateError) as e:
+        raise HTTPException(status_code=409, detail=str(e)) from e
 
 
 # ------------------------------------------------------------------ health
@@ -303,15 +275,19 @@ def bridge_report(req: ReportReq) -> dict:
 def bridge_health() -> dict:
     from app.execution.position_sync import status as position_sync_status
 
+    channel, account = _bridge_scope()
     with session_scope() as s:
         pending = s.execute(
-            text("SELECT count(*) FROM execution_order WHERE status = 'NEW'")
+            text("SELECT count(*) FROM execution_order WHERE status = 'NEW'" + _scope_sql()),
+            {"channel": channel, "account": account},
         ).scalar() or 0
         open_rows = s.execute(
-            text("SELECT count(*) FROM execution_order WHERE status IN ('SENT','PARTIAL')")
+            text("SELECT count(*) FROM execution_order WHERE status IN ('SENT','PARTIAL')" + _scope_sql()),
+            {"channel": channel, "account": account},
         ).scalar() or 0
     return {
-        "channel": "INFINITRADER",
+        "channel": channel,
+        "account": account,
         "healthy": True,
         "pending": int(pending),
         "in_flight": int(open_rows),

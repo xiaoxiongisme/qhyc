@@ -126,6 +126,41 @@ def test_fill_rejects_zero_lots(monkeypatch):
     assert called == []
 
 
+def test_cumulative_fill_applies_only_delta(monkeypatch):
+    """累计 2→4 只应用增量 2，不能把累计 4 再加到持仓。"""
+    monkeypatch.setattr(position_sync, "is_sync_enabled", lambda: True)
+    seen: list[dict] = []
+    from app.execution import position_manager
+    monkeypatch.setattr(position_manager, "apply_fill",
+                        lambda **kw: seen.append(kw) or _FakePos())
+    r = position_sync.sync_from_fill(
+        real_symbol="RB888", action="OPEN", direction="BUY",
+        fill_lots=4, previous_filled_lots=2, fill_price=3500.0)
+    assert r.applied is True and seen[0]["fill_lots"] == 2
+
+
+def test_duplicate_cumulative_fill_is_noop(monkeypatch):
+    monkeypatch.setattr(position_sync, "is_sync_enabled", lambda: True)
+    from app.execution import position_manager
+    monkeypatch.setattr(position_manager, "apply_fill",
+                        lambda **kw: pytest.fail("duplicate snapshot must not apply"))
+    r = position_sync.sync_from_fill(
+        real_symbol="RB888", action="OPEN", direction="BUY",
+        fill_lots=4, previous_filled_lots=4, fill_price=3500.0)
+    assert r.applied is False and r.reason == "no_new_fill"
+
+
+def test_cumulative_fill_regression_is_rejected(monkeypatch):
+    monkeypatch.setattr(position_sync, "is_sync_enabled", lambda: True)
+    from app.execution import position_manager
+    monkeypatch.setattr(position_manager, "apply_fill",
+                        lambda **kw: pytest.fail("regressing snapshot must not apply"))
+    r = position_sync.sync_from_fill(
+        real_symbol="RB888", action="OPEN", direction="BUY",
+        fill_lots=2, previous_filled_lots=4, fill_price=3500.0)
+    assert r.applied is False and r.reason == "fill_snapshot_regression"
+
+
 def test_switch_key_matches_migration():
     """开关键必须与 migrations/060 一字不差，否则读不到 → 永远走默认关闭。"""
     assert position_sync.SWITCH_KEY == "position_sync_enabled"

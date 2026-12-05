@@ -136,6 +136,39 @@ def test_add_to_existing_without_avg_raises(monkeypatch):
 
 # ---------- 加权平均成本价 ----------
 
+def test_new_trading_day_carries_net_but_resets_today(monkeypatch):
+    from datetime import date
+    rec = _Recorder(net=3, long_=3, short=0, today=2, avg=3500.0)
+    monkeypatch.setattr(position_manager.persistence, "get_position", lambda *a, **k: None)
+    monkeypatch.setattr(position_manager.persistence, "get_latest_position",
+                        lambda *a, **k: {"net_lots": 3, "long_lots": 3, "short_lots": 0,
+                                         "today_lots": 2, "avg_open_price": 3500.0})
+    monkeypatch.setattr(position_manager.persistence, "upsert_position", rec.upsert)
+    pos = position_manager.apply_fill(
+        real_symbol="RB888", action="CLOSE_YEST", direction="SELL", fill_lots=1,
+        fill_price=3400.0, snapshot_date=date(2026, 12, 7))
+    assert pos.net_lots == 2 and pos.today_lots == 0
+    assert rec.upserted["snapshot_date"] == date(2026, 12, 7)
+
+
+def test_close_rejects_wrong_direction_and_overclose(monkeypatch):
+    rec = _Recorder(net=2, long_=2, short=0, today=2, avg=3500.0)
+    _install(monkeypatch, rec)
+    with pytest.raises(ValueError, match="平仓方向错误"):
+        position_manager.apply_fill(
+            real_symbol="RB888", action="CLOSE_TODAY", direction="BUY",
+            fill_lots=1, fill_price=3400.0)
+    with pytest.raises(ValueError, match="超过可平"):
+        position_manager.apply_fill(
+            real_symbol="RB888", action="CLOSE_TODAY", direction="SELL",
+            fill_lots=3, fill_price=3400.0)
+    rec.today = 0
+    with pytest.raises(ValueError, match="超过今仓"):
+        position_manager.apply_fill(
+            real_symbol="RB888", action="CLOSE_TODAY", direction="SELL",
+            fill_lots=1, fill_price=3400.0)
+
+
 def test_weighted_avg_on_add(monkeypatch):
     """2 手 @3500 再加 2 手 @3700 → 均价 (2*3500+2*3700)/4 = 3600。"""
     rec = _Recorder(net=2, long_=2, short=0, today=1, avg=3500.0)

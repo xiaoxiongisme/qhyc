@@ -41,6 +41,31 @@ def test_save_fill_rejects_invalid_fee_source():
         )
 
 
+def test_fee_metadata_records_actual_effective_date_and_requested_date(monkeypatch):
+    from contextlib import nullcontext
+    from app.data import cost
+
+    current = ("ALL", None, None, "FIXED", 3.0, 3.0, "FIXED", 0.01,
+               1.0, date(2026, 3, 11), "test", None)
+
+    class Result:
+        def __init__(self, rows): self.rows = rows
+        def fetchall(self): return self.rows
+
+    class Session:
+        def __init__(self): self.calls = 0
+        def execute(self, _stmt, _params):
+            self.calls += 1
+            return Result([] if self.calls == 1 else [current])
+
+    monkeypatch.setattr(cost, "session_scope", lambda: nullcontext(Session()))
+    monkeypatch.setattr(cost, "_FEE_CACHE", {})
+    got = cost.fee_per_lot("RB888", "OPEN", contract="RB2701", on_date=date(2020, 1, 2))
+    assert got.requested_date == date(2020, 1, 2)
+    assert got.fee_as_of == date(2026, 3, 11)
+    assert got.fell_back_to_current is True
+
+
 def test_bridge_fee_defaults_to_actual_when_amount_supplied():
     from app.api.routers.execution_bridge import ReportReq, _report_fee_source
 

@@ -115,6 +115,9 @@ def sync_from_fill(
     fill_price: float | None = None,
     channel: str = "SIM",
     account: str | None = None,
+    previous_filled_lots: int = 0,
+    snapshot_date=None,
+    session=None,
 ) -> SyncResult:
     """成交回报 → 滚动 ``execution_position``（**增量**语义）。
 
@@ -123,18 +126,28 @@ def sync_from_fill(
                 （由 :func:`app.execution.position_manager.derive_action` 推导，
                 不接受调用方拿 ``direction`` 自己猜——那正是 G1 要防的事故）。
         direction: ``BUY`` / ``SELL``。
-        fill_lots: 本次**实际成交**手数；≤0 视为无效回报，不写。
+        fill_lots: 最新**累计成交**手数；内部按 ``fill_lots - previous_filled_lots``
+                   取本次增量，重复回报不会重复加减持仓。
+        previous_filled_lots: 上一次已落库的累计成交手数。
         fill_price: 成交均价；``None`` 表示未知，此时不更新 ``avg_open_price``
                     （G3 读不到成本价要 fail-loud，不能让这里猜一个）。
+        session: 可选；桥接成交应用服务复用同一事务。
     """
     if not is_sync_enabled():
         return _blocked("成交回报回写持仓")
 
-    if fill_lots is None or int(fill_lots) <= 0:
+    cumulative = int(fill_lots or 0)
+    previous = max(0, int(previous_filled_lots or 0))
+    if cumulative <= 0:
         logger.warning(
             f"[position_sync] {real_symbol} 成交手数 {fill_lots!r} 无效 → 不回写持仓"
             "（宁可台账不动，也不能按 0 手记一笔成交）")
         return SyncResult(applied=False, reason=f"invalid_fill_lots={fill_lots!r}")
+    if cumulative < previous:
+        return SyncResult(applied=False, reason="fill_snapshot_regression")
+    delta = cumulative - previous
+    if delta <= 0:
+        return SyncResult(applied=False, reason="no_new_fill")
 
     d = (direction or "").upper()
     a = (action or "").upper()
@@ -149,10 +162,12 @@ def sync_from_fill(
             real_symbol=real_symbol,
             action=a,
             direction=d,
-            fill_lots=int(fill_lots),
+            fill_lots=delta,
             fill_price=fill_price,
             channel=channel,
             account=account,
+            snapshot_date=snapshot_date,
+            session=session,
         )
     except ValueError as exc:
         # apply_fill 对未知 action 显式抛错；这里转成结果对象，不吞成成功
@@ -160,7 +175,7 @@ def sync_from_fill(
         return SyncResult(applied=False, reason=f"rejected: {exc}")
 
     logger.info(
-        f"[position_sync] {real_symbol} {a} {d} {fill_lots} 手 @ {fill_price} → "
+        f"[position_sync] {real_symbol} {a} {d} 增量 {delta} 手（累计 {cumulative}） @ {fill_price} → "
         f"net={pos.net_lots} long={pos.long_lots} short={pos.short_lots} "
         f"today={pos.today_lots}")
     return SyncResult(applied=True, reason="ok", position={

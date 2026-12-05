@@ -105,6 +105,7 @@ def reprice_orders(
     tick: float = 0.0,
     gap_lim: float = DEFAULT_GAP_ATR,
     sl_atr: float = 1.75,
+    cost_resolver=None,
 ) -> tuple[list[dict], dict]:
     """把引擎事件序列按指定成交口径重新定价。
 
@@ -130,6 +131,10 @@ def reprice_orders(
         不利跳空阈值（ATR 倍数）。close 模式下自动失效（历史基线零回归）。
     sl_atr
         初始止损的 ATR 倍数，仅用于把净盈亏折成 R。
+    cost_resolver
+        可选 ``callable(trade_date, raw_price) -> (CostCfg, tick)``。提供后按每笔
+        成交日/真实合约解析费率，OPEN 与 ADD 逐腿计费，CLOSE 逐腿判平今/平昨；
+        不提供则完整保留 legacy 静态成本，历史基线零回归。
 
     Returns
     -------
@@ -153,8 +158,15 @@ def reprice_orders(
                  n_add_gap_rejected=0, n_dropped_episode=0, n_orphan=0,
                  n_tail_fallback=0, n_open_at_end=0)
 
+    def _leg_cost(j):
+        if cost_resolver is None:
+            return cost, eff_tick
+        leg_cost, leg_tick = cost_resolver(tds[j], float(raw_closes[j]))
+        return replace(leg_cost, slip_price=0.0) if fill_mode == "next_open" else leg_cost, float(leg_tick)
+
     pos = None        # {dirn, lots, px_sum, entry_px, entry_raw, entry_i, entry_td, atr}
-    dropped = False   # 当前 episode 的开仓被跳空门拒绝 → 其加/平一并作废
+    dropped = False   # 当前 episode 的开仓/加仓被跳空门拒绝 → 后续加/平一并作废
+    add_dropped = False
 
     for od in orders:
         typ = str(od.get("type", "")).upper()
@@ -173,15 +185,21 @@ def reprice_orders(
                 stats["n_open_gap_rejected"] += 1
                 dropped = True
                 continue
-            px, j = fill_price(i, dirn, True, closes, opens, n, fill_mode, eff_tick)
+            j = min(i + 1, n - 1)
+            leg_cost, leg_tick = _leg_cost(j)
+            px, j = fill_price(i, dirn, True, closes, opens, n, fill_mode, leg_tick)
             if fill_mode == "next_open" and i + 1 >= n:
                 stats["n_tail_fallback"] += 1
             lots = float(od.get("lots", 1.0) or 1.0)
             a = float(atr[i]) if i < len(atr) else 0.0
             pos = dict(dirn=dirn, lots=lots, px_sum=px * lots,
                        entry_px=px, entry_raw=float(raw_closes[j]),
-                       entry_i=i, entry_j=j, entry_td=tds[j], atr=a)
+                       entry_i=i, entry_j=j, entry_td=tds[j], atr=a,
+                       legs=[dict(lots=lots, raw=float(raw_closes[j]), td=tds[j],
+                                  cost=leg_cost, open_fee=leg_cost.fee("OPEN", float(raw_closes[j])) * lots)]
+                       if cost_resolver is not None else None)
             dropped = False
+            add_dropped = False
             continue
 
         if typ == "ADD":
@@ -191,20 +209,34 @@ def reprice_orders(
                 continue
             if gap_rejected(dirn, i, opens, closes, atr, eff_gap):
                 stats["n_add_gap_rejected"] += 1
+                # CL-20261206-05：成交层知道 ADD 未成交，引擎却已更新 avg_px/lots。
+                # 作废整个 episode，避免后续止损/平仓继续依赖幽灵仓位状态。
+                pos = None
+                dropped = True
+                add_dropped = True
+                stats["n_dropped_episode"] += 1
                 continue
-            px, j = fill_price(i, dirn, True, closes, opens, n, fill_mode, eff_tick)
+            j = min(i + 1, n - 1)
+            leg_cost, leg_tick = _leg_cost(j)
+            px, j = fill_price(i, dirn, True, closes, opens, n, fill_mode, leg_tick)
             lots = float(od.get("lots", 1.0) or 1.0)
             pos["px_sum"] += px * lots
             pos["lots"] += lots
+            if cost_resolver is not None:
+                pos["legs"].append(dict(lots=lots, raw=float(raw_closes[j]), td=tds[j],
+                                        cost=leg_cost,
+                                        open_fee=leg_cost.fee("OPEN", float(raw_closes[j])) * lots))
             if fill_mode == "next_open" and i + 1 >= n:
                 stats["n_tail_fallback"] += 1
             continue
 
         if typ == "CLOSE":
             stats["n_close"] += 1
-            if dropped:                          # 开仓未成交 → 整段作废，无盈亏
-                stats["n_dropped_episode"] += 1
+            if dropped:                          # 开/加仓未成交 → 整段作废，无盈亏
+                if not add_dropped:
+                    stats["n_dropped_episode"] += 1
                 dropped = False
+                add_dropped = False
                 continue
             if pos is None:
                 stats["n_orphan"] += 1
@@ -216,7 +248,34 @@ def reprice_orders(
             lots = pos["lots"]
             gross = (px - avg_px) * lots * mult if dirn > 0 else (avg_px - px) * lots * mult
             same_day = bool(tds[j] == pos["entry_td"])
-            c = cost.cost_round(pos["entry_raw"], float(raw_closes[j]), same_day, lots)
+            cost_legs = []
+            cross_contract = False
+            if cost_resolver is not None:
+                exit_cost, exit_tick = _leg_cost(min(i + 1, n - 1))
+                # exit_tick 必须与上面成交价使用的 tick 一致；重新定价平仓腿。
+                px, j = fill_price(i, dirn, False, closes, opens, n, fill_mode, exit_tick)
+                gross = (px - avg_px) * lots * mult if dirn > 0 else (avg_px - px) * lots * mult
+                open_fee = sum(float(leg["open_fee"]) for leg in pos["legs"])
+                close_fee = 0.0
+                for leg in pos["legs"]:
+                    action = "CLOSE_TODAY" if tds[j] == leg["td"] else "CLOSE_YEST"
+                    close_fee += exit_cost.fee(action, float(raw_closes[j])) * float(leg["lots"])
+                    entry_contract = getattr(leg["cost"], "contract", None)
+                    exit_contract = getattr(exit_cost, "contract", None)
+                    cross_contract |= bool(entry_contract and exit_contract
+                                           and entry_contract != exit_contract)
+                    cost_legs.append({"action": action, "lots": leg["lots"],
+                                      "fee": exit_cost.fee(action, float(raw_closes[j])) * float(leg["lots"]),
+                                      "entry_contract": entry_contract,
+                                      "exit_contract": exit_contract,
+                                      "fee_as_of": str(getattr(exit_cost, "fee_as_of", "")),
+                                      "fell_back_to_current": bool(getattr(exit_cost, "fell_back_to_current", False))})
+                slip_cost = (2 * float(cost.slip_price) * mult * lots
+                             if fill_mode != "next_open" else 0.0)
+                c = open_fee + close_fee + slip_cost
+            else:
+                open_fee = close_fee = slip_cost = None
+                c = cost.cost_round(pos["entry_raw"], float(raw_closes[j]), same_day, lots)
             net = gross - c
             risk = float(sl_atr) * float(pos["atr"] or 0.0) * mult
             # 引擎给出的实际初始风险距离（价格点）。atr 模式下恰等于 sl_atr*ATR，
@@ -234,6 +293,9 @@ def reprice_orders(
                 # 「成交价对不对」和「加码摊平后均价对不对」
                 P0=pos["entry_px"],
                 signal_i=pos["entry_i"], fill_i=pos["entry_j"], exit_i=j,
+                cost_yuan=c, fee_open_yuan=open_fee, fee_close_yuan=close_fee,
+                slippage_yuan=slip_cost, cost_legs=cost_legs,
+                cross_contract_episode=bool(cross_contract),
             ))
             pos = None
             continue

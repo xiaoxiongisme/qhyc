@@ -78,6 +78,8 @@ S2_PRESET: dict[str, Any] = {
     # EVX 离场（no fixed TP）；这些字段供 engine/exit_executor 走吊灯+保本分支。
     "sl_atr": 1.75, "tp_atr": None,
     "trail_atr": 2.0, "be_atr": 1.0, "exit_mode": "evx",
+    # CL-20261206-03：显式固定回测原有 240 根 TIME，避免依赖 engine 隐式默认。
+    "max_bars": 240,
     "limit_off_atr": 0.0, "limit_wait": 1,
     # CL-20261205-05：回测成交口径显式化；生产 SIM 用 MARKET + 同档不利滑点贴近。
     "fill_mode": "next_open", "slip_ticks": 1.0,

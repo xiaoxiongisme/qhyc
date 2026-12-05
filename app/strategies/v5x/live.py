@@ -115,9 +115,11 @@ NIGHT_CLOSE_HM = ((22, 0), (23, 0), (0, 0), (1, 0), (2, 0), (2, 30))
 CLOSE_HM: tuple[tuple[int, int], ...] = tuple(sorted(_DAY_CLOSE_HM + NIGHT_CLOSE_HM))
 #: V5X 信号价格源（与回测 v5x_backtest.py 默认一致）
 SRC = "bar_60m_ba"
-#: 实盘口径：t-1 门控 + 无前视体制
+#: 实盘口径：t-1 门控 + 无前视体制 + 会员数据失效时禁止开仓。
 GATE_LAG = 1
 REGIME_MODE = "strict"
+#: CL-20261206-04：生产扫描不可被 overrides 降级为 fail-open。
+LIVE_DATA_SAFETY = {"M5_FAIL_CLOSED": True, "M5_MAX_LAG_TD": 1}
 #: 推送失败的重发窗口（小时）。
 #:
 #: ★ 为什么必须有重发窗口（2026-11-09，CL-20261109-06）
@@ -294,6 +296,21 @@ def _load(session, symbols: list[str] | None, end: date):
     return md, symbols
 
 
+def _live_cfg(overrides: dict | None) -> "V5XConfig":
+    """生产扫描配置：安全参数类型或值错误直接拒绝，绝不静默纠正。"""
+    supplied = overrides or {}
+    for key, expected in LIVE_DATA_SAFETY.items():
+        if key in supplied:
+            value = supplied[key]
+            if type(value) is not type(expected) or value != expected:
+                raise ValueError(
+                    f"[fail-loud] live 安全参数 {key} 必须为 {expected!r}，收到 {value!r}")
+    cfg = config_from(supplied)
+    for key, value in LIVE_DATA_SAFETY.items():
+        setattr(cfg, key, value)
+    return cfg
+
+
 def _replay_orders(md, sym: str, df: pd.DataFrame, cfg, holder: dict | None = None):
     """逐根 bar 重放状态机，yield ``(idx, bar_ts, adj_offset, orders)``。
 
@@ -319,7 +336,8 @@ def _replay_orders(md, sym: str, df: pd.DataFrame, cfg, holder: dict | None = No
     for i in range(len(df)):
         td = tds[i]
         if td != prev_td:
-            eng.set_daily_ctx(build_ctx(md, sym, td))
+            eng.set_daily_ctx(build_ctx(
+                md, sym, td, member_z_max_lag_td=getattr(cfg, "M5_MAX_LAG_TD", 1)))
             prev_td = td
         r = df.iloc[i]
         orders = eng.on_bar(r["bucket"], float(r["open"]), float(r["high"]),
@@ -392,7 +410,7 @@ def scan_once(session, symbols: list[str] | None = None, *,
         logger.warning(f"[v5x.live] 未取到任何 bar（src={SRC}）→ 本轮不扫描")
         return []
 
-    cfg = config_from(overrides or {})
+    cfg = _live_cfg(overrides)
     sigs: list[V5XSignal] = []
     skipped: list[str] = []
     n_partial = 0
@@ -505,7 +523,7 @@ def scan_range(session, symbols: list[str] | None = None, *,
         logger.warning(f"[v5x.live] 回放未取到任何 bar（src={SRC}）")
         return []
 
-    cfg = config_from(overrides or {})
+    cfg = _live_cfg(overrides)
     sigs: list[V5XSignal] = []
     n_bar = 0
     n_skip_cover = 0

@@ -66,6 +66,8 @@ def load_contract_meta(session, symbols: list[str]) -> dict[str, dict[str, Any]]
         meta[str(s)] = {
             "mult": float(sp["multiplier"] or 0),
             "tick": float(sp["tick_size"] or 0),
+            "variety": str(sp.get("variety_code") or s.rstrip("0123456789")),
+            "exchange": sp.get("exchange"),
         }
     return meta
 
@@ -184,7 +186,7 @@ def scan_once(
     # CL-20261205-08：新鲜度门逐品种隔离；在途桶与真异常都只跳过对应品种，
     # 异常写 warning 且由独立 5M-BAR-FRESH 守卫报告，不再拖垮整池。
     fresh_syms, gate_rows = require_fresh_safe(
-        syms, mm, bm, now=now, max_age_min=max_age_min)
+        syms, mm, bm, now=now, max_age_min=max_age_min, session=session)
     if not fresh_syms:
         logger.warning(
             '[5m] no fresh symbol to scan (in-progress or halted): {}',
@@ -264,7 +266,8 @@ def scan_once(
         if exit_mode == "evx":
             plan = ExitPlan(entry_px, s.side, a, float(p["sl_atr"]), None, lots,
                             exit_mode="evx", trail_atr=float(p["trail_atr"]),
-                            be_atr=float(p["be_atr"]))
+                            be_atr=float(p["be_atr"]),
+                            max_bars=int(p["max_bars"]) if p.get("max_bars") is not None else None)
         else:
             plan = ExitPlan(entry_px, s.side, a, float(p["sl_atr"]), float(p["tp_atr"]), lots)
         payload = plan.to_exit_guard_payload()
@@ -279,7 +282,18 @@ def scan_once(
             "fee_per_side": _fee_per_side(sym, entry_px),
             "price_space": "raw", "pool_id": pool_id,
         }
-        if guard is not None:
+        if pool_id == "5m-s2-sim":
+            from app.core.config import get_settings
+            from app.strategies.five_min.exposure import check_open
+
+            ok, reason = check_open(
+                session, pool_id=pool_id,
+                account=str(get_settings().execution.account or "SIM"), channel="SIM",
+                variety=str(m.get("variety") or sym.rstrip("0123456789")),
+                real_symbol=None)
+            if not ok:
+                intent.update(status="BLOCKED", reason=reason)
+        elif guard is not None:
             ok, reason = guard.check_open(pool_id, sym, str(s.dt))
             if not ok:
                 intent.update(status="BLOCKED", reason=reason)

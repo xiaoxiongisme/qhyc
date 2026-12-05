@@ -87,6 +87,9 @@ class V5XConfig:
     M1A_ON: bool = True         # 回踩支路 MACD 柱同号门；单品种可关
     DIAGNOSE: bool = False       # 漏斗诊断（默认关，不影响 self_check）
     M5_Z_THR: float = 1.0       # 会员净持仓 |z| 阈值（0.5/1.0/1.5 敏感性甜点）
+    # CL-20261206-04：默认 False 保持历史回测兼容；live 扫描强制 True。
+    M5_FAIL_CLOSED: bool = False  # 会员 z 缺失/过期时禁止开仓（而非放行）
+    M5_MAX_LAG_TD: int = 1        # member_z 相对当前交易日允许的最大滞后（交易日）
     # --- 体制门替代（替代 M5 的跨品种会员数据，用单品种可计算量）---
     ALT_GATE: str = 'm5'        # 'm5'(默认,尊重M5_ON) | 'none'(去体制门) |
                               # 'emadist'(价-EMA140偏离z) | 'mom'(N根动量) |
@@ -134,6 +137,9 @@ class CostCfg:
     slip_price: float           # 单边滑点（价格点数 = slip_ticks * tick，未乘 mult）
     mult: float                 # 合约乘数
     tick: float                 # 最小变动价位
+    contract: str | None = None       # 真实合约（历史逐腿成本口径）
+    fee_as_of: object = None          # 费率生效基准日
+    fell_back_to_current: bool = False
 
     def fee(self, act, px_raw):
         fx, pc = self.fee_row[act]
@@ -150,7 +156,9 @@ class DailyCtx:
     """每日盘前更新的上下文（全部只用 T-1 及以前信息）"""
     td: object                  # 当前交易日（夜盘已归次日）
     hvol: bool = False          # P2：昨日振幅 > 250日80分位 → 当日禁开仓
-    member_z: float = np.nan    # M5：最新 available_at <= td 的会员净持仓 z（NaN=无数据，放行）
+    member_z: float = np.nan    # M5：最新 available_at <= td 的会员净持仓 z
+    member_z_asof: object = None  # 实际报告日期；None=无可用报告（CL-20261206-04）
+    member_z_ok: bool = False     # 报告存在、未过期且 z 有限
     blocked: bool = False       # 簇冲击日：当日全簇禁开仓
     sess_last_hours: frozenset = frozenset()  # P6：会话末根小时集合（如 {14} / {14,22}）
     # --- 自进化体制层（默认 None / 1.0，关闭时行为与原版完全一致）---
@@ -554,7 +562,11 @@ class SymbolEngine:
             if not cfg.M5_ON:
                 return True
             z = self.ctx.member_z
-            return np.isnan(z) or abs(z) >= cfg.M5_Z_THR
+            if cfg.M5_FAIL_CLOSED:
+                return bool(self.ctx.member_z_ok and np.isfinite(z)
+                            and abs(z) >= cfg.M5_Z_THR)
+            # 历史回测兼容：NaN 放行，但显式标记为无效的数据不伪装成有效 z。
+            return (np.isnan(z) and not self.ctx.member_z_ok) or abs(z) >= cfg.M5_Z_THR
         if g == 'emadist':                      # 价-EMA140 偏离 z（趋势运行中）
             if atr_v <= 0:
                 return True

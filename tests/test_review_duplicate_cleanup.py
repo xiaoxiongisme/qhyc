@@ -44,7 +44,8 @@ def test_scheduler_has_single_sim_submit_implementation():
 def test_engine_reuses_evx_state_machine():
     src = (_ROOT / "app" / "strategies" / "five_min" / "engine.py").read_text(encoding="utf-8")
     assert "update_evx_stop(evx_plan" in src
-    assert "decide_evx(evx_plan" in src
+    assert "decide_evx(" in src and "bars_held=k - fill_i)" in src
+    assert '"max_bars": cap_bars' in src
     assert "fav = (px - fill_px)" not in src
     assert "trail = (peak - trail_atr * a)" not in src
 
