@@ -1652,6 +1652,9 @@ EXPECTED_CRON_DOW: dict[str, str] = {
     # 写成 1-5 会让周一整天不推（2026-11-29 首次落地即踩，由本守卫拦下）。
     "five_min_s2_brief": "mon-fri",
     "five_min_s2_eod": "mon-fri",
+    # CL-20261206-07：人工盘前计划与收盘复盘均为工作日；DB必须写0-4。
+    "s2_manual_plan": "mon-fri",
+    "s2_manual_review": "mon-fri",
 }
 
 
