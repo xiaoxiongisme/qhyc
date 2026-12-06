@@ -200,8 +200,9 @@ def get_order(order_id: int, *, session=None, lock: bool = False) -> dict[str, A
 def get_fill_summary(order_id: int, *, session=None) -> dict[str, Any]:
     """返回订单最新累计成交快照；无成交时返回 0/None。
 
-    execution_fill 的 broker_fill_id 按「累计手数+累计均价」生成，一行是一个
+    execution_fill 的 broker_fill_id 按「broker 单号+累计手数」生成，一行是一个
     累计快照而非增量成交；因此必须取最新一行，不能 sum，否则部分成交会重复计数。
+    幂等键不含价格：价格是派生量，broker 重发带不同均价时必须命中同一行。
     """
     with (nullcontext(session) if session is not None else session_scope()) as s:
         row = s.execute(

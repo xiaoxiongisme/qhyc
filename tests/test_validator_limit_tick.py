@@ -6,7 +6,9 @@ CL-20261203-14 / CL-20261203-13。
 from __future__ import annotations
 
 from datetime import datetime
+from unittest.mock import MagicMock, patch
 
+from app.execution import validator
 from app.execution.validator import align_to_tick, check_limit
 
 
@@ -116,3 +118,41 @@ def test_check_limit_missing_price_limit_no_block(monkeypatch):
     s = _FakeSession()
     warns, blocks = _run_check_limit(s, 3000.0, None, price=3500.0)
     assert not blocks and any("板幅" in w for w in warns)
+
+
+def test_fetch_market_price_probe_failure_uses_savepoint_not_rollback(monkeypatch):
+    """CL-20261206-13：探测查询失败只回滚 SAVEPOINT，不 rollback 调用方事务。"""
+    class S:
+        def __init__(self):
+            self.rollback_called = False
+            self.savepoint_used = False
+            self._n = 0
+
+        def begin_nested(self):
+            self.savepoint_used = True
+            outer = self
+
+            class Sp:
+                def __enter__(self):
+                    return outer
+
+                def __exit__(self, exc_type, exc, tb):
+                    return False  # 让异常继续上抛到 fetch_market_price 的 except
+
+            return Sp()
+
+        def execute(self, *a, **kw):
+            self._n += 1
+            if self._n == 1:
+                raise RuntimeError("探测表不存在")
+            return MagicMock(fetchone=lambda: (3112.0,))
+
+        def rollback(self):
+            self.rollback_called = True
+
+    monkeypatch.setattr(validator, "contract_daily_keys", lambda s, sym: ["RB2701"])
+    s = S()
+    px, gran = validator.fetch_market_price(s, "RB2701", datetime(2026, 12, 6))
+    assert px == 3112.0 and gran in ("hourly", "daily"), "探测失败后应降级到备用价源"
+    assert s.savepoint_used, "探测查询必须使用 SAVEPOINT 隔离"
+    assert not s.rollback_called, "不得 rollback 调用方事务，否则静默丢写入"

@@ -81,7 +81,9 @@ def _clean():
         s.execute(text(
             "DELETE FROM execution_order WHERE signal_id LIKE 'TEST-%' "
             "OR real_symbol LIKE 'TEST%'"))
-        s.execute(text("DELETE FROM execution_position WHERE real_symbol LIKE 'TEST%'"))
+        # CL-20261206-13：B2 用 TEST-B2-* 独立 account 隔离持仓，需一并清理。
+        s.execute(text("DELETE FROM execution_position WHERE real_symbol LIKE 'TEST%' "
+                       "OR account LIKE 'TEST-B2-%'"))
 
 
 # ------------------------------- B0 -------------------------------
@@ -121,9 +123,14 @@ def test_b1_idempotent_no_double_order():
 
 # ------------------------------- B2 -------------------------------
 def test_b2_ack_fill_position_rolls():
-    """B2：SIM ACK 自带成交 → FILLED；查单幂等，持仓按 fill 滚动。"""
+    """B2：SIM ACK 自带成交 → FILLED；查单幂等，持仓按 fill 滚动。
+
+    CL-20261206-13：持仓断言必须用独立 account。原用 RB2701/SIM/空 account，
+    与生产库历史持仓快照（2/4/6 手）冲突，带 DATABASE_URL 跑必然从 2 手变 4 手。
+    """
     sig = f"TEST-B2-{uuid.uuid4().hex[:8]}"
-    oid = persistence.save_order(_mk(sig, lots=2, price=3112.0))
+    account = sig  # 唯一 account，绝不污染/依赖生产 RB2701 历史仓位
+    oid = persistence.save_order(_mk(sig, lots=2, price=3112.0, account=account))
     res = execution_runtime.submit_order(oid)
     assert res["state"] == "ACK"
     row = persistence.get_order(oid)
@@ -134,10 +141,10 @@ def test_b2_ack_fill_position_rolls():
     assert persistence.get_order(oid)["status"] == "FILLED"
 
     position_manager.apply_fill(real_symbol=_real, action="OPEN", direction="BUY",
-                                fill_lots=2, fill_price=3112.0)
-    pos = position_manager.load_position(_real)
+                                fill_lots=2, fill_price=3112.0, account=account)
+    pos = position_manager.load_position(_real, account=account)
     assert (pos.net_lots, pos.long_lots, pos.short_lots) == (2, 2, 0)
-    r = persistence.get_position(_real)
+    r = persistence.get_position(_real, account=account)
     assert float(r["avg_open_price"]) == pytest.approx(3112.0)
 
 

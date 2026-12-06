@@ -93,8 +93,8 @@ class ReportReq(BaseModel):
     order_id: int = Field(..., gt=0)
     status: str = Field(..., description="SENT / PARTIAL / FILLED / REJECTED / CANCELED")
     broker_order_id: Optional[str] = None
-    filled_lots: int = 0
-    avg_price: float = 0.0
+    filled_lots: int = Field(0, ge=0, description="累计成交手数（不是本次增量）")
+    avg_price: float = Field(0.0, ge=0, description="本次增量均价；累计均价由系统按累计手数加权得到")
     fee: Optional[float] = Field(None, ge=0, description="经纪商实际手续费（元），未提供则保持 unknown")
     fee_source: Literal["actual", "estimated", "unknown"] = Field(
         "unknown", description="actual/estimated/unknown；提供 fee 时默认 actual")
