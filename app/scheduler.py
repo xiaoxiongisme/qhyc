@@ -2115,6 +2115,59 @@ def _five_min_s2_eod_job() -> None:
         raise RuntimeError("[fail-loud] 5m S2 收盘前小结未送达且未落 spool")
 
 
+def _s2_manual_tick_job() -> None:
+    """CL-20261206-07：人工信号5分钟主循环；不写task_run、不接券商、不碰SIM。"""
+    from app.strategies.five_min import manual
+
+    with session_scope() as s:
+        cfg = manual.get_setting(s)
+        if not cfg["enabled"]:
+            logger.debug("[scheduler] S2人工信号未启用 → 跳过")
+            return
+        if not manual.valid_base_url(cfg["public_base_url"]):
+            raise RuntimeError("[fail-loud] S2人工信号已启用但回执地址非法")
+        res = manual.scan_and_notify(s, now=datetime.now(_SH_TZ))
+    logger.info(f"[scheduler] S2人工信号 tick={res}")
+
+
+def _s2_manual_plan_job() -> None:
+    """CL-20261206-07：20:45夜盘前/08:45日盘前候选计划，不是下单指令。"""
+    from app.strategies.five_min import manual
+
+    now = datetime.now(_SH_TZ)
+    if now.weekday() >= 5:
+        return
+    if not is_trading_day(now):
+        return
+    try:
+        with session_scope() as s:
+            res = manual.build_plan(s, now=now)
+    except Exception as exc:  # noqa: BLE001 —— 真实失败必须冒泡，禁止假绿
+        logger.exception(f"[scheduler] S2人工盘前计划失败: {exc}")
+        raise
+    logger.info(f"[scheduler] S2人工盘前计划={res}")
+    if not res.get("sent") and res.get("via") == "none":
+        raise RuntimeError("[fail-loud] S2人工盘前计划未送达")
+
+
+def _s2_manual_review_job() -> None:
+    """CL-20261206-07：收盘复盘与记录上传提醒。"""
+    from app.strategies.five_min import manual
+
+    now = datetime.now(_SH_TZ)
+    if now.weekday() >= 5 or not is_trading_day(now):
+        return
+    try:
+        with session_scope() as s:
+            res = manual.build_review(s, now=now)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(f"[scheduler] S2人工复盘失败: {exc}")
+        raise
+    logger.info(f"[scheduler] S2人工复盘={res}")
+    if not res.get("sent") and res.get("via") == "none":
+        raise RuntimeError("[fail-loud] S2人工复盘未送达")
+
+
 def _sync_cloud_local_job() -> None:
     """统一云地同步链路（PRD §14）：subprocess 隔离跑 scripts/sync_cloud_local.py。
 
@@ -2612,6 +2665,31 @@ def _build_scheduler() -> BlockingScheduler:
         misfire_grace_time=300,
     )
     logger.info("[scheduler] registered five_min_s2_eod at 14:45 mon-fri (push-gated)")
+
+    # ---- CL-20261206-07：S2人工信号（总开关默认关闭，注册≠推送）--------
+    # 每5分钟覆盖完整日盘；作业内部用连续时段门排除午休/小节休市/收盘后。
+    sched.add_job(
+        _s2_manual_tick_job,
+        trigger=CronTrigger(minute="*/5", timezone=settings.env.TZ),
+        id="s2_manual_tick", replace_existing=True, max_instances=1,
+        coalesce=True, misfire_grace_time=120,
+    )
+    # 20:45夜盘前与08:45日盘前各一份；候选不是正式信号。
+    sched.add_job(
+        _s2_manual_plan_job,
+        trigger=CronTrigger(day_of_week="mon-fri", hour="8,20", minute=45,
+                            timezone=settings.env.TZ),
+        id="s2_manual_plan", replace_existing=True, max_instances=1,
+        coalesce=True, misfire_grace_time=900,
+    )
+    sched.add_job(
+        _s2_manual_review_job,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=15, minute=15,
+                            timezone=settings.env.TZ),
+        id="s2_manual_review", replace_existing=True, max_instances=1,
+        coalesce=True, misfire_grace_time=300,
+    )
+    logger.info("[scheduler] registered S2 manual tick/plan/review (default OFF)")
 
     # 融合策略实时信号扫描：每个整点后 :05/:35 触发（小时线落盘后再生成信号/推送，
     # 与每小时 :00 的 hourly_collect 错开，避免重叠；与每日三次 ingest 并行，互不影响）

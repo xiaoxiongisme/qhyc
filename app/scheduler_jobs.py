@@ -123,6 +123,12 @@ def build_job_registry() -> list[JobSpec]:
         # 总开关 five_min_s2_push_enabled 默认 off；作业常驻注册表但整轮 return。
         JobSpec("five_min_s2_brief", "five_min_s2_brief", "brief", _GAP_DAILY, True, False),
         JobSpec("five_min_s2_eod", "five_min_s2_eod", "eod", _GAP_DAILY, True, False),
+        # CL-20261206-07：人工信号独立账本；不写task_run，状态由人工信号表与
+        # manual_trading.setting总开关决定。总开关未登记进cfg_feature_switch，
+        # 避免与既有OPS-SWITCH-JOB-CONSIST的命名推导冲突。
+        JobSpec("s2_manual_tick", "s2_manual_tick", "tick", _GAP_DAILY, True, False),
+        JobSpec("s2_manual_plan", "s2_manual_plan", "plan", _GAP_DAILY, True, False),
+        JobSpec("s2_manual_review", "s2_manual_review", "review", _GAP_DAILY, True, False),
         JobSpec("hourly_collect", "hourly_collect", "collect", _GAP_DAILY, hourly_on, False),
         JobSpec("minute_and_bars", "minute_and_bars", "pipeline", _GAP_DAILY, True, False),
         JobSpec("back_adjusted_rebuild", "back_adjusted", "rebuild", _GAP_DAILY, True, False),

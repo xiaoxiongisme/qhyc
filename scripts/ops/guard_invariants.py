@@ -1350,6 +1350,108 @@ def _resolve_repo_path(root: Path, s: str) -> Path:
     return p if p.is_absolute() else root / s
 
 
+def _c_s2_manual_isolated(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-07：人工账本与SIM/券商物理隔离，不能借用人自动下单表。"""
+    import ast as _ast
+    src = _5m_src("app", "strategies", "five_min", "manual.py")
+    api = _5m_src("app", "api", "routers", "manual_signals.py")
+    sql = ""
+    try:
+        tree = _ast.parse(src)
+        sql = "\n".join(n.value for n in _ast.walk(tree)
+                        if isinstance(n, ast.Constant) and isinstance(n.value, str))
+    except SyntaxError:
+        pass
+    checks = {
+        "manual_schema_writes": "INSERT INTO manual_trading.signal" in sql
+                                and "INSERT INTO manual_trading.position" in sql,
+        "no_sim_order_write": "INSERT INTO execution_order" not in sql
+                              and "INSERT INTO execution_position" not in sql
+                              and "INSERT INTO five_min_exit_plan" not in sql,
+        "no_sim_api_call": "submit_sim_order" not in src and "place_order(" not in src,
+        "no_s2_preset_mutation": "S2_PRESET.update" not in src and "S2_PRESET[" not in src,
+        "shared_evx_primitive": "update_evx_stop" in src and "decide_evx" in src,
+        "records_isolated": "INSERT INTO manual_trading.execution_report" in sql,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, "S2人工信号与SIM订单/券商物理隔离", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
+        ("隔离漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-07：扫描→账本→PushPlus→持仓提醒真实接线，默认关闭。"""
+    src = _5m_src("app", "strategies", "five_min", "manual.py")
+    sched = _5m_src("app", "scheduler.py")
+    jobs = _5m_src("app", "scheduler_jobs.py")
+    checks = {
+        "scan_real": "scan_once(session, S2_SYMBOLS" in src and "cfg=MANUAL_CFG" in src,
+        "create_real": "create_from_intents(session, intents" in src,
+        "pushplus_real": "send_notify(t, b, source=\"s2_manual_signal\")" in src,
+        "expiry_real": "expire_stale(session, now=n)" in src,
+        "exit_real": "monitor_positions(session, now=n)" in src and "push_exit_alerts(session, alerts" in src,
+        "enable_requires_url": "if enabled and not valid_base_url(base)" in src,
+        "tick_fn": "def _s2_manual_tick_job(" in sched and "manual.scan_and_notify" in sched,
+        "plan_review": "manual.build_plan" in sched and "manual.build_review" in sched,
+        "registry": all(f'JobSpec("s2_manual_{x}"' in jobs for x in ("tick", "plan", "review")),
+        "registered": all(f'id="s2_manual_{x}"' in sched for x in ("tick", "plan", "review")),
+    }
+    try:
+        rows = c.rows("SELECT to_regclass('manual_trading.setting') IS NOT NULL")
+        checks["schema_db"] = bool(rows and rows[0][0])
+        st = c.rows("SELECT enabled, public_base_url FROM manual_trading.setting WHERE id=true")
+        checks["setting_db"] = bool(st)
+        if st:
+            checks["default_off_without_url"] = bool(st[0][0]) == bool(st[0][1]) or not bool(st[0][0])
+        tasks = c.rows("SELECT task_id, enabled FROM ops.scheduled_task "
+                       "WHERE task_id IN ('s2_manual_tick','s2_manual_plan','s2_manual_review')")
+        checks["task_dict"] = len(tasks) == 3
+        # 当前用户未提供公网地址：必须保持关闭。提供地址并由用户明确启用后，
+        # 只要求开关/地址一致，不强行阻止正式启用。
+        checks["off_without_address"] = not bool(st[0][1]) and not bool(st[0][0]) if st else False
+    except Exception as exc:  # noqa: BLE001
+        checks["schema_db"] = checks["setting_db"] = checks["task_dict"] = False
+        checks["default_off_without_url"] = checks["off_without_address"] = False
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, "S2人工扫描/PushPlus/离场提醒真实接线且默认关闭", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
+        ("缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_s2_manual_reply_safe(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-07：一次性回执不可枚举/重放，设置与记录上传必须鉴权。"""
+    src = _5m_src("app", "strategies", "five_min", "manual.py")
+    api = _5m_src("app", "api", "routers", "manual_signals.py")
+    agg = _5m_src("app", "api", "__init__.py")
+    checks = {
+        "entropy": "secrets.token_urlsafe(32)" in src,
+        "hash_only": "hashlib.sha256" in src and "reply_token_hash" in src,
+        "expiry": "reply_expires_at" in src and "cst_now(out[\"reply_expires_at\"]) < n" in src,
+        "consume_once": "reply_token_hash=NULL" in src and "WHERE id=:i AND status='PUSHED'" in src,
+        "unknown_exposure_blocked": "'PENDING','PUSHED','PLACED'" in src,
+        "public_no_api_key": "include_router(manual_signals.public_router" in agg
+                             and "manual_signals.public_router, prefix=\"\", tags=[\"manual-reply\"])" in agg,
+        "protected_commands": "@router.post(\"/manual/commands\", dependencies=_auth)" in api,
+        "protected_records": "@router.post(\"/manual/records\", dependencies=_auth)" in api,
+        "protected_upload": "@router.post(\"/manual/records/upload\", dependencies=_auth)" in api,
+        "protected_setting": "@router.patch(\"/manual/setting\", dependencies=_auth)" in api,
+        "html_escaped": "html.escape(row['symbol'])" in src and "html.escape(token)" in src,
+        "no_get_write": "@public_router.post(\"/manual/reply/{token}\"" in api,
+        "upload_bounded": "5 * 1024 * 1024" in api and "uuid.uuid4().hex" in api,
+    }
+    try:
+        cols = c.rows("SELECT column_name FROM information_schema.columns "
+                      "WHERE table_schema='manual_trading' AND table_name='signal'")
+        names = {r[0] for r in cols}
+        checks["no_plaintext_token_column"] = "reply_token_hash" in names and "reply_token" not in names
+    except Exception:  # noqa: BLE001
+        checks["no_plaintext_token_column"] = False
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, "S2人工回执一次性/限时/哈希存储且管理入口鉴权", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
+        ("回执安全漂移：" + ",".join(bad) if bad else "")
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -11189,6 +11291,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 守卫再报 block 只会重复轰炸。挂账后变 WAIVED，录满 20 天自动转 PASS。
     ("DATA-EQUITY-FRESH", "组合权益流新鲜", "warn", _c_equity_fresh),
     ("OPS-SWITCH-JOB-CONSIST", "开关表与任务字典同向", "block", _c_switch_job_consistency),
+    # CL-20261206-07：人工信号不是SIM自动交易；三条断言分别钉物理隔离、
+    # 扫描推送真接线、一次性回执安全。未配置公网地址时总开关必须关闭。
+    ("S2-MANUAL-ISOLATED", "S2人工账本与SIM订单/券商物理隔离", "block", _c_s2_manual_isolated),
+    ("S2-MANUAL-PUSH-WIRED", "S2人工扫描/PushPlus/离场提醒真实接线且默认关闭", "block", _c_s2_manual_push_wired),
+    ("S2-MANUAL-REPLY-SAFE", "S2人工回执一次性限时且管理入口鉴权", "block", _c_s2_manual_reply_safe),
     ("OPS-SIGNAL-WRITER-UNIQUE", "融合信号单一写入方", "warn", _c_signal_writer_unique),
     # CL-20261109-21：从「三个周度作业 != 6」扩展到全部带星期位的 apscheduler
     # 作业真实触发星期比对；`1-5` 这类范围错位此前完全没被覆盖，直接让 inventory

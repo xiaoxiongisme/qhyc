@@ -14,6 +14,7 @@ from app.api.routers import (
     fusion,      # 融合策略推送留痕（防漏看回查）
     health,
     imports,
+    manual_signals,
     ingest,
     pipeline,    # M8 决策链路容器化
     position,    # §18.4/§18.5 M6a
@@ -34,6 +35,9 @@ _auth = [Depends(verify_api_key)]
 api_router.include_router(health.router, prefix="", tags=["health"])  # 健康检查保持开放
 # 登录端点保持开放（本身是鉴权入口，不挂 _auth）
 api_router.include_router(auth.router, prefix="/auth", tags=["auth"])
+# CL-20261206-07：公开页只靠高熵一次性token鉴权；设置/口令/记录仍走API Key。
+api_router.include_router(manual_signals.public_router, prefix="", tags=["manual-reply"])
+api_router.include_router(manual_signals.router, prefix="", tags=["manual-signals"], dependencies=_auth)
 api_router.include_router(symbols.router, prefix="/symbols", tags=["symbols"], dependencies=_auth)
 api_router.include_router(bars.router, prefix="/bars", tags=["bars"], dependencies=_auth)
 api_router.include_router(ingest.router, prefix="/ingest", tags=["ingest"], dependencies=_auth)
