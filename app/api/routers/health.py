@@ -5,7 +5,7 @@ from datetime import date
 
 from fastapi import APIRouter
 from app.core.timefmt import utc_iso_z
-from sqlalchemy import text
+from sqlalchemy import bindparam, text
 
 from app import __version__
 from app.core.config import get_settings
@@ -17,29 +17,41 @@ router = APIRouter()
 
 def _readiness() -> dict:
     """R3① 数据就绪门控：
-    - ready_ratio：有数据的主连品种数 / 目标品种数
-    - max_lag_days：全市场最新数据日期距今天数
+    - ready_ratio：**目标品种中**有数据的品种数 / 目标品种数（CL-20261206-10）
+    - max_lag_days：**目标品种**最新数据日期距今天数
+
+    ⚠ 口径修正：原实现分子取全库 `symbol LIKE '%888'`，分母取配置目标数，
+    两者不同集：库内历史遗留的 `NI8888/AU8888` 等会把分子抬到 171，
+    53/171 的比值变成 3.2264（>1），且目标品种全断更时只要非目标品种还在，
+    门控仍会通过。必须把分子与最新日期都限定在 `settings.main_contracts`，
+    比率才有 [0,1] 语义，gate 才真正防住目标断供。
+
     未就绪时 /predict（M2）应拒绝计算，避免基于不完整数据静默算错。
     """
     settings = get_settings()
-    target = len(settings.main_contracts)
+    targets = [getattr(x, "symbol", str(x)) for x in settings.main_contracts]
+    target = len(targets)
     try:
         with get_engine().connect() as conn:
-            row = conn.execute(
-                text(
-                    """
-                    SELECT count(DISTINCT symbol),
-                           max(maxd)
-                    FROM (
-                        SELECT symbol, max(trade_date) AS maxd
-                        FROM daily_bar
-                        WHERE symbol LIKE '%888'
-                        GROUP BY symbol
-                    ) t
-                    """
-                )
-            ).one()
-            ready_symbols, latest = int(row[0] or 0), row[1]
+            if not targets:
+                ready_symbols, latest = 0, None
+            else:
+                row = conn.execute(
+                    text(
+                        """
+                        SELECT count(DISTINCT symbol),
+                               max(maxd)
+                        FROM (
+                            SELECT symbol, max(trade_date) AS maxd
+                            FROM daily_bar
+                            WHERE symbol IN :targets
+                            GROUP BY symbol
+                        ) t
+                        """
+                    ).bindparams(bindparam("targets", expanding=True)),
+                    {"targets": targets},
+                ).one()
+                ready_symbols, latest = int(row[0] or 0), row[1]
             lag_days = (
                 (date.today() - latest).days if latest else None
             )
