@@ -10521,6 +10521,62 @@ def _c_exec_fill_idempotent(c: Ctx) -> tuple[bool, str, str, str]:
             "缺失/漂移：" + ",".join(bad) if bad else "")
 
 
+def _c_exec_bridge_fill_units(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261207-01 哨兵：桥接停运期不得出现「口径未对齐却已启用」的静默漂移。
+
+    真实网关 `QhycBridge.onTrade` 上报 filled_lots=trade.volume（本次成交手数），
+    而服务端 `apply_bridge_report` 把 filled_lots 当**累计**手数用（累计回退判定、
+    delta 增量、FILLED 要求累计==订单手数）。多笔成交的第二笔按「本次手数」上报
+    会与累计假设冲突。该契约尚未对齐，故桥接必须保持停运。
+
+    本断言钉住「现在的行为」（不是历史流水凑数）：
+      1. 网关源码不在当前工作树（停运）；
+      2. execution_fill 无新幂等键（bid#cumulative，不含 @）的真实成交；
+      3. 近 30 天无非 SIM 通道的成交回报（真实桥接一旦启用必落此类行）。
+    任一「桥接已恢复」信号出现 → FAIL，强制先完成 filled_lots 口径对齐（CL-20261207-01）。
+    服务端累计口径本身也被钉住：若有人改成「本次增量」却没同步网关，同样漂移告警。
+    """
+    repo = _FIVE_MIN_ROOT
+    gateway = repo / "scripts" / "infinitrader" / "QhycBridge.py"
+    r = _5m_src("app", "execution", "reporting.py")
+    # 事实锚点：网关停运（源码已删）+ 服务端仍是累计口径 + 增量均价口径未变。
+    checks = {
+        "gateway_absent": not gateway.exists(),
+        "server_cumulative_lots": "累计成交手数" in r
+                                  and "累计成交回退" in r
+                                  and "FILLED 必须累计成交全部" in r,
+        "server_incremental_price": "本次增量均价" in r,
+    }
+    bad_src = [k for k, v in checks.items() if not v]
+    # 流量锚点：新幂等键成交（bid#cumulative 无 @）= 桥接恢复的硬证据；
+    # 近 30 天非 SIM 通道订单 = 真实网关回报的硬证据。二者都不该在停运期出现。
+    try:
+        new_key = int(c.scalar(
+            "SELECT count(*) FROM execution_fill "
+            "WHERE broker_fill_id NOT LIKE '%@%'") or 0)
+        non_sim = int(c.scalar(
+            "SELECT count(*) FROM execution_order "
+            "WHERE upper(coalesce(channel,'')) <> 'SIM' "
+            "AND created_at >= now() - interval '30 days'") or 0)
+    except Exception:  # noqa: BLE001 —— 查询失败不伪装成 PASS
+        return (False, "bridge fill units sentinel: DB probe failed",
+                "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+                "数据库探测失败，无法判定桥接是否停运")
+    checks["no_new_key_fills"] = new_key == 0
+    checks["no_recent_non_sim"] = non_sim == 0
+    bad = [k for k, v in checks.items() if not v]
+    observed = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()) \
+               + f"; new_key_fills={new_key}, recent_non_sim={non_sim}"
+    if bad:
+        detail = ("桥接口径未对齐却出现启用信号（" + ",".join(bad)
+                  + "）：须先按真实网关实测统一 filled_lots 本次/累计契约并加守卫，"
+                    "再恢复桥接（CL-20261207-01）")
+    else:
+        detail = ""
+    return (not bad, "bridge dormant; filled_lots units contract unresolved but gated",
+            observed, detail)
+
+
 def _c_s2_manual_backtest_repro(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261206-14：人工组合回测必须在发布分支可复现且成交价口径可切换。
 
@@ -11271,6 +11327,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_exec_fill_atomic),
     ("EXEC-FILL-IDEMPOTENT", "成交快照幂等键不含价格且重复回报沿用落库均价",
      "block", _c_exec_fill_idempotent),
+    # CL-20261207-01：桥接 filled_lots 口径未对齐，守卫钉住停运现状，启用即告警。
+    ("EXEC-BRIDGE-FILL-UNITS", "桥接停运期 filled_lots 口径未对齐不得静默启用",
+     "warn", _c_exec_bridge_fill_units),
     # CL-20261112-09：实时重放 1024 根历史窗口造成 337 行跨源冲突留痕。
     # 三条分别锁「不再新增冲突」「窗口真被裁切」「日终补缺真跑」，全部 block。
     ("OPS-L0-CROSS-SRC-QUIET", "实时采集不再反复重写跨源占位键",
