@@ -1387,7 +1387,7 @@ def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
     checks = {
         "scan_real": "scan_once(session, S2_SYMBOLS" in src and "cfg=MANUAL_CFG" in src,
         "create_real": "create_from_intents(session, intents" in src,
-        "pushplus_real": "send_notify(t, b, source=\"s2_manual_signal\")" in src,
+        "pushplus_real": "send_pushplus(title, body)" in src and "禁止进入通用spool" in src,
         "expiry_real": "expire_stale(session, now=n)" in src,
         "exit_real": "monitor_positions(session, now=n)" in src and "push_exit_alerts(session, alerts" in src,
         "enable_requires_url": "if enabled and not valid_base_url(base)" in src,
