@@ -115,6 +115,11 @@ def test_scheduler_and_registry_wire_three_independent_jobs():
         assert f'JobSpec("s2_manual_{name}"' in jobs
     assert "minute=\"*/5\"" in sched[sched.find("id=\"s2_manual_tick\"") - 300:]
     assert 'hour="8,20"' in sched
+    migration = (root / "migrations/104_s2_manual_signals.sql").read_text(encoding="utf-8")
+    assert "45 8,20 * * 0-4" in migration and "15 15 * * 0-4" in migration
+    from scripts.ops.guard_invariants import EXPECTED_CRON_DOW
+    assert EXPECTED_CRON_DOW["s2_manual_plan"] == "mon-fri"
+    assert EXPECTED_CRON_DOW["s2_manual_review"] == "mon-fri"
 
 
 def test_public_reply_route_is_registered_without_global_api_key():
