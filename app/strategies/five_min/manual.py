@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import hashlib
 import html
+import json
 import math
 import secrets
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
-from decimal import Decimal
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
@@ -144,7 +144,6 @@ def update_setting(session, *, enabled: bool | None = None, public_base_url: str
 
 
 def _event(session, signal_id: int | None, kind: str, payload: dict | None = None) -> None:
-    import json
     session.execute(text("INSERT INTO manual_trading.event(signal_id,kind,payload) "
                          "VALUES (:s,:k,CAST(:p AS jsonb))"),
                     {"s": signal_id, "k": kind, "p": json.dumps(payload or {}, ensure_ascii=False)})
@@ -174,6 +173,8 @@ def create_from_intents(session, intents: list[dict[str, Any]], *, now: datetime
             return ids
         if _has_active(session):
             return ids
+        # max_open=1：按品种字典序择一，创建成功后即停。不能依赖唯一索引兜底，
+        # 否则第二条INSERT抛IntegrityError会回滚整轮（含第一条信号）。
         for it in sorted(intents, key=lambda x: str(x.get("symbol_continuous", ""))):
             if it.get("status") != "READY":
                 continue
@@ -222,10 +223,11 @@ def create_from_intents(session, intents: list[dict[str, Any]], *, now: datetime
                    "side": side, "lots": sized["lots"], "entry": entry, "stop": sized["stop_px"],
                    "atr": float(it["atr"]), "r": sized["r_unit"], "margin": sized["margin_estimate"],
                    "fo": fo, "fc": fc, "bar": bar, "exp": expires,
-                   "plan": __import__("json").dumps(plan, ensure_ascii=False, default=str)}).scalar()
+                   "plan": json.dumps(plan, ensure_ascii=False, default=str)}).scalar()
             if sid:
                 ids.append(int(sid))
                 _event(session, int(sid), "CREATED", {"lots": sized["lots"], "bar_ts": str(bar)})
+                break
     return ids
 
 
@@ -333,11 +335,9 @@ def lookup_reply(session, token: str, *, now: datetime | None = None) -> dict[st
 
 
 def _proxy_position(session, row: dict[str, Any], reply: str) -> None:
-    now = datetime.now(CST)
     if reply == "PLACED":
         return  # 已挂单占额度但尚无持仓；成交后由记录上传/FILLED回执补建。
     if reply == "FILLED":
-        plan = row["plan"]
         session.execute(text("""
             INSERT INTO manual_trading.position
               (signal_id,symbol,real_symbol,side,lots,entry_px,entry_px_source,init_stop,r_unit,
@@ -355,8 +355,8 @@ def reply(session, token: str, choice: str, *, now: datetime | None = None) -> s
         raise ValueError("回执选项非法")
     n = cst_now(now)
     with serialized(session):
-        row = _setting(session, lock=True), lookup_reply(session, token, now=n)
-        sig = row[1]
+        _setting(session, lock=True)  # 持设置行锁，串行化并发回执
+        sig = lookup_reply(session, token, now=n)
         session.execute(text("""
             UPDATE manual_trading.signal SET status=:st,reply=:rp,reply_at=:n,
               reply_token_hash=NULL,updated_at=now() WHERE id=:i AND status='PUSHED'
@@ -377,9 +377,6 @@ def reply_html(*, title: str, message: str, status: int = 200) -> str:
 def reply_page(session, token: str) -> tuple[str, dict[str, Any]]:
     row = lookup_reply(session, token)
     side = "多" if int(row["side"]) > 0 else "空"
-    options = "".join(f'<button name="reply" value="{v}" form="r">{label}</button>'
-                      for v, label in [("PLACED", "已挂单"), ("FILLED", "已成交"),
-                                       ("SKIPPED", "不执行"), ("NOT_SEEN", "未看到")])
     body = f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>S2 固定回执</title>
 <body style="font-family:system-ui;max-width:32rem;margin:2rem auto;padding:1rem">
@@ -424,7 +421,6 @@ def record_execution(session, *, signal_id: int, request_id: str, kind: str,
                 raise ValueError("开仓手数与信号不一致；部分成交请先修改信号再继续")
             pos = session.execute(text("SELECT * FROM manual_trading.position WHERE signal_id=:i"),
                                   {"i": signal_id}).mappings().first()
-            plan = sig["plan"]
             if not pos:
                 session.execute(text("""
                     INSERT INTO manual_trading.position
@@ -448,7 +444,8 @@ def record_execution(session, *, signal_id: int, request_id: str, kind: str,
         else:
             pos = session.execute(text("SELECT * FROM manual_trading.position WHERE signal_id=:i FOR UPDATE"),
                                   {"i": signal_id}).mappings().first()
-            if not pos or pos["status"] != "OPEN":
+            # 离场提醒触发后持仓为EXIT_PENDING，用户按提醒平仓仍须能上传记录修正真实成本。
+            if not pos or pos["status"] not in ("OPEN", "EXIT_PENDING"):
                 raise ValueError("无在场人工持仓或已有平仓记录")
             if lots != int(pos["lots"]):
                 raise ValueError("人工模式只支持全手数平仓记录")
@@ -600,7 +597,9 @@ def build_review(session, *, now: datetime | None = None) -> dict[str, Any]:
     counts = dict(session.execute(text("""
         SELECT status,count(*) FROM manual_trading.signal WHERE trade_date=:d GROUP BY status
     """), {"d": day}).all())
-    open_positions = int(session.execute(text("SELECT count(*) FROM manual_trading.position WHERE status IN ('OPEN','EXIT_PENDING')")).scalar() or 0)
+    open_positions = int(session.execute(text(
+        "SELECT count(*) FROM manual_trading.position WHERE status IN ('OPEN','EXIT_PENDING')"
+    )).scalar() or 0)
     reports = int(session.execute(text("SELECT count(*) FROM manual_trading.execution_report WHERE occurred_at::date=:d"), {"d": day}).scalar() or 0)
     unreported = int(session.execute(text("""
         SELECT count(*) FROM manual_trading.position p JOIN manual_trading.signal s ON s.id=p.signal_id
