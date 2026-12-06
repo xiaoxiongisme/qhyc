@@ -11098,6 +11098,46 @@ def _c_auth_fail_closed(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, obs, ("" if not bad else "；".join(bad))
 
 
+def _c_health_ready_ratio(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-10：/health ready_ratio 分子分母必须同为配置目标品种集。
+
+    历史缺陷：分子取全库 `symbol LIKE '%888'`（171），分母取配置目标（53），
+    比率 3.2264 且目标断更时门控失效。这里锁死「按 main_contracts 过滤」
+    的源码语义，防回退。
+    """
+    root = Path(__file__).resolve().parents[2]
+    p = root / "app" / "api" / "routers" / "health.py"
+    label = "/health ready_ratio 分子分母同集（[0,1] 语义）"
+    if not p.exists():
+        return False, label, "缺 health.py", "文件缺失"
+    src = p.read_text(encoding="utf-8", errors="ignore")
+    bad: list[str] = []
+    if "settings.main_contracts" not in src:
+        bad.append("未从配置目标品种构造分子（仍可能取全库）")
+    if "WHERE symbol IN :targets" not in src or 'bindparam("targets", expanding=True)' not in src:
+        bad.append("未用目标品种集过滤 daily_bar")
+    if "WHERE symbol LIKE '%888'" in src:
+        bad.append("残留全库 888 口径（分子会被历史符号抬高）")
+    # 运行时核对：比率必须在 [0,1]，且目标全量覆盖时等于 1.0。
+    try:
+        from app.api.routers.health import _readiness
+        rd = _readiness()
+        ratio = rd.get("ready_ratio")
+        if not isinstance(ratio, (int, float)) or not (0 <= ratio <= 1):
+            bad.append(f"运行态 ready_ratio={ratio!r} 不在 [0,1]")
+        # 只校验口径语义，不钉配置目标数：单测/临时环境可能没有生产 cloud.yaml，
+        # target=0 是合法降级（fail-closed ratio=0），不是口径回退。
+        tgt = rd.get("target_symbols", 0)
+        if isinstance(tgt, int) and tgt > 0 and rd.get("ready_symbols", -1) > tgt:
+            bad.append("运行态 ready_symbols 超过 target_symbols（口径仍不一致）")
+        obs = (f"源码按目标集过滤；运行态 ratio={ratio} "
+               f"({rd.get('ready_symbols')}/{rd.get('target_symbols')})")
+    except Exception as e:  # noqa: BLE001
+        bad.append(f"运行态校验失败 {type(e).__name__}: {e}")
+        obs = "源码断言已查；运行态校验异常"
+    return (not bad), label, obs, ("" if not bad else "；".join(bad))
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-06/07/08：模型权重口径与门控监控（生产缺陷修复，block）。
     ("ML-WEIGHT-DB-NO-OVERRIDE-ZERO", "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", "block", _c_ml_weight_db_no_override_zero),
@@ -11617,6 +11657,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261201-01：安全审查 H1+H2——鉴权必须 fail-closed，前端不得打包共享密钥。
     ("OPS-AUTH-FAIL-CLOSED", "鉴权 fail-closed + 会话 Cookie 双通道 + 前端不打包 key",
      "block", _c_auth_fail_closed),
+    # CL-20261206-10：/health 就绪率分子分母同集，恢复 [0,1] 语义与门控能力。
+    ("OPS-HEALTH-READY-RATIO", "/health ready_ratio 分子分母同为目标品种集（[0,1]）",
+     "block", _c_health_ready_ratio),
 ]
 
 
