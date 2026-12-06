@@ -125,7 +125,7 @@ VALUES
  ('s2_manual_tick','S2人工信号盘中扫描/回执监控',
   'CL-20261206-07：每5分钟处理完整5m确认、PushPlus重试、过期和持仓离场提醒；不连接券商，不写SIM订单。',
   'apscheduler','*/5 * * * *','每5分钟（完整日盘，作业内执行时段门）',
-  'app.scheduler:_s2_manual_tick_job','cloud',true,NULL,'qhyc',
+  'app.scheduler:_s2_manual_tick_job','cloud',true,1,'qhyc',
   ARRAY['5m','strategy','s2','manual'],'{"switch_key":"manual_trading.setting.enabled","no_task_run":true}'::jsonb),
  ('s2_manual_plan','S2人工信号盘前计划',
   'CL-20261206-07：08:45生成人工R1000候选计划；正式信号仍须盘中完整5m确认。',
@@ -138,7 +138,8 @@ VALUES
   'cloud',true,NULL,'qhyc',ARRAY['5m','strategy','s2','manual'],
   '{"switch_key":"manual_trading.setting.enabled","no_task_run":true}'::jsonb)
 ON CONFLICT (task_id) DO UPDATE SET enabled=true, schedule=EXCLUDED.schedule,
-    schedule_desc=EXCLUDED.schedule_desc, target=EXCLUDED.target, meta=EXCLUDED.meta;
+    schedule_desc=EXCLUDED.schedule_desc, target=EXCLUDED.target, meta=EXCLUDED.meta,
+    expected_gap_days=EXCLUDED.expected_gap_days;
 -- 注意：不得新增 cfg_feature_switch 开关键，否则 OPS-SWITCH-JOB-CONSIST 会与
 -- s2_manual_enabled 派生出的 s2_manual 任务名冲突。唯一总开关在 manual_trading.setting。
 ALTER TABLE manual_trading.position ADD COLUMN IF NOT EXISTS exit_bar_ts timestamptz;
