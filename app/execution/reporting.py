@@ -57,7 +57,12 @@ def apply_bridge_report(
     fee_source: str = "unknown",
     error: str | None = None,
 ) -> dict[str, Any]:
-    """原子应用桥报；作用域不匹配、累计回退、状态/成交矛盾均拒绝且不写库。"""
+    """原子应用桥报；作用域不匹配、累计回退、状态/成交矛盾均拒绝且不写库。
+
+    ``avg_price`` 是**本次增量均价**，``filled_lots`` 是累计成交手数；
+    execution_fill 存的是按累计手数加权的累计均价快照。delta==0 的重复回报
+    沿用已落库快照价，只按 actual>estimated>unknown 升级费用，不生成新快照。
+    """
     st = str(status or "").upper()
     if st not in _ALLOWED_REPORT_STATUSES:
         raise ValueError(f"未知回报状态 {status!r}")
@@ -109,14 +114,21 @@ def apply_bridge_report(
         delta = cumulative - previous_lots
         snapshot_px = px
         if cumulative > 0:
-            # broker 的 avg_price 与 filled_lots 都是累计快照；新增成交的增量均价
-            # 必须由上次累计成本价与本次 delta 加权，不能把累计均价再次套到 delta。
+            # avg_price 是本次增量均价，filled_lots 是累计手数：累计快照价必须用
+            # 上次累计成本与本次 delta 加权，不能把增量价当成累计均价。
+            # delta==0 是重复回报，必须沿用已落库快照价——否则同一累计手数会因
+            # 回报里不同的 avg_price 生成新的 fill 行，覆盖订单均价却不触发持仓同步，
+            # 造成 execution_order.avg_fill_price 与 position.avg_open_price 分叉（CL-20261206-13）。
             if delta > 0 and previous_lots > 0 and previous["avg_fill_price"] is not None:
                 snapshot_px = (
                     float(previous["avg_fill_price"]) * previous_lots + px * delta
                 ) / cumulative
+            elif delta == 0 and previous["avg_fill_price"] is not None:
+                snapshot_px = float(previous["avg_fill_price"])
             bid = broker_order_id or order.get("broker_order_id") or "unknown"
-            fill_id = f"{bid}#{cumulative}@{snapshot_px}"
+            # 幂等键只含 broker 单号 + 累计手数，绝不含价格——价格是派生量，
+            #  broker 重发带不同均价时应命中同一行，不产生第二个快照。
+            fill_id = f"{bid}#{cumulative}"
             persistence.save_fill(
                 order_id,
                 broker_fill_id=fill_id,
@@ -150,7 +162,10 @@ def apply_bridge_report(
                 action=str(order.get("action") or ""),
                 direction=str(order.get("direction") or ""),
                 fill_lots=cumulative,
-                fill_price=snapshot_px,
+                # apply_fill 内部按「上次成本 × 上次手数 + 本次价 × delta」加权，
+                # 必须传本次增量均价 px。传累计快照价会让同一笔成交被加权两次
+                # （2@3112 + 2@3114 本应 3113，却得 3112.5），账实分叉（CL-20261206-13）。
+                fill_price=px,
                 channel=str(order.get("channel") or ""),
                 account=order.get("account"),
                 previous_filled_lots=previous_lots,

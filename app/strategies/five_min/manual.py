@@ -276,10 +276,15 @@ def render_signal(row: dict[str, Any], *, base_url: str, token: str,
 
 
 def _send_pushplus(title: str, body: str) -> tuple[bool, str]:
-    """人工交易消息只走PushPlus，禁止进入通用spool造成过期信号补发。"""
+    """人工交易消息只走PushPlus，禁止进入通用spool造成过期信号补发。
+
+    retries=0：本调用在 serialized() 事务锁内，重试与 10s 超时会阻塞并发回执/上传；
+    人工信号本就靠下轮扫描在有效期内重试（失败仍 PENDING），无需在同一次调用内重试
+    （CL-20261206-13）。
+    """
     from app.notify.pushplus import send_pushplus
     try:
-        return (True, "pushplus") if send_pushplus(title, body) else (False, "none")
+        return (True, "pushplus") if send_pushplus(title, body, retries=0) else (False, "none")
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[manual] PushPlus异常: {type(exc).__name__}: {exc}")
         return False, "none"
@@ -453,7 +458,9 @@ def record_execution(session, *, signal_id: int, request_id: str, kind: str,
                                  "exit_reference_px=:px,closed_at=:n WHERE id=:i"),
                             {"px": price, "n": occurred_at, "i": pos["id"]})
             gross = (price - float(pos["entry_px"])) * int(pos["side"]) * lots * float(sig["plan"]["mult"])
-            total_fee = (float(fee or 0) + float(sig["fee_open"]))
+            # fee 是用户上报的平仓总费用；sig["fee_open"] 来自 fee_yuan_per_lot，是
+            # 「元/手」的开仓预估，必须乘手数，否则多手时净利被系统性高估（CL-20261206-13）。
+            total_fee = float(fee or 0) + float(sig["fee_open"]) * lots
             session.execute(text("UPDATE manual_trading.signal SET status='CLOSED' WHERE id=:i"), {"i": signal_id})
             _event(session, signal_id, "CLOSED", {"gross": gross, "fee": total_fee,
                                                   "net": gross - total_fee})

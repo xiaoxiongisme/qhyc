@@ -11,6 +11,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
+from loguru import logger
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 
@@ -41,7 +42,7 @@ class RecordIn(BaseModel):
     lots: int = Field(gt=0)
     price: float = Field(gt=0)
     source: str
-    fee: float | None = Field(None, ge=0)
+    fee: float | None = Field(None, ge=0, description="本次成交总费用（元），非每手；未提供则按未知处理")
     attachment_path: str | None = None
     note: str | None = Field(None, max_length=1000)
 
@@ -128,7 +129,7 @@ class UploadIn(BaseModel):
     occurred_at: datetime
     lots: int = Field(gt=0)
     price: float = Field(gt=0)
-    fee: float | None = Field(None, ge=0)
+    fee: float | None = Field(None, ge=0, description="本次成交总费用（元），非每手；未提供则按未知处理")
     source: str = "screenshot"
     note: str | None = Field(None, max_length=1000)
     filename: str = Field(min_length=1, max_length=200)
@@ -155,10 +156,19 @@ def upload_record(body: UploadIn) -> dict[str, Any]:
     target.write_bytes(raw)
     try:
         with session_scope() as s:
-            return manual.record_execution(
+            result = manual.record_execution(
                 s, signal_id=body.signal_id, request_id=body.request_id, kind=body.kind,
                 occurred_at=body.occurred_at, lots=body.lots, price=body.price, fee=body.fee,
                 source=body.source, attachment_path=str(target), note=body.note)
+        # 幂等命中时 record_execution 返回既有记录，本次刚写的文件无人引用 → 清理孤儿。
+        # 删除失败只告警，不影响已成功落库的业务结果（CL-20261206-13）。
+        recorded_path = result.get("attachment_path")
+        if recorded_path and str(recorded_path) != str(target):
+            try:
+                target.unlink(missing_ok=True)
+            except OSError as exc:  # noqa: BLE001
+                logger.warning(f"[manual] 孤儿附件清理失败 {target}: {exc}")
+        return result
     except Exception:
         target.unlink(missing_ok=True)
         raise

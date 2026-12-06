@@ -84,15 +84,18 @@ def fetch_market_price(session: Session, real_symbol: str, when) -> tuple[Option
         # 无需再改校验器（check_consistency 按 granularity 选软阈值）。
         for table, tcol, gran in (("minute_bar", "ts", "minute"),
                                   ("hourly_bar", "trade_datetime", "hourly")):
+            # SAVEPOINT 只回滚这次探测查询：调用方可能在同一事务里已有写入，
+            # 直接 session.rollback() 会静默丢掉那些变更（CL-20261206-13）。
             try:
-                row = session.execute(
-                    text(f"SELECT close FROM {table} WHERE symbol=:s AND {tcol} <= :t "
-                         f"ORDER BY {tcol} DESC LIMIT 1"),
-                    {"s": form, "t": when}).fetchone()
+                with session.begin_nested():
+                    row = session.execute(
+                        text(f"SELECT close FROM {table} WHERE symbol=:s AND {tcol} <= :t "
+                             f"ORDER BY {tcol} DESC LIMIT 1"),
+                        {"s": form, "t": when}).fetchone()
                 if row and row[0] is not None:
                     return float(row[0]), gran
             except Exception:  # noqa: BLE001 —— 表/列缺失或无该合约行 → 继续降级
-                session.rollback()
+                pass  # SAVEPOINT 已回滚本次探测，调用方事务其余部分不受影响
         # ---- 回退：真实合约日频（低精度参照）----
         row = session.execute(
             text("SELECT close FROM contract_daily WHERE symbol=:s AND trade_date <= :d "

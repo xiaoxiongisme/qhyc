@@ -93,3 +93,36 @@ def test_report_scope_and_cumulative_fill_are_atomic(_clean, monkeypatch):
             order_id=a, status="PARTIAL", broker_order_id="B1", filled_lots=3, avg_price=3112.0))
     assert e.value.status_code == 409
     assert persistence.get_order(a)["filled_lots"] == 4
+
+
+def test_duplicate_filled_different_price_is_idempotent(_clean, monkeypatch):
+    """CL-20261206-13：重复 FILLED 带不同均价不得生成新快照/覆盖订单与持仓均价。"""
+    sig = _clean
+    oid = _order(sig + "-DUP", "TEST-BRIDGE-A")
+    assert execution_bridge.bridge_claim(execution_bridge.ClaimReq(order_id=oid))["claimed"]
+    monkeypatch.setattr(position_sync, "is_sync_enabled", lambda: True)
+
+    execution_bridge.bridge_report(execution_bridge.ReportReq(
+        order_id=oid, status="PARTIAL", broker_order_id="B2", filled_lots=2, avg_price=3112.0))
+    full = execution_bridge.bridge_report(execution_bridge.ReportReq(
+        order_id=oid, status="FILLED", broker_order_id="B2", filled_lots=4, avg_price=3114.0,
+        fee=12.0, fee_source="actual"))
+    assert full["fill_delta"] == 2
+    assert float(persistence.get_order(oid)["avg_fill_price"]) == 3113.0
+
+    # 同一 FILLED 回报重发，broker 带了完全不同的均价：必须命中同一行。
+    duplicate = execution_bridge.bridge_report(execution_bridge.ReportReq(
+        order_id=oid, status="FILLED", broker_order_id="B2", filled_lots=4, avg_price=9999.0,
+        fee=12.0, fee_source="actual"))
+    assert duplicate["fill_delta"] == 0
+    assert duplicate["position_sync"]["reason"] == "no_new_fill"
+    assert float(persistence.get_order(oid)["avg_fill_price"]) == 3113.0, \
+        "重复 FILLED 不得覆盖订单累计均价"
+    pos = persistence.get_position("RB2701", channel="CTP", account="TEST-BRIDGE-A")
+    assert float(pos["avg_open_price"]) == 3113.0, "重复 FILLED 不得造成账实分叉"
+
+    from app.core.db import session_scope
+    with session_scope() as s:
+        n = s.execute(text(
+            "SELECT count(*) FROM execution_fill WHERE order_id=:id"), {"id": oid}).scalar()
+    assert n == 2, "同一 broker 单号+累计手数只能有一个快照行，价格不参与幂等键"

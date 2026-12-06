@@ -1387,7 +1387,8 @@ def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
     checks = {
         "scan_real": "scan_once(session, S2_SYMBOLS" in src and "cfg=MANUAL_CFG" in src,
         "create_real": "create_from_intents(session, intents" in src,
-        "pushplus_real": "send_pushplus(title, body)" in src and "禁止进入通用spool" in src,
+        # CL-20261206-13：retries=0 避免锁内重试放大阻塞；失败由下轮扫描在有效期内重试。
+        "pushplus_real": "send_pushplus(title, body, retries=0)" in src and "禁止进入通用spool" in src,
         "expiry_real": "expire_stale(session, now=n)" in src,
         "exit_real": "monitor_positions(session, now=n)" in src and "push_exit_alerts(session, alerts" in src,
         "enable_requires_url": "if enabled and not valid_base_url(base)" in src,
@@ -1446,6 +1447,11 @@ def _c_s2_manual_reply_safe(c: Ctx) -> tuple[bool, str, str, str]:
         "html_escaped": "html.escape(row['symbol'])" in src and "html.escape(token)" in src,
         "no_get_write": "@public_router.post(\"/manual/reply/{token}\"" in api,
         "upload_bounded": "5 * 1024 * 1024" in api and "uuid.uuid4().hex" in api,
+        # CL-20261206-13：三项审查修复——费用手数、孤儿附件、锁内推送不重试。
+        "close_fee_times_lots": 'float(sig["fee_open"]) * lots' in src,
+        "orphan_upload_cleaned": 'recorded_path = result.get("attachment_path")' in api
+                                 and "target.unlink(missing_ok=True)" in api,
+        "push_no_lock_retry": "send_pushplus(title, body, retries=0)" in src,
     }
     try:
         cols = c.rows("SELECT column_name FROM information_schema.columns "
@@ -10478,13 +10484,73 @@ def _c_exec_fill_atomic(c: Ctx) -> tuple[bool, str, str, str]:
         "position_lock": "pg_advisory_xact_lock" in r,
         "position_delta": "delta = cumulative - previous" in p and "fill_lots=delta" in p,
         "regression_guard": "fill_snapshot_regression" in p and "累计成交回退" in r,
-        "weighted_snapshot_price": "snapshot_px = (" in r and "fill_price=snapshot_px" in r,
+        # CL-20261206-13：订单快照价按增量加权；持仓同步必须传增量价 px，
+        # 传 snapshot_px 会让 apply_fill 二次加权（旧断言固化了这个 bug，已纠正）。
+        "weighted_snapshot_price": "snapshot_px = (" in r and "fill_price=px," in r,
         "sync_rejection_atomic": "成交已受理但持仓同步被拒" in r,
         "trading_day_rollover": "get_latest_position" in pm and "snapshot_date=snapshot_date" in p,
         "close_quantity_guard": "超过可平" in pm and "超过今仓" in pm and "超过昨仓" in pm,
     }
     bad = [k for k, v in checks.items() if not v]
     return (not bad, "atomic report with cumulative snapshot delta",
+            "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+            "缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_exec_fill_idempotent(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-13：成交快照幂等键只含 broker 单号+累计手数，重复回报沿用落库均价。
+
+    价格是派生量，绝不能进幂等键：broker 重发带不同 avg_price 时若生成新快照行，
+    订单均价被覆盖但 delta=0 不触发持仓同步，账实立即分叉。
+    """
+    r = _5m_src("app", "execution", "reporting.py")
+    p = _5m_src("app", "execution", "persistence.py")
+    checks = {
+        "key_no_price": 'fill_id = f"{bid}#{cumulative}"' in r,
+        "no_price_in_key": "@{snapshot_px}" not in r and "@{px}" not in r,
+        "duplicate_keeps_prev": 'elif delta == 0 and previous["avg_fill_price"] is not None' in r,
+        "duplicate_uses_prev_px": 'snapshot_px = float(previous["avg_fill_price"])' in r,
+        "incremental_semantics": "本次增量均价" in r,
+        "persistence_doc_aligned": "broker 单号+累计手数" in p,
+        # apply_fill 按增量价自行加权，桥报必须传 px 而非累计快照价，否则二次加权。
+        "incremental_px_to_position": "fill_price=px," in r and "fill_price=snapshot_px," not in r,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    return (not bad, "fill idempotency key excludes price; duplicate reuses stored snapshot",
+            "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
+            "缺失/漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_s2_manual_backtest_repro(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261206-14：人工组合回测必须在发布分支可复现且成交价口径可切换。
+
+    曾经只有研究分支 b2ce65a 有这三个文件，已部署分支无法重跑小样本验证的依据；
+    且回测 next_open 与实盘 signal_close 代理口径未声明就混用。二者都固化为断言。
+    """
+    repo = _FIVE_MIN_ROOT
+    m = repo / "app" / "research" / "s2_manual_portfolio.py"
+    cli = repo / "scripts" / "ops" / "ab_s2_manual.py"
+    t = repo / "tests" / "test_s2_manual_portfolio.py"
+    checks = {
+        "module_present": m.exists(),
+        "cli_present": cli.exists(),
+        "test_present": t.exists(),
+    }
+    if all(checks.values()):
+        src = m.read_text(encoding="utf-8", errors="ignore")
+        cs = cli.read_text(encoding="utf-8", errors="ignore")
+        checks.update({
+            "dual_mode": 'entry_price_mode: str = "next_open"' in src
+                         and '"signal_close"' in src and '"next_open"' in src,
+            "default_conservative": 'entry_price_mode: str = "next_open"' in src
+                                    and 'item.open[fill_idx]' in src
+                                    and 'item.close[i] if entry_price_mode == "signal_close"' in src,
+            "mode_validated": "entry_price_mode 仅 next_open/signal_close" in src,
+            "cli_switch": '"--entry-price-mode"' in cs and "choices=(\"next_open\", \"signal_close\")" in cs,
+            "disclosure": "两种口径不可混用" in cs and "真实对账以用户上传成交记录为准" in cs,
+        })
+    bad = [k for k, v in checks.items() if not v]
+    return (not bad, "s2 manual backtest reproducible with declared fill-price mode",
             "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()),
             "缺失/漂移：" + ",".join(bad) if bad else "")
 
@@ -11203,6 +11269,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_exec_bridge_scope),
     ("EXEC-FILL-ATOMIC", "桥报订单锁/累计fill/状态/持仓增量同事务且幂等",
      "block", _c_exec_fill_atomic),
+    ("EXEC-FILL-IDEMPOTENT", "成交快照幂等键不含价格且重复回报沿用落库均价",
+     "block", _c_exec_fill_idempotent),
     # CL-20261112-09：实时重放 1024 根历史窗口造成 337 行跨源冲突留痕。
     # 三条分别锁「不再新增冲突」「窗口真被裁切」「日终补缺真跑」，全部 block。
     ("OPS-L0-CROSS-SRC-QUIET", "实时采集不再反复重写跨源占位键",
@@ -11347,6 +11415,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("S2-MANUAL-ISOLATED", "S2人工账本与SIM订单/券商物理隔离", "block", _c_s2_manual_isolated),
     ("S2-MANUAL-PUSH-WIRED", "S2人工扫描/PushPlus/离场提醒真实接线且默认关闭", "block", _c_s2_manual_push_wired),
     ("S2-MANUAL-REPLY-SAFE", "S2人工回执一次性限时且管理入口鉴权", "block", _c_s2_manual_reply_safe),
+    ("S2-MANUAL-BACKTEST-REPRO", "人工回测在发布分支可复现且成交价口径显式声明", "block",
+     _c_s2_manual_backtest_repro),
     ("OPS-SIGNAL-WRITER-UNIQUE", "融合信号单一写入方", "warn", _c_signal_writer_unique),
     # CL-20261109-21：从「三个周度作业 != 6」扩展到全部带星期位的 apscheduler
     # 作业真实触发星期比对；`1-5` 这类范围错位此前完全没被覆盖，直接让 inventory
