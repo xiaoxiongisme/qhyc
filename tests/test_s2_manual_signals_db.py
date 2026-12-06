@@ -81,6 +81,44 @@ def test_push_reply_once_record_close_and_idempotency(session):
     assert session.execute(text("SELECT status FROM manual_trading.signal WHERE id=:i"), {"i": sid}).scalar() == "CLOSED"
 
 
+def test_multi_signal_same_bar_picks_one_and_never_unique_violation(session):
+    """CL-20261206-12：同bar多READY信号必须择一，不能撞唯一索引回滚整轮。"""
+    now = datetime(2026, 12, 4, 10, 35, 10, tzinfo=CST)
+    bar = datetime(2026, 12, 4, 10, 30, 0, tzinfo=CST)
+    session.execute(text("UPDATE manual_trading.setting SET enabled=true,"
+                         "public_base_url='https://test.example' WHERE id=true"))
+    plan = {"exit_mode": "evx", "mult": 10, "atr": 2, "trail_atr": 2,
+            "be_atr": 1, "max_bars": 240}
+    intents = [{"status": "READY", "symbol_continuous": sym,
+                "signal": {"dt": bar.isoformat(), "side": 1},
+                "entry_px": 4000.0, "tick": 1.0, "atr": 2.0,
+                "exit_plan": dict(plan)} for sym in ("RB888", "HC888")]
+    ids = manual.create_from_intents(session, intents, now=now)
+    assert len(ids) == 1  # 字典序择一，且无IntegrityError
+    assert session.execute(text("SELECT symbol FROM manual_trading.signal WHERE id=:i"),
+                           {"i": ids[0]}).scalar() == "HC888"  # HC888 < RB888 字典序
+    assert session.execute(text("SELECT count(*) FROM manual_trading.signal")).scalar() == 1
+
+
+def test_close_record_accepted_after_exit_alert(session):
+    """CL-20261206-12：EVX离场后EXIT_PENDING持仓须能上传平仓记录修正真实成本。"""
+    now = datetime.now(CST)
+    sid = _signal(session, now)
+    session.execute(text("""
+        INSERT INTO manual_trading.position
+          (signal_id,symbol,real_symbol,side,lots,entry_px,entry_px_source,init_stop,r_unit,
+           atr,cur_stop,peak_px,max_bars,entry_bar_ts,status,exit_kind,exit_reference_px,exit_bar_ts)
+        VALUES (:s,'RB888','RB2701',1,1,4000,'limit_proxy',3965,35,2,3965,4000,240,:bar,
+                'EXIT_PENDING','TRAIL',3964,:bar)
+    """), {"s": sid, "bar": now})
+    r = manual.record_execution(session, signal_id=sid, request_id=f"probe-close-{now.isoformat()}",
+                                kind="CLOSE", occurred_at=now, lots=1, price=4010,
+                                source="statement", fee=5)
+    assert r["kind"] == "CLOSE"
+    assert session.execute(text("SELECT status FROM manual_trading.position WHERE signal_id=:i"),
+                           {"i": sid}).scalar() == "CLOSED"
+
+
 def test_disabled_without_address_never_pushes(session):
     now = datetime.now(CST)
     session.execute(text("UPDATE manual_trading.setting SET enabled=false,public_base_url='' WHERE id=true"))

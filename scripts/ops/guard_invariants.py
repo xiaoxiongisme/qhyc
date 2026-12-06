@@ -1432,6 +1432,11 @@ def _c_s2_manual_reply_safe(c: Ctx) -> tuple[bool, str, str, str]:
         "expiry": "reply_expires_at" in src and "cst_now(out[\"reply_expires_at\"]) < n" in src,
         "consume_once": "reply_token_hash=NULL" in src and "WHERE id=:i AND status='PUSHED'" in src,
         "unknown_exposure_blocked": "'PENDING','PUSHED','PLACED'" in src,
+        # CL-20261206-12：同bar多信号择一（不能靠唯一索引兜底）；
+        # EXIT_PENDING持仓须能上传CLOSE记录修正真实成本。
+        "multi_signal_pick_one": "_event(session, int(sid), \"CREATED\"" in src
+                                  and "break" in src[src.find("def create_from_intents"):src.find("def _has_active")],
+        "close_after_exit": "pos[\"status\"] not in (\"OPEN\", \"EXIT_PENDING\")" in src,
         "public_no_api_key": "include_router(manual_signals.public_router" in agg
                              and "manual_signals.public_router, prefix=\"\", tags=[\"manual-reply\"])" in agg,
         "protected_commands": "@router.post(\"/manual/commands\", dependencies=_auth)" in api,
