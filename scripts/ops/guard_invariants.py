@@ -1406,12 +1406,15 @@ def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
         tasks = c.rows("SELECT task_id, enabled FROM ops.scheduled_task "
                        "WHERE task_id IN ('s2_manual_tick','s2_manual_plan','s2_manual_review')")
         checks["task_dict"] = len(tasks) == 3
-        # 当前用户未提供公网地址：必须保持关闭。提供地址并由用户明确启用后，
-        # 只要求开关/地址一致，不强行阻止正式启用。
-        checks["off_without_address"] = not bool(st[0][1]) and not bool(st[0][0]) if st else False
+        # CL-20261206-09：关闭态允许预配置 HTTPS 回执地址（隧道自动同步），
+        # 但任何非空地址必须是 HTTPS；启用态必须有 HTTPS 地址。
+        url = str(st[0][1] or "") if st else ""
+        enabled = bool(st[0][0]) if st else False
+        checks["url_https_gate"] = bool(st) and (url == "" or url.startswith("https://")) \
+            and (not enabled or url.startswith("https://"))
     except Exception as exc:  # noqa: BLE001
         checks["schema_db"] = checks["setting_db"] = checks["task_dict"] = False
-        checks["default_off_without_url"] = checks["off_without_address"] = False
+        checks["default_off_without_url"] = checks["url_https_gate"] = False
     bad = [k for k, v in checks.items() if not v]
     return not bad, "S2人工扫描/PushPlus/离场提醒真实接线且默认关闭", \
         "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
