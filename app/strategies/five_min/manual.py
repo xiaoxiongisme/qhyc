@@ -273,6 +273,16 @@ def render_signal(row: dict[str, Any], *, base_url: str, token: str,
     return title, body
 
 
+def _send_pushplus(title: str, body: str) -> tuple[bool, str]:
+    """人工交易消息只走PushPlus，禁止进入通用spool造成过期信号补发。"""
+    from app.notify.pushplus import send_pushplus
+    try:
+        return (True, "pushplus") if send_pushplus(title, body) else (False, "none")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[manual] PushPlus异常: {type(exc).__name__}: {exc}")
+        return False, "none"
+
+
 def push_pending(session, *, now: datetime | None = None, send=None) -> int:
     """发送待推信号；成功才PUSHED，spool/失败仍PENDING，有效期由expire_stale截断。"""
     n = cst_now(now)
@@ -295,10 +305,7 @@ def push_pending(session, *, now: datetime | None = None, send=None) -> int:
                                  "reply_expires_at=:e, push_attempts=push_attempts+1, updated_at=now() WHERE id=:i"),
                             {"h": token_h, "e": row["expires_at"], "i": row["id"]})
             title, body = render_signal(row, base_url=cfg["public_base_url"], token=token, now=n)
-            if send is None:
-                from app.notify.pushplus import send_notify
-                send = lambda t, b: send_notify(t, b, source="s2_manual_signal")
-            ok, via = send(title, body)
+            ok, via = (send or _send_pushplus)(title, body)
             if ok:
                 session.execute(text("UPDATE manual_trading.signal SET status='PUSHED', pushed_at=now(), "
                                      "last_error=NULL, updated_at=now() WHERE id=:i"), {"i": row["id"]})
@@ -538,9 +545,7 @@ def push_exit_alerts(session, alerts: list[dict[str, Any]], *, now: datetime | N
         cfg = _setting(session, lock=True)
         if not cfg["enabled"] or not valid_base_url(cfg["public_base_url"]):
             return 0
-        if send is None:
-            from app.notify.pushplus import send_notify
-            send = lambda t, b: send_notify(t, b, source="s2_manual_exit")
+        send = send or _send_pushplus
         sent = 0
         for a in alerts:
             side = "多" if int(a["side"]) > 0 else "空"
