@@ -110,9 +110,10 @@ services:
       # 审计链：cloud.example.yaml 入库 + 改造台账记 diff；宿主 cloud.yaml 由运维维护。
       - ./config:/app/config:ro
     ports:
-      # 安全：仅绑宿主环回（与本地 compose 同策略）。API 在 key 为占位符时不鉴权，
-      # 绑 0.0.0.0 等于把 13 个 POST 写端点暴露到公网。外部访问走 ssh -L 或反向代理。
-      - "127.0.0.1:${API_PORT:-8000}:8000"
+      # 2026-12-06：改为绑定公网（去掉 127.0.0.1 前缀）。INTEGRATION_API_KEY 已配置真实值，
+      # 除 /health 与 /auth/login 外所有路由均走 X-API-Key / 会话 Cookie 鉴权（fail-closed），
+      # 绑 0.0.0.0 不再意味着裸奔。前端登录页输入 key 后签发 httpOnly 会话。
+      - "${API_PORT:-8000}:8000"
     # ★2026-10-08：原 healthcheck 用 `curl`，但**镜像内根本没有 curl**
     #   （`command -v curl` 无输出），导致容器恒为 unhealthy——**既有缺陷**，
     #   非本次改动引入。改用镜像自带的 python3 探测。
