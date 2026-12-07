@@ -160,7 +160,7 @@ def _open_day_set(session, start: date, end: date,
             synth.append(d)
     if synth:
         logger.warning(
-            "[v5x] 日历缺日由 bar 证据补齐 %s（futures_rule 止于 %s，疑似上游未发布；"
+            "[v5x] 日历缺日由 bar 证据补齐 {}（futures_rule 止于 {}，疑似上游未发布；"
             "CL-20261207-03）", [str(x) for x in sorted(synth)], seeded)
     return days, sorted(synth)
 
