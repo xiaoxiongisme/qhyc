@@ -11321,6 +11321,114 @@ def _c_cal_rule_coverage(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
 
 
+def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261207-04：夜盘 bar 映射到**下一交易日**，日历必须有前向覆盖。
+
+    M7 盲点：旧 ``DATA-CALENDAR-FRESH`` 只比「日历 vs daily_bar」，12-07 白天
+    两者同为 12-04 → lag=0 且播种新鲜 → PASS，但 V5X 夜盘 bar 需要 12-07/12-08
+    映射，``assign_td`` fail-loud 全天失败。此处直接判「此刻」：夜盘窗口内必须
+    有晚于今天的交易日，且近 2h 无日历未覆盖失败。
+    """
+    from datetime import date, datetime  # noqa: PLC0415
+    from zoneinfo import ZoneInfo  # noqa: PLC0415
+
+    label = "交易日历前向覆盖（夜盘下一交易日映射）"
+    bad: list[str] = []
+    obs: list[str] = []
+    now = datetime.now(ZoneInfo("Asia/Shanghai"))
+    seeded = c.scalar(
+        "SELECT value FROM cfg_calendar_seed_meta WHERE key='seeded_through'")
+    cal_max = c.scalar("SELECT max(trade_date) FROM futures_rule")
+
+    if not seeded or not cal_max:
+        bad.append("日历种子或 futures_rule 为空")
+    else:
+        try:
+            seed_d = date.fromisoformat(str(seeded)[:10])
+            if seed_d < now.date():
+                bad.append(f"seeded_through={seed_d} 落后今天 {now.date()}")
+            obs.append(f"seeded={seed_d} cal_max={cal_max}")
+        except ValueError:
+            bad.append(f"seeded_through 格式非法: {seeded}")
+
+        # 夜盘窗口（20:50–02:40）必须有晚于今天的交易日，否则今晚映射必失败
+        t = now.time()
+        in_night = t >= __import__("datetime").time(20, 50) or t <= __import__("datetime").time(2, 40)
+        if in_night:
+            nxt = c.scalar(
+                "SELECT count(*) FROM futures_rule WHERE trade_date > :t",
+                t=now.date())
+            if not nxt:
+                bad.append("夜盘窗口内 futures_rule 无晚于今天的交易日（下一交易日映射必失败）")
+            obs.append(f"夜盘前向交易日={nxt}")
+
+    # 动态：近 2h 不得有日历未覆盖导致的 V5X 失败（窗口化，不等历史衰减）
+    try:
+        n_fail = c.scalar("""
+            SELECT count(*) FROM ops.scheduled_task_run
+            WHERE started_at > now() - interval '2 hours'
+              AND task_id LIKE 'v5x%'
+              AND status = 'failed'
+              AND message LIKE '%官方交易日历未覆盖%'
+        """)
+        if n_fail:
+            bad.append(f"近 2h 有 {n_fail} 条 V5X 日历未覆盖失败")
+        obs.append(f"近2h失败={n_fail}")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"失败流水核查异常 {type(exc).__name__}: {str(exc)[:80]}")
+
+    return (
+        not bad,
+        "日历覆盖夜盘下一交易日且近 2h 无映射失败",
+        "; ".join(bad) if bad else " | ".join(obs),
+        "CL-20261207-04 前向覆盖 + 窗口内失败流",
+    )
+
+
+def _c_push_spool_writable(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261207-04：spool 降级目录必须宿主 scheduler(uid 1000) 与
+    容器 appuser(uid 10001) **双方**可写。
+
+    M7 伴生故障：pushplus 失败时 spool_write 抛 PermissionError，消息直接丢失，
+    ``via=none`` 被误判成「推送通道挂了」。此前守卫只查 spool 脚本接线，不查
+    落盘目录权限——「表建了没人读 / 目录建了没人能写」同源。
+    """
+    import os  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    label = "spool 降级目录宿主/容器双写权限"
+    bad: list[str] = []
+    obs: list[str] = []
+    d = Path(os.getenv("PUSH_SPOOL_DIR")
+             or (Path(os.getenv("QHYC_RUNTIME_DIR") or "/app/runtime") / "push_spool"))
+    if not d.is_dir():
+        bad.append(f"spool 目录不存在: {d}")
+    else:
+        st = d.stat()
+        def _writable(uid: int, gid: int) -> bool:
+            return bool(
+                (st.st_uid == uid and st.st_mode & 0o200)
+                or (st.st_gid == gid and st.st_mode & 0o020)
+                or (st.st_mode & 0o002))
+        host_ok = _writable(1000, 1001)     # ubuntu / ubuntu(scheduler)
+        app_ok = _writable(10001, 10001)    # appuser / appuser(container)
+        obs.append(f"owner={st.st_uid} group={st.st_gid} mode={oct(st.st_mode & 0o777)} "
+                   f"host={host_ok} app={app_ok}")
+        if not host_ok:
+            bad.append("宿主 scheduler(uid1000) 不可写 spool → 推送失败时消息丢失")
+        if not app_ok:
+            bad.append("容器 appuser(uid10001) 不可写 spool")
+        if not os.access(str(d / "_guard_probe"), os.W_OK) and not os.access(str(d), os.W_OK):
+            bad.append("当前进程对 spool 目录无写权限")
+
+    return (
+        not bad,
+        "spool 目录宿主 scheduler 与容器 appuser 双方可写",
+        "; ".join(bad) if bad else " | ".join(obs),
+        "CL-20261207-04 目录 owner/mode 静态判据（此刻可判定）",
+    )
+
+
 def _c_notify_category_routed(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261207-02：推送三级分级接线，交易时段 state 不得实发。
 
@@ -11407,6 +11515,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
     ("NOTIFY-CATEGORY-ROUTED", "推送三级分级（交易时段仅信号 / 状态盘前盘后汇总）", "block", _c_notify_category_routed),
+    ("CALENDAR-FORWARD-COVERAGE", "交易日历前向覆盖夜盘下一交易日（CL-20261207-04）", "block", _c_calendar_forward_coverage),
+    ("PUSH-SPOOL-WRITABLE", "spool 降级目录宿主/容器双写权限（CL-20261207-04）", "block", _c_push_spool_writable),
     # CL-20261129-06/07/08：模型权重口径与门控监控（生产缺陷修复，block）。
     ("ML-WEIGHT-DB-NO-OVERRIDE-ZERO", "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", "block", _c_ml_weight_db_no_override_zero),
     ("ML-ZERO-WEIGHT-INERT", "零权重模型不参与融合（幅度/波动/参与名单一致）", "block", _c_ml_zero_weight_inert),
