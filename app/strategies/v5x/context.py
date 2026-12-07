@@ -97,8 +97,47 @@ class V5XMarketData:
 
 
 # ---------------------------------------------------------------- 交易日历
-def load_open_days(session, start: date, end: date) -> np.ndarray:
-    """取官方开市日序列；日历不可用时 fail-loud，绝不退回停更的股票日历。"""
+def _seeded_through(session) -> date | None:
+    """已播种截止日（``cfg_calendar_seed_meta``，迁移 031）。缺失/异常返回 None。
+
+    语义来自 ``app/data/trade_calendar.py``：``futures_rule`` 只记**交易日**，
+    「无行」二义（休市 or 未来未播种），必须靠这个边界区分。
+    """
+    try:
+        v = session.execute(text(
+            "SELECT value FROM cfg_calendar_seed_meta WHERE key='seeded_through'"
+        )).scalar()
+    except Exception:  # noqa: BLE001 —— 迁移 031 未应用时退化
+        return None
+    if not v:
+        return None
+    try:
+        return date.fromisoformat(str(v)[:10])
+    except ValueError:
+        return None
+
+
+def _open_day_set(session, start: date, end: date,
+                  bar_days: Any = ()) -> tuple[set, list]:
+    """开市日集合 + 由 bar 证据补入的日期（升序）。
+
+    ``futures_rule`` 兼任「规则表」与「日历」，而它的当日行由 akshare 逐日发布
+    （``seed_futures_rule`` 每日 08:00 播种）。上游一旦延迟/漏发，日历就缺当日，
+    夜盘 bar 的 td 归属随即 fail-loud —— 2026-12-07 实证（CL-20261207-03）：
+
+      * ``akshare.futures_rule(date='20261207')`` 抛 ``No tables found``，表止于 12-04；
+      * 12-04 夜盘（21:00~次日 01:00）的下一交易日 12-07 不在日历里；
+      * ``assign_td`` 抛错 → ``v5x_scan`` 全天 13 次 failed、``v5x_close_scan`` 4 次、
+        ``v5x_hourly_brief`` 4 次，而 12-07 明明是交易日（bar 已到 15:00）。
+
+    修补口径（**只用证据、不猜未来**）：
+      ① 有 bar 且**非周末**的日期，若超出 ``seeded_through``，视为交易日并入日历
+         ——「该日有成交 bar」是数据事实，比规则表的发布节奏更可靠；
+      ② ``seeded_through`` 之内的缺行仍按官方语义「确定休市」，不被 bar 证据覆盖；
+      ③ 周末一律拒绝入历：周末无期货交易是公理，脏 bar（实测 2026-12-05 周六有
+         4 根 AO/SS 跨零点夜盘尾段，bucket 落自然日周六）不得把日历推开一天；
+      ④ 仍无法归属的夜盘 bar 继续 fail-loud（不引入「周一~周五」猜测）。
+    """
     rows = session.execute(text("""
         SELECT DISTINCT trade_date FROM public.futures_rule
         WHERE trade_date >= :a AND trade_date <= :b
@@ -108,7 +147,33 @@ def load_open_days(session, start: date, end: date) -> np.ndarray:
         raise ValueError(
             f"[fail-loud] futures_rule 交易日历为空：{start} ~ {end}；"
             "拒绝用旧 trade_calendar 或工作日猜测夜盘归属")
-    return np.array([np.datetime64(r[0], "D") for r in rows])
+    days = {r[0] for r in rows}
+    seeded = _seeded_through(session)
+    synth: list = []
+    for d in bar_days or ():
+        if d.weekday() >= 5:            # ③ 周末永不入历
+            continue
+        if seeded is not None and d <= seeded:   # ② 已确认区间：官方没说开市就是休市
+            continue
+        if d not in days:
+            days.add(d)
+            synth.append(d)
+    if synth:
+        logger.warning(
+            "[v5x] 日历缺日由 bar 证据补齐 %s（futures_rule 止于 %s，疑似上游未发布；"
+            "CL-20261207-03）", [str(x) for x in sorted(synth)], seeded)
+    return days, sorted(synth)
+
+
+def load_open_days(session, start: date, end: date,
+                   bar_days: Any = ()) -> np.ndarray:
+    """取官方开市日序列；日历不可用时 fail-loud，绝不退回停更的股票日历。
+
+    ``bar_days``：本批实际有 bar 的自然日（``load_market_data`` 已取过 bars 时传入），
+    用于在「规则表当日未发布」时以数据证据补齐（见 ``_open_day_set``）。
+    """
+    days, _ = _open_day_set(session, start, end, bar_days)
+    return np.array([np.datetime64(d, "D") for d in sorted(days)])
 
 
 def assign_td(buckets: pd.Series, open_days: np.ndarray) -> np.ndarray:
@@ -131,8 +196,8 @@ def assign_td(buckets: pd.Series, open_days: np.ndarray) -> np.ndarray:
     if missing.any():
         sample = pd.Timestamp(day[night][missing][0]).date()
         raise ValueError(
-            f"[fail-loud] 官方交易日历未覆盖 {sample} 的夜盘下一交易日；"
-            "拒绝钳到旧日期（请补 futures_rule）")
+            f"[fail-loud] 官方交易日历未覆盖 {sample} 的夜盘下一交易日"
+            f"（已并入 bar 证据仍无解）；拒绝钳到旧日期（请补 futures_rule）")
     mapped = day.copy()
     mapped[night] = open_days[idx]
     return mapped
@@ -478,13 +543,19 @@ def load_market_data(session, symbols: list[str], start: date, end: date, *,
         raise ValueError(
             "gate_lag=1 必须配 regime_mode='strict'：frozen 的全样本分位含前视，"
             "两者组合既不复现 V5X、也不可实盘")
-    open_days = load_open_days(session, start, end)
     bars = _load_bars(session, symbols, start, end, src)
+    # 先取 bars 再定日历：bar 的自然日是「该日确实开市」的硬证据，用于在
+    # futures_rule 尚未发布当日时补齐（CL-20261207-03，语义见 _open_day_set）。
+    bar_days = (sorted({b.date() for b in pd.to_datetime(bars["bucket"]).dropna()})
+                if len(bars) else [])
+    day_set, synth = _open_day_set(session, start, end, bar_days)
+    open_days = np.array([np.datetime64(d, "D") for d in sorted(day_set)])
     md = V5XMarketData(src=src, open_days=open_days)
     md.diagnostics = {
         "n_bars": int(len(bars)),
         "n_symbols": int(bars["symbol"].nunique()) if len(bars) else 0,
         "calendar_days": int(len(open_days)),
+        "calendar_synth_days": [str(x) for x in synth],
         "regime_mode": regime_mode,
         "gate_lag": int(gate_lag),
         "member_z_topn": MEMBER_Z_TOPN,
