@@ -272,8 +272,37 @@ def _ledger(source: str, channel: str, ok: bool, title: str) -> None:
             f"{type(exc).__name__}: {str(exc)[:120]}")
 
 
+# CL-20261207-02 推送分级：交易时段（日盘+夜盘）只放 signal/alert，state 抑制到盘前盘后。
+# 显式 opt-in：category="" 的旧调用点行为完全不变，避免一次性改 20+ 处引入回归。
+CAT_SIGNAL = "signal"
+CAT_STATE = "state"
+CAT_ALERT = "alert"
+_VALID_CATEGORIES = frozenset({CAT_SIGNAL, CAT_STATE, CAT_ALERT})
+
+
+def _state_suppressed_now() -> bool:
+    """是否处于交易时段（含夜盘延续）——state 类消息在此期间不实际发送。
+
+    判定失败时按「可推」处理：宁可多推一条状态，也不能因推送层异常让用户
+    失去系统存活回执（CL-20261110-21 的原始约束）。
+    """
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        from app.ingest.trading_window import is_collection_window
+        # 必须显式带上海时区：容器系统时区若为 UTC，naive now() 会被
+        # trading_window 当成上海时间，导致夜盘/日盘判定整体错 8 小时。
+        return bool(is_collection_window(
+            datetime.now(ZoneInfo("Asia/Shanghai"))))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[notify] 交易时段判定失败，state 按可推处理: "
+                       f"{type(exc).__name__}: {str(exc)[:120]}")
+        return False
+
+
 def send_notify(title: str, content: str, fallback_webhook: str = "",
-                source: str = "") -> tuple[bool, str]:
+                source: str = "", category: str = "") -> tuple[bool, str]:
     """统一发送入口：主通道 pushplus → 失败降级备用 webhook → 仍失败落 spool。
 
     返回 (是否送达, 实际通道名)。``source`` 标记来源（alert / v5x / brief…），
@@ -283,6 +312,14 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
     ``ok=False`` 当作"本轮未送达"处理（重试计数/信号补发逻辑不变），但消息
     不再永久丢失：``push_spool_replay`` 会在通道恢复后补发。
     """
+    # CL-20261207-02：state 在交易时段只留痕不发送。
+    # 返回 True 是刻意的——调用方据此写去重留痕，下一轮不会重试/误报推送失败；
+    # channel="suppressed" 让流水可见「消息被分级拦截」而非「 silently lost」。
+    if category == CAT_STATE and _state_suppressed_now():
+        _ledger(source or "state", "suppressed", True, title)
+        logger.info(f"[notify] state 交易时段抑制（盘前/盘后汇总）: {title}")
+        return True, "suppressed:state-in-session"
+
     if send_pushplus(title, content):
         _ledger(source, "pushplus", True, title)
         return True, "pushplus"

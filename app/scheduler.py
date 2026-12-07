@@ -120,6 +120,7 @@ from app.strategies.fusion_signal import (
     FusionSignalLog,
 )
 from app.notify import send_notify
+from app.notify.pushplus import CAT_SIGNAL  # CL-20261207-02
 
 
 def _predict_job(session, symbols: list[str], label: str) -> int:
@@ -785,7 +786,8 @@ def _deliver(title: str, content: str, settings) -> bool:
       V3.4 自 2026-11-06 起停用（``fusion_v34_live_enabled=f``），本函数在生产
       不可达；若将来要复活 V3.4，必须补一个持久化留痕表，否则闸门跨重启失效。
     """
-    ok, via = send_notify(title, content, settings.fusion.fallback_webhook)
+    ok, via = send_notify(title, content, settings.fusion.fallback_webhook,
+                          category=CAT_SIGNAL)
     if not ok:
         logger.warning(f"[fusion] 推送未送达: {title}（via={via}）")
     if ok:
@@ -1162,6 +1164,19 @@ def _v5x_hourly_brief_job() -> dict | None:
     now = datetime.now(_SH_TZ)
     from app.ingest.trading_window import is_hourly_collection_allowed
     if not is_hourly_collection_allowed(now):
+        # CL-20261207-02：交易时段 state 已抑制，非交易时段的 03/08/16/20
+        # 四个窗口补一条状态汇总——否则用户整段看不到系统存活回执。
+        from app.ingest.trading_window import is_collection_window
+        if now.hour in (3, 8, 16, 20) and not is_collection_window(now):
+            label = now.replace(minute=0, second=0, microsecond=0)
+            from app.strategies.v5x.brief import push_state_digest
+            try:
+                with session_scope() as s:
+                    return push_state_digest(
+                        s, label, {"symbols": 38, "attempts": "状态汇总"})
+            except Exception as e:  # noqa: BLE001 —— 同简报纪律：失败必须外抛
+                logger.exception(f"[scheduler] v5x 状态汇总失败：{e}")
+                raise
         return
     # top-of-hour 标签（与收盘简报的分钟级标签区分，去重键用整点）
     label = now.replace(minute=0, second=0, microsecond=0)

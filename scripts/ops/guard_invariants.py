@@ -11265,7 +11265,86 @@ def _c_health_ready_ratio(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, obs, ("" if not bad else "；".join(bad))
 
 
+def _c_notify_category_routed(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261207-02：推送三级分级接线，交易时段 state 不得实发。
+
+    静态判据保证「代码真接线」，动态判据以最近一条 ``suppressed`` 流水为界，
+    只衡量抑制生效**之后**有没有交易时段实发 state——不拿改造前的历史流水
+    凑数，也不需要等时间窗口衰减（skill 铁律 #6）。
+    """
+    from datetime import datetime  # noqa: PLC0415
+
+    from app.ingest.trading_window import is_collection_window  # noqa: PLC0415
+
+    label = "推送三级分级（交易时段仅信号 / 状态盘前盘后汇总）"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+
+    def _src(rel: str) -> str:
+        return (root / rel).read_text(encoding="utf-8", errors="ignore")
+
+    nt = _src("app/notify/pushplus.py")
+    for needle in ('CAT_SIGNAL = "signal"', 'CAT_STATE = "state"',
+                   'CAT_ALERT = "alert"', "category: str = \"\"",
+                   'category == CAT_STATE and _state_suppressed_now()',
+                   '"suppressed"'):
+        if needle not in nt:
+            bad.append(f"pushplus.py 缺分级接线 {needle}")
+
+    brief = _src("app/strategies/v5x/brief.py")
+    if brief.count("send_notify(") < 3:
+        bad.append("brief.py 分级后 send_notify 调用不足 3 处（交易/状态/汇总）")
+    if "category=CAT_SIGNAL" not in brief or "category=CAT_STATE" not in brief:
+        bad.append("brief.py 交易/状态未分别标注 category")
+    if "def push_state_digest" not in brief or "_KIND_STATE_DIGEST" not in brief:
+        bad.append("brief.py 缺盘前盘后状态汇总入口")
+    obs.append(f"brief_send_notify_x{brief.count('send_notify(')}")
+
+    for rel, needle in (
+        ("app/strategies/v5x/live.py", "category=CAT_SIGNAL"),
+        ("app/strategies/v5x/snapshot.py", "category=CAT_STATE"),
+        ("app/strategies/five_min/brief.py", "category=CAT_SIGNAL"),
+        ("app/strategies/five_min/manual.py", "category=CAT_STATE"),
+        ("app/ops/alerting.py", "category=CAT_ALERT"),
+        ("app/scheduler.py", "push_state_digest"),
+    ):
+        if needle not in _src(rel):
+            bad.append(f"{rel} 缺 {needle}")
+
+    # 动态：以最近一条抑制流水为界，其后不得有交易时段实发状态。
+    try:
+        boundary = c.session.execute(text("""
+            SELECT sent_at FROM ops.push_send_ledger
+            WHERE channel = 'suppressed'
+            ORDER BY sent_at DESC LIMIT 1
+        """)).scalar()
+        if boundary is None:
+            obs.append("抑制流水=0（尚无交易时段 state，仅静态判定）")
+        else:
+            rows = c.session.execute(text("""
+                SELECT sent_at, title FROM ops.push_send_ledger
+                WHERE sent_at > :t AND title LIKE '[系统状态]%'
+                  AND channel IN ('pushplus', 'webhook')
+                ORDER BY sent_at DESC LIMIT 20
+            """), {"t": boundary}).fetchall()
+            leaked = []
+            for ts, title in rows:
+                t = ts if isinstance(ts, datetime) else datetime.fromisoformat(str(ts))
+                if is_collection_window(t):
+                    leaked.append(str(title)[:40])
+            if leaked:
+                bad.append(f"抑制生效后交易时段仍实发 state: {leaked[:3]}")
+            obs.append(f"抑制后实发样本={len(rows)} 违规={len(leaked)}")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"流水核查失败 {type(exc).__name__}: {str(exc)[:100]}")
+
+    return not bad, ("交易时段 state 抑制 + 盘前盘后汇总全接线，抑制后零实发",
+                     "; ".join(bad) if bad else " | ".join(obs))
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
+    ("NOTIFY-CATEGORY-ROUTED", "推送三级分级（交易时段仅信号 / 状态盘前盘后汇总）", "block", _c_notify_category_routed),
     # CL-20261129-06/07/08：模型权重口径与门控监控（生产缺陷修复，block）。
     ("ML-WEIGHT-DB-NO-OVERRIDE-ZERO", "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", "block", _c_ml_weight_db_no_override_zero),
     ("ML-ZERO-WEIGHT-INERT", "零权重模型不参与融合（幅度/波动/参与名单一致）", "block", _c_ml_zero_weight_inert),

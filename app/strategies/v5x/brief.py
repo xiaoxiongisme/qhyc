@@ -224,6 +224,7 @@ def _push_pair(session, label: datetime, summary: dict, *, kind: str,
     """同一轮发两条：**交易信息**与**系统状态**；各自去重、各自留痕。"""
     from app.core.config import get_settings
     from app.notify import send_notify
+    from app.notify.pushplus import CAT_SIGNAL, CAT_STATE
 
     hour_key = label.strftime("%Y-%m-%d %H:00")
     trade_title, trade_content = build_trade_brief(session, label)
@@ -245,7 +246,8 @@ def _push_pair(session, label: datetime, summary: dict, *, kind: str,
     elif _trade_seen(hour_key):
         pass                       # 本小时交易信息已送达
     else:
-        ok, via_t = send_notify(trade_title, trade_content, fallback)
+        ok, via_t = send_notify(trade_title, trade_content, fallback,
+                                category=CAT_SIGNAL)
         if ok:
             _claim_trade(hour_key)
             sent_trade, via = True, via_t
@@ -255,7 +257,8 @@ def _push_pair(session, label: datetime, summary: dict, *, kind: str,
     if _brief_seen_kind(kind, hour_key):
         pass
     else:
-        ok, via_s = send_notify(sys_title, sys_content, fallback)
+        ok, via_s = send_notify(sys_title, sys_content, fallback,
+                                category=CAT_STATE)
         if ok:
             _claim_brief_kind(kind, hour_key)
             sent_sys, via = True, via_s
@@ -328,6 +331,37 @@ def _close_brief_present_for_hour(session, label: datetime) -> bool:
 
 #: 每小时状态简报去重键（与收盘简报/交易信息区分）
 _KIND_HOURLY = "v5x_hourly_brief"
+
+#: CL-20261207-02 盘前/盘后状态汇总去重键
+_KIND_STATE_DIGEST = "v5x_state_digest"
+
+
+def push_state_digest(session, label: datetime, summary: dict,
+                      *, do_push: bool = True) -> dict[str, Any]:
+    """非交易时段的状态汇总（盘前 08 / 盘后 16 / 夜盘前 20 / 夜盘后 03）。
+
+    CL-20261207-02：交易时段内 state 被 send_notify 抑制，这里提供唯一的
+    状态回执窗口。复用 ``build_brief`` 的唯一内容路径，不另写一套状态文本；
+    按 ``(日期, 小时)`` 去重，一个窗口最多一条，避免把降噪做成新刷屏。
+    """
+    from app.notify import send_notify
+    from app.notify.pushplus import CAT_STATE
+
+    key = label.strftime("%Y-%m-%d-%H")
+    if _brief_seen_kind(_KIND_STATE_DIGEST, key):
+        return {"sent": False, "skip": "本窗口状态汇总已推送", "key": key}
+
+    sys_title, sys_content = build_brief(session, label, summary)
+    if not do_push:
+        return {"sent": False, "skip": "dry-run", "title": sys_title, "key": key}
+
+    from app.core.config import get_settings
+    fallback = getattr(get_settings().fusion, "fallback_webhook", "") or ""
+    ok, via = send_notify(sys_title, sys_content, fallback, category=CAT_STATE)
+    if not ok:
+        raise RuntimeError(f"状态汇总推送失败 via={via}（未留痕，下一轮可重试）")
+    _claim_brief_kind(_KIND_STATE_DIGEST, key)
+    return {"sent": True, "via": via, "title": sys_title, "key": key}
 
 
 def push_periodic_brief(session, label: datetime, summary: dict,

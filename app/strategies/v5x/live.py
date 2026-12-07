@@ -929,6 +929,7 @@ def run_v5x_scan(session, *, now: datetime | None = None,
 
     from app.core.config import get_settings
     from app.notify import send_notify
+    from app.notify.pushplus import CAT_SIGNAL  # CL-20261207-02
 
     # 备用通道：与 V3.4（scheduler._fusion_scan_job）共用同一个配置项。
     # V5X 接管唯一推送源后若漏传这一项，pushplus 一旦限流/故障就没有降级路径
@@ -962,7 +963,7 @@ def run_v5x_scan(session, *, now: datetime | None = None,
     title, content = format_message(unsent, retry=retry, batch=batch,
                                    brake_note=brake_note, positions=positions,
                                    cumulative=cumulative)
-    ok, via = send_notify(title, content, fallback)
+    ok, via = send_notify(title, content, fallback, category=CAT_SIGNAL)
     _mark_notify(session, unsent, ok, via)
     session.commit()
     logger.info(f"[v5x.live] 推送 {len(unsent)} 条（{via}"

@@ -577,8 +577,9 @@ def build_plan(session, *, now: datetime | None = None) -> dict[str, Any]:
         candidates = [{k: r[k] for k in ("symbol", "side", "state", "close", "trigger_px",
                                          "stop_px", "atr", "dist_atr")} for r in rows if r["side"]]
         title, body = _render_plan(candidates, cst_now(now))
-        from app.notify.pushplus import send_notify
-        ok, via = send_notify(title, body, source="s2_manual_plan")
+        from app.notify.pushplus import CAT_STATE, send_notify
+        ok, via = send_notify(title, body, source="s2_manual_plan",
+                              category=CAT_STATE)
         _event(session, None, "PLAN", {"candidates": len(candidates), "sent": ok})
     return {"sent": ok, "via": via, "candidates": len(candidates)}
 
@@ -623,8 +624,9 @@ def build_review(session, *, now: datetime | None = None) -> dict[str, Any]:
                   f"- 待补开仓记录：{unreported}\n\n"
                   "请上传成交截图或CSV/JSON记录，确认真实成交价、手续费与最终R。"
                   "PLACED未成交前仍占用信号额度；隔夜持仓须确认EVX止损。")
-        from app.notify.pushplus import send_notify
-        ok, via = send_notify(title, body, source="s2_manual_review")
+        from app.notify.pushplus import CAT_STATE, send_notify
+        ok, via = send_notify(title, body, source="s2_manual_review",
+                              category=CAT_STATE)
         _event(session, None, "REVIEW", {"counts": counts, "sent": ok})
     return {"sent": ok, "via": via, "counts": counts, "open_positions": open_positions,
             "reports": reports, "unreported": unreported}
