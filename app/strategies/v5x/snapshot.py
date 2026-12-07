@@ -300,6 +300,7 @@ def push_snapshot(session=None, asof: date | None = None) -> dict:
     """计算 + 推送（调度器每日收盘后调用）。推送失败**外抛**，不静默。"""
     from app.core.config import get_settings
     from app.notify import send_notify
+    from app.notify.pushplus import CAT_STATE  # CL-20261207-02
 
     if session is None:
         with session_scope() as s:
@@ -309,7 +310,8 @@ def push_snapshot(session=None, asof: date | None = None) -> dict:
     text = format_snapshot(snap)
     # 备用通道与交易信号共用同一个配置项（CL-20261109-06 的教训：漏传 = 单点）
     fallback = getattr(get_settings().fusion, "fallback_webhook", "") or ""
-    ok, via = send_notify("[qhyc V5X] 理论持仓", text, fallback)
+    ok, via = send_notify("[qhyc V5X] 理论持仓", text, fallback,
+                          category=CAT_STATE)
     logger.info(f"[v5x] 持仓快照推送 ok={ok} via={via} n={len(snap.get('rows') or [])}")
     if not ok:
         raise RuntimeError(f"V5X 持仓快照推送失败（pushplus + fallback 均未送达，via={via}）")

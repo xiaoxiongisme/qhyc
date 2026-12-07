@@ -1128,13 +1128,14 @@ def send_alert(title: str, content: str, cfg: AlertConfig | None = None,
         return False, "日推送配额已用尽（上限 {0} 条）".format(cfg.max_per_day)
     try:
         from app.core.config import get_settings
-        from app.notify.pushplus import send_notify
+        from app.notify.pushplus import CAT_ALERT, send_notify
 
         # CL-20261112-06 P1：此前 send_alert 从不传 fallback_webhook，
         # 于是即便用户配了 fusion.fallback_webhook，运维告警也仍是单点。
         # 其余链路（V5X live/brief、scheduler）都传了，只有这里漏了。
         fallback = getattr(get_settings().fusion, "fallback_webhook", "") or ""
-        ok, msg = send_notify(title, content, fallback, source="alert")
+        ok, msg = send_notify(title, content, fallback, source="alert",
+                              category=CAT_ALERT)
         return bool(ok), msg
     except Exception as e:
         return False, "推送通道异常: {0}".format(str(e)[:160])

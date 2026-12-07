@@ -116,10 +116,11 @@ def _day_claims(kind: str, day: date) -> int:
 
 
 def _send(title: str, body: str) -> tuple[bool, str]:
-    from app.notify.pushplus import send_notify
+    from app.notify.pushplus import CAT_SIGNAL, send_notify
 
     try:
-        return send_notify(title, body, source="five_min_s2")
+        return send_notify(title, body, source="five_min_s2",
+                           category=CAT_SIGNAL)
     except Exception as exc:  # noqa: BLE001 —— 推送永不影响主流程
         logger.warning(f"[5m.brief] send_notify 异常: {type(exc).__name__}: {exc}")
         return False, "error"
