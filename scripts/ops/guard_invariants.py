@@ -11339,8 +11339,12 @@ def _c_notify_category_routed(c: Ctx) -> tuple[bool, str, str, str]:
     except Exception as exc:  # noqa: BLE001
         bad.append(f"流水核查失败 {type(exc).__name__}: {str(exc)[:100]}")
 
-    return not bad, ("交易时段 state 抑制 + 盘前盘后汇总全接线，抑制后零实发",
-                     "; ".join(bad) if bad else " | ".join(obs))
+    return (
+        not bad,
+        "交易时段 state 抑制 + 盘前盘后汇总全接线，抑制后零实发",
+        "; ".join(bad) if bad else " | ".join(obs),
+        "CL-20261207-02 静态接线 + suppressed 流水之后的动态判据",
+    )
 
 
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
