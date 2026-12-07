@@ -11265,6 +11265,62 @@ def _c_health_ready_ratio(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, obs, ("" if not bad else "；".join(bad))
 
 
+def _c_cal_rule_coverage(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261207-03：V5X 交易日历不得被 futures_rule 的发布节奏掐死。
+
+    为什么钉
+    --------
+    ``futures_rule`` 兼任「规则表」与「交易日历」，其当日行由 akshare 逐日发布。
+    2026-12-07 上游漏发（``akshare.futures_rule(date='20261207')`` → ``No tables
+    found``），表止于 12-04，而同一天明明有 152 根 60m bar —— 旧实现里
+    ``assign_td`` 直接 fail-loud，``v5x_scan`` 全天 13 次失败、``v5x_close_scan``
+    4 次、``v5x_hourly_brief`` 4 次，现役策略整天没有快照。
+
+    断言（两道，都衡量**此刻**的行为）
+      · ① 规则表滞后：近 15 天有 bar 的工作日里，晚于 ``max(futures_rule)`` 的
+        不超过 2 个（超过 = seed 上游真的断了，系统正在靠 bar 证据兜底）；
+      · ② 兜底真生效：对「有 bar 但表里没有」的最近一日调用
+        ``context._open_day_set``，该日必须出现在返回集合中（防「补丁写了没接线」）。
+    """
+    from datetime import date, timedelta  # noqa: PLC0415
+
+    label = "V5X 日历：futures_rule 未发布当日时由 bar 证据补齐"
+    bad: list[str] = []
+    obs: list[str] = []
+
+    t_rule = c.scalar("SELECT max(trade_date) FROM public.futures_rule")
+    rows = c.rows(
+        "SELECT DISTINCT bucket::date AS d FROM l2_adj.bar_60m_ba "
+        "WHERE bucket >= now() - interval '15 days'")
+    bar_days = sorted({r[0] for r in rows if r[0] is not None})
+    if not t_rule or not bar_days:
+        return True, label, "规则表或 bar 为空，跳过", "规则表/bar 无数据，无法判定（不计失败）"
+
+    t_bar = max(bar_days)
+    missing = [d for d in bar_days if d.weekday() < 5 and d > t_rule]
+    obs.append(f"rule≤{t_rule} / bar≤{t_bar} / 待补 {[str(x) for x in missing]}")
+    if len(missing) > 2:
+        bad.append(
+            f"futures_rule 落后于 bar 证据 {len(missing)} 个交易日（{missing[-1]}），"
+            "疑似 seed_futures_rule 上游断供，日历已在靠 bar 兜底")
+
+    if missing:
+        target = missing[-1]
+        try:
+            from app.strategies.v5x.context import _open_day_set  # noqa: PLC0415
+
+            days, synth = _open_day_set(
+                c.session, target - timedelta(days=1), target + timedelta(days=1), [target])
+            if target in days:
+                obs.append(f"{target} 由 bar 证据解析成功（synth={[str(x) for x in synth]}）")
+            else:
+                bad.append(f"{target} 有 bar 却仍解析不出交易日（补丁未接线）")
+        except Exception as exc:  # noqa: BLE001
+            bad.append(f"兜底解析失败 {type(exc).__name__}: {str(exc)[:120]}")
+
+    return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
+
+
 def _c_notify_category_routed(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261207-02：推送三级分级接线，交易时段 state 不得实发。
 
@@ -11348,6 +11404,8 @@ def _c_notify_category_routed(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
+    # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
+    ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
     ("NOTIFY-CATEGORY-ROUTED", "推送三级分级（交易时段仅信号 / 状态盘前盘后汇总）", "block", _c_notify_category_routed),
     # CL-20261129-06/07/08：模型权重口径与门控监控（生产缺陷修复，block）。
     ("ML-WEIGHT-DB-NO-OVERRIDE-ZERO", "DB 权重不得提权 config 否决模型（xgb_pool 保持 0）", "block", _c_ml_weight_db_no_override_zero),
