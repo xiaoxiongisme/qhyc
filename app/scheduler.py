@@ -2336,6 +2336,17 @@ def _seed_futures_rule_job() -> None:
     `day_already_seeded()` 直接跳过。因此每日重跑安全、可重复。
 
     回看窗口：默认 14 天（SEED_RULE_LOOKBACK_DAYS），避免库被清空时从 2015 年全量重扫。
+
+    前瞻窗口（CL-20261208-01，2026-12-08）：**必须显式传 ``--end``**。脚本 ``--end``
+    默认取 ``today``，而 V5X 夜盘 bar 归属**下一交易日**（``assign_td`` 用 day+1），
+    故 08:00 单点补种在结构上永远补不到今晚夜盘需要的那个交易日 —— 这是 M7 每天
+    都会重演的根因，不是偶发数据源延迟。此处前瞻 ``SEED_RULE_FORWARD_DAYS`` 天
+    （默认 3，覆盖周末+节假日），akshare 对未发布未来日返回 "No tables found"，
+    脚本按非交易日跳过、且 ``seeded_through`` 取 ``min(actual_max, end)`` 不会把
+    未获取到的日期伪装成"已确认休市"，因此前瞻是安全的。
+
+    配合傍晚二次窗口（见注册处 cron）：数据源实测 20:25 前后才发布次日规则，
+    08:00 那次拿不到属正常，20:00/20:25/20:45 三次窗口保证 21:00 夜盘开盘前就位。
     """
     import sys as _sys
     from datetime import date as _date, timedelta as _td
@@ -2345,8 +2356,10 @@ def _seed_futures_rule_job() -> None:
         logger.error(f"[scheduler][ASSET] 找不到播种脚本 {script}")
         return
     lb = int(os.getenv("SEED_RULE_LOOKBACK_DAYS", "14"))
+    fw = int(os.getenv("SEED_RULE_FORWARD_DAYS", "3"))
     since = (_date.today() - _td(days=lb)).isoformat()
-    cmd = [_sys.executable, str(script), "--since", since]
+    until = (_date.today() + _td(days=fw)).isoformat()
+    cmd = [_sys.executable, str(script), "--since", since, "--end", until]
     logger.info(f"[scheduler] seed_futures_rule start: {' '.join(cmd)}")
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
@@ -3230,8 +3243,17 @@ def _build_scheduler() -> BlockingScheduler:
     # 时刻必须**早于 08:30 盘前门**：门会校验"规则是否过期"，若本作业晚于门运行，
     # 门读到的是昨日规则 → 判 UNKNOWN 阻塞。2026-10-27 前此作业根本不存在，
     # 播种纯靠人工，最后一次 2026-10-08 后停更 19 天。
-    _srh = int(os.getenv("SEED_RULE_CRON_HOUR", "8"))
-    _srm = int(os.getenv("SEED_RULE_CRON_MINUTE", "0"))
+    #
+    # CL-20261208-01（2026-12-08 P0）：**必须多窗口**。akshare 的 futures_rule 实测
+    # 在 20:25 前后才发布次日规则（12-07 与 12-08 均如此，12-08 19:40 查 12-09 仍
+    # 返回 "No tables found"），而 08:00 那次必然拿不到 —— 而 V5X 夜盘 bar 归属下一
+    # 交易日，缺它就整晚 ``assign_td`` fail-loud（M7 每天重演的形状）。故：
+    #   08:00 / 08:25 —— 早于 08:30 盘前门的主窗口（08:25 为 08:00 失败的二次机会）
+    #   20:00 / 20:25 / 20:45 —— 傍晚窗口，保证 21:00 夜盘开盘前次日规则就位
+    # 交叉积（hour×minute）会产生 08:45 一个多余时点：脚本按日幂等（已播种直接跳过），
+    # 代价是几次空跑，可接受；换来的是不依赖单一时刻的鲁棒性。
+    _srh = os.getenv("SEED_RULE_CRON_HOURS", "8,20")
+    _srm = os.getenv("SEED_RULE_CRON_MINUTES", "0,25,45")
     sched.add_job(
         _seed_futures_rule_job,
         trigger=CronTrigger(hour=_srh, minute=_srm, timezone=settings.env.TZ),
@@ -3241,8 +3263,8 @@ def _build_scheduler() -> BlockingScheduler:
         coalesce=True,
         misfire_grace_time=1800,
     )
-    logger.info(f"[scheduler] registered seed_futures_rule at {_srh:02d}:{_srm:02d} "
-                f"(须早于盘前门 08:30)")
+    logger.info(f"[scheduler] registered seed_futures_rule at hours={_srh} "
+                f"minutes={_srm} (08:xx 须早于盘前门 08:30；20:xx 覆盖夜盘次日规则)")
 
     # ---- 2026-10-28 同类治理：把另外 3 个"纯手工、无调度"的字典/采集脚本纳入调度 ----
     # 排查方法：按各表业务日期/updated_at 做全库新鲜度扫描。主数据链路（daily_bar /
