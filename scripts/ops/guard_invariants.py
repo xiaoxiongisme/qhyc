@@ -6541,7 +6541,11 @@ MIG_PROC_BASELINE: dict[str, dict[str, str]] = {
         "tradable_scope_array": "053-S3 品种口径（白名单∪持仓豁免）",
         "cum_offset_baseline": "042 四维触发签名 Σcum_offset",
         "nseg_baseline": "042 四维触发签名 段数",
-        "b.bucket >= %L::timestamptz": "065/066 增量下界刷新最后一个桶",
+        # 105 / CL-20261208-07：065 的 token `b.bucket >= %L::timestamptz`（只自愈最后一根）
+        # 已被替换为「45 天变更集」判据。若有人拿 065/066/081 的旧过程体覆盖回来，
+        # 下面两个 token 会一起消失 —— 报「105 增量自愈窗口被回退」。
+        "least(%L::timestamptz, now() - interval": "105 增量下界推广到 45 天变更集",
+        "[BA-REVISION-HEAL]": "105 修订跟随可观测（修复数留痕）",
     },
     "public.sp_build_l2_roll_segment(text,boolean,text)": {
         "least(t.bucket +": "055 跨休市上界 clamp",
