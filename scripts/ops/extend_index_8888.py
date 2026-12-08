@@ -115,6 +115,12 @@ REBUILD_LOOKBACK_DAYS = 5
 #: 自动重建的备份表（带 rebuild_run/variety_code/rebuilt_at 额外列）。
 REBUILD_BAK_TABLE = "public.bak_8888_auto_rebuild"
 
+#: ``_varieties`` 的取数窗口（自然日）。必须显著大于 :data:`DORMANT_DAYS` 与
+#: ``SEAM_LOOKBACK_DAYS``，否则会把「暂时停写但仍在合约层交易」的品种挤出目标集。
+#: CL-20261208-04：该窗口只是 **性能护栏**（让 ts 索引与 chunk 剪枝生效），
+#: 不再是品种集合的定义来源 —— 口径内品种由 ``l3_ref.tradable_variety`` 兜底并集。
+VARIETY_LOOKBACK_DAYS = 45
+
 
 def _connect():
     from load_local_csv_1min import _load_db_creds  # noqa: E402
@@ -124,12 +130,48 @@ def _connect():
 
 
 def _varieties(cur) -> list[str]:
-    cur.execute(r"""
-        SELECT DISTINCT regexp_replace(symbol, '8888$', '') AS v
-        FROM l0_raw.minute_bar
-        WHERE layer = 'index' AND symbol ~ '^[A-Za-z]+8888$'
-        ORDER BY 1
-    """)
+    """目标品种集合。
+
+    CL-20261208-04（PG OOM 根治之一）
+    ---------------------------------
+    旧实现是**无时间窗口**的 ``SELECT DISTINCT regexp_replace(...) FROM
+    l0_raw.minute_bar WHERE layer='index' ...``。``minute_bar`` 是 282 个 chunk 的
+    hypertable、index 层累计 **6195 万行**（实测 2004-12-22 起），去重必须把
+    ``regexp_replace`` 在每一行上算一遍再做 HashAggregate ⇒ 实测 **>120s**
+    （2026-12-08 直接跑成 SIGTERM），且 HashAggregate 是 ``work_mem`` 大户：
+    64MB 时代它就是撞爆 4GB cgroup 的主要内存节点之一。
+
+    改法两条，语义不变而代价降两档：
+
+    1. 加 ``ts >= now() - VARIETY_LOOKBACK_DAYS`` —— 关键不是「少扫几行」，而是让
+       ``minute_bar_ts_idx (ts DESC)`` 生效、Timescale 只保留近期 chunk。
+       实测 62M 行 → 60 万行，**>120s → 2.3s**。
+    2. ``UNION l3_ref.tradable_variety`` —— 补上「窗口化」引入的循环依赖：若某品种
+       因故障停写超过窗口，纯窗口化会让它**永久退出目标集**、再也修不回来
+       （这正是 ``_seam_anchor`` 30 天回溯的形态）。口径内品种是权威清单（38 行），
+       代价可忽略，且口径内品种永不因停写而失联。
+    """
+    has_scope = cur.execute(
+        "SELECT to_regclass('l3_ref.tradable_variety') IS NOT NULL").fetchone()[0]
+    if has_scope:
+        cur.execute(r"""
+            SELECT DISTINCT regexp_replace(symbol, '8888$', '') AS v
+            FROM l0_raw.minute_bar
+            WHERE layer = 'index' AND symbol ~ '^[A-Za-z]+8888$'
+              AND ts >= now() - make_interval(days => %s)
+            UNION
+            SELECT variety_code FROM l3_ref.tradable_variety
+            WHERE effective_to IS NULL OR effective_to >= current_date
+            ORDER BY 1
+        """, (VARIETY_LOOKBACK_DAYS,))
+    else:
+        cur.execute(r"""
+            SELECT DISTINCT regexp_replace(symbol, '8888$', '') AS v
+            FROM l0_raw.minute_bar
+            WHERE layer = 'index' AND symbol ~ '^[A-Za-z]+8888$'
+              AND ts >= now() - make_interval(days => %s)
+            ORDER BY 1
+        """, (VARIETY_LOOKBACK_DAYS,))
     return [r[0] for r in cur.fetchall()]
 
 
@@ -219,11 +261,19 @@ def _seam_anchor(cur, variety: str):
     last = _last_index(cur, variety)
     if last is None:
         return None
+    # CL-20261208-04：日界用「左闭右开 ts 区间」而不是 ``ts::date = d``。
+    # ``ts::date`` 把 ts 包进函数 ⇒ Timescale **无法做 chunk 剪枝**，实测单次
+    # 1896ms（扫全部 282 个 chunk）；换成裸 ts 区间后 5.4ms（只碰 1~2 个 chunk）。
+    # 时区基准取真实 timestamptz 自带的 tzinfo，与 ``GROUP BY ts::date`` 的
+    # 会话时区语义保持一致，不引入隐式时区偏移。
+    _tz = last[0].tzinfo
     for d, mx in cands:
+        _d0 = datetime.combine(d, dtime.min, tzinfo=_tz)
+        _d1 = _d0 + timedelta(days=1)
         cur.execute(
             "SELECT max(ts) FROM l0_raw.minute_bar "
-            "WHERE layer='contract' AND variety_code=%s AND ts::date=%s",
-            (variety, d))
+            "WHERE layer='contract' AND variety_code=%s AND ts >= %s AND ts < %s",
+            (variety, _d0, _d1))
         cmx = cur.fetchone()[0]
         # 合约层该日无数据（整日缺失）→ 不能作为接缝锚点
         if cmx is None:
@@ -469,9 +519,13 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
     # ---- 2) 接缝对齐：用「最后一个完整交易日」求常数 delta（CL-20261110-01）----
     # seam_day 由 _seam_anchor 给出，绝不能退化成 last_ts.date()：
     # 那天可能只有 1~2 根，重叠不足 10 会让整个 8888 层永久冻结。
+    # CL-20261208-04：``ts::date = seam_day`` → 裸 ts 区间（理由同 _seam_anchor，
+    # 实测 1260ms → 1.3ms；本查询每个品种跑一次，82 品种累计约 100s）。
+    _sd0 = datetime.combine(seam_day, dtime.min, tzinfo=last_ts.tzinfo)
+    _sd1 = _sd0 + timedelta(days=1)
     cur.execute("SELECT ts, close FROM l0_raw.minute_bar "
-                "WHERE layer='index' AND symbol=%s AND ts::date=%s",
-                (variety + "8888", seam_day))
+                "WHERE layer='index' AND symbol=%s AND ts >= %s AND ts < %s",
+                (variety + "8888", _sd0, _sd1))
     stored = pd.DataFrame(cur.fetchall(), columns=["ts", "close"])
     # numeric 列经 psycopg 回来是 Decimal，直接与 float 相减会 TypeError
     stored["close"] = stored["close"].astype("float64")

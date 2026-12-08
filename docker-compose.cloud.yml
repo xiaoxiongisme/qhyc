@@ -26,8 +26,16 @@ services:
     command:
       - "postgres"
       - "-cshared_buffers=${PG_SHARED_BUFFERS:-1GB}"
-      - "-cwork_mem=${PG_WORK_MEM:-64MB}"
-      - "-cmaintenance_work_mem=512MB"
+      # CL-20261208-03（2026-12-08 P2）：64MB → 16MB。
+      # 实证：今日 postgres 被 cgroup OOM killer 杀 3 次（CST 09:25/11:00/13:50），
+      # 与 l0_ingest_audit 的 3 轮 guard_failed=true 及 14 条 aborted 精确对应；
+      # dmesg 显示被杀后端 anon-rss 1.0–1.2GB。根因是 work_mem 是**每个排序/哈希
+      # 节点、每个连接、每个并行 worker** 各一份：64MB × 多节点 × 并发连接 ×
+      # max_parallel_workers，叠加 shared_buffers 1GB 即撑爆 4GB cgroup。
+      # 16MB 对现有查询足够（最重的几个是全表扫描，走的是顺序 I/O 而非大排序），
+      # 换来 4 倍内存余量。⚠ 若确有超大排序需求，按查询级 SET LOCAL 而非全局调高。
+      - "-cwork_mem=${PG_WORK_MEM:-16MB}"
+      - "-cmaintenance_work_mem=256MB"
       - "-cmax_connections=100"
       - "-cwal_compression=on"
       # 2026-09-29 实测：chunk 数远超默认 64，跨全表查询必报
