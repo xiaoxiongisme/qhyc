@@ -11351,9 +11351,11 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
         except ValueError:
             bad.append(f"seeded_through 格式非法: {seeded}")
 
-        # 夜盘窗口（20:50–02:40）必须有晚于今天的交易日，否则今晚映射必失败
+        # 夜盘窗口（20:45–02:40）必须有晚于今天的交易日，否则今晚映射必失败。
+        # CL-20261208-01：阈值由 20:50 提前到 20:45 —— 补种的最后一个傍晚窗口是
+        # 20:45，此后若仍无次日交易日，只剩 5 分钟就开盘，必须立刻阻断而非等 20:50。
         t = now.time()
-        in_night = t >= __import__("datetime").time(20, 50) or t <= __import__("datetime").time(2, 40)
+        in_night = t >= __import__("datetime").time(20, 45) or t <= __import__("datetime").time(2, 40)
         if in_night:
             nxt = c.scalar(
                 "SELECT count(*) FROM futures_rule WHERE trade_date > :t",
@@ -11361,6 +11363,25 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
             if not nxt:
                 bad.append("夜盘窗口内 futures_rule 无晚于今天的交易日（下一交易日映射必失败）")
             obs.append(f"夜盘前向交易日={nxt}")
+
+    # 静态接线（CL-20261208-01）：补种作业**必须**前瞻 + 必须含傍晚窗口。
+    # 根因教训：scheduler._seed_futures_rule_job 曾只传 --since，脚本 --end 默认
+    # today → 结构上永远补不到「明天」，夜盘每晚必缺口。这是「代码里的一句话」，
+    # 若不加断言，下次重构删掉 --end 又会静默复发。
+    try:
+        _root = Path(__file__).resolve().parents[2]
+        _sched = (_root / "app/scheduler.py").read_text(encoding="utf-8")
+        _need = {
+            '"--end"': "补种未传 --end（无法前瞻到次日交易日）",
+            "SEED_RULE_FORWARD_DAYS": "缺前瞻天数开关",
+            'SEED_RULE_CRON_HOURS", "8,20"': "傍晚补种窗口缺失（数据源 20:25 才发布次日规则）",
+        }
+        _miss = [msg for needle, msg in _need.items() if needle not in _sched]
+        if _miss:
+            bad.extend(_miss)
+        obs.append("补种接线=前瞻(--end)+傍晚窗口" if not _miss else "补种接线缺失")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"补种接线静态核查异常 {type(exc).__name__}: {str(exc)[:60]}")
 
     # 动态：近 2h 不得有日历未覆盖导致的 V5X 失败（窗口化，不等历史衰减）
     try:
