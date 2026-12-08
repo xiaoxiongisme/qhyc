@@ -901,13 +901,47 @@ def synthesize_bars_incremental(session: Session, days_back: int = 3,
 
             mm = load_minute_max(session, scope_syms)
             bm = load_bar5m_max(session, scope_syms)
-            bad = [r.status for r in evaluate(scope_syms, mm, bm, now=datetime.now(_SH_TZ),
-                                              max_age_min=None) if not r.ok]
+            _now_dt = datetime.now(_SH_TZ)
+            bad = [r for r in evaluate(scope_syms, mm, bm, now=_now_dt,
+                                       max_age_min=None) if not r.ok]
             if bad:
-                logger.error(
-                    f"[synth] bar_5m 逐品种新鲜度门未通过（5M-P0A / CL-20261121-04）："
-                    f"{len(bad)}/{len(scope_syms)} 个符号异常，状态={sorted(set(bad))}；"
-                    f"这些品种不得进入 5m 策略扫描")
+                # CL-20261208-11：把「时段外无分钟线」与「盘中时段内异常」分开记账。
+                # 日盘-only 品种在夜里必然 NO_MINUTE，属预期行为——2026-12-08 实测
+                # 夜盘每轮 38/76 个符号全是这类，全打 ERROR（每晚 200+ 条预期内
+                # ERROR 会把真异常淹没）。前者降为 INFO；后者保持 ERROR。
+                # 时段判据用 l3_ref.cfg_trading_session（next_day_flag 处理跨零点，
+                # 如 CU 夜盘 21:00-01:00）；查不到时段配置的品种保守按异常处理，
+                # 绝不静默降级。门口本身只记日志、不改合成语义（5M-P0A 原设计）。
+                _now = _now_dt.time()
+                _sess = {}
+                for v, st, et, nd in session.execute(text(
+                        "SELECT variety_code, start_time, end_time, next_day_flag "
+                        "FROM l3_ref.cfg_trading_session "
+                        "WHERE is_active AND variety_code IS NOT NULL")).all():
+                    _sess.setdefault(v, []).append((st, et, nd))
+                _unexpected, _expected = [], []
+                for r in bad:
+                    _v = ""
+                    for ch in (r.symbol or ""):
+                        if ch.isalpha():
+                            _v += ch
+                        else:
+                            break
+                    _slots = _sess.get(_v, [])
+                    _in = any((st <= _now < et) or (nd and (_now >= st or _now < et))
+                              for st, et, nd in _slots)
+                    (_unexpected if (_in or not _slots) else _expected).append(r)
+                if _unexpected:
+                    logger.error(
+                        f"[synth] bar_5m 逐品种新鲜度门未通过（5M-P0A / CL-20261121-04）："
+                        f"{len(_unexpected)}/{len(scope_syms)} 个盘中时段内品种异常，"
+                        f"{[f'{r.symbol}:{r.status}' for r in _unexpected]}；"
+                        f"这些品种不得进入 5m 策略扫描")
+                if _expected:
+                    logger.info(
+                        f"[synth] bar_5m 新鲜度门：{len(_expected)} 个品种处于交易时段外"
+                        f"（预期无分钟线，降级 INFO；CL-20261208-11），"
+                        f"状态分布={sorted(set(r.status for r in _expected))}")
         except Exception as exc:  # 诊断不能反过来打断既有合成链
             logger.warning(f"[synth] bar_5m 逐品种诊断不可用：{type(exc).__name__}: {exc}")
     logger.info(f"[synth] incremental done: 主连 {stats}；指数层 {idx_stats}")

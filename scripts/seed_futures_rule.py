@@ -208,16 +208,25 @@ def main():
 
     # 第二源：交易日历（仅日期存在性）。规则源晚发时（2026-12-08 实证：20:45 仍无
     # 次日，21:47 才拿到），夜盘 assign_td 仍可凭本表归属下一交易日。失败不阻断。
-    try:
-        n_cal = upsert_stock_calendar(cur, date(2015, 1, 1))
-        c.commit()
-        print(f"[seed] 交易日历 l3_ref.trade_date_calendar 已同步 {n_cal} 日"
-              f"（sina 源，CL-20261208-09）", flush=True)
-    except Exception as e:  # noqa: BLE001 —— 第二源失败不阻断 futures_rule 主播种
-        c.rollback()
-        print(f"[seed] ⚠️ 交易日历同步失败（不影响 futures_rule，"
-              f"但规则源晚发时夜盘归属将退回 bar 证据/fail-loud）: "
-              f"{type(e).__name__}: {str(e)[:120]}", flush=True)
+    # CL-20261208-12：日历前瞻（sina 一次给到年底）日内不变 → 当库内覆盖已到
+    # 请求终点时跳过全量同步（否则每个补种窗口都白拉一次 Sina + upsert 2916 行，
+    # ~24 次/天）。次日窗口 end=today+3 前移后自然恢复同步。
+    cur.execute("SELECT max(trade_date) FROM l3_ref.trade_date_calendar")
+    _cal_max = cur.fetchone()[0]
+    if _cal_max is not None and _cal_max >= end:
+        print(f"[seed] 交易日历已覆盖到 {_cal_max}（≥ 请求终点 {end}），"
+              f"跳过 sina 同步（CL-20261208-12）", flush=True)
+    else:
+        try:
+            n_cal = upsert_stock_calendar(cur, date(2015, 1, 1))
+            c.commit()
+            print(f"[seed] 交易日历 l3_ref.trade_date_calendar 已同步 {n_cal} 日"
+                  f"（sina 源，CL-20261208-09）", flush=True)
+        except Exception as e:  # noqa: BLE001 —— 第二源失败不阻断 futures_rule 主播种
+            c.rollback()
+            print(f"[seed] ⚠️ 交易日历同步失败（不影响 futures_rule，"
+                  f"但规则源晚发时夜盘归属将退回 bar 证据/fail-loud）: "
+                  f"{type(e).__name__}: {str(e)[:120]}", flush=True)
 
     # G4：回写「已播种截止日」。futures_rule 只记交易日 → 「无行」二义（休市 or 未来未播种）。
     # 显式记录截止日，app/data/trade_calendar.py 才能把「<= 截止日的缺失行」判为确定的非交易日，
