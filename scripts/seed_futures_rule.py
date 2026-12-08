@@ -26,6 +26,7 @@ from datetime import date, timedelta
 
 import psycopg2
 import psycopg2.extras
+import pandas as pd
 
 sys.path.insert(0, __import__("os").path.dirname(__import__("os").path.abspath(__file__)))
 from pgconn import add_conn_args, conn_from_args  # noqa: E402
@@ -119,6 +120,26 @@ def upsert(cur, rows):
     return len(data)
 
 
+def upsert_stock_calendar(cur, start: date) -> int:
+    """播种 l3_ref.trade_date_calendar（CL-20261208-09）。
+
+    数据源 akshare.tool_trade_date_hist_sina（沪深交易所交易日历）：一次调用返回
+    全量历史 + 未来已定交易日，**发布时点远早于 futures_rule 规则源**。本表只承担
+    「日期存在性」，供 v5x/context._open_day_set 在规则源晚发时仍能归属夜盘 bar。
+
+    纪律：只写本表，**绝不向 futures_rule 插日期行**（futures_rule 以「库内最大
+    日期」为续跑水位，插日期行会让它永久跳过权威规则源）。失败不阻断主播种。
+    """
+    df = ak.tool_trade_date_hist_sina()
+    days = [d for d in pd.to_datetime(df["trade_date"]).dt.date if d >= start]
+    psycopg2.extras.execute_values(
+        cur,
+        "INSERT INTO l3_ref.trade_date_calendar (trade_date, source) VALUES %s "
+        "ON CONFLICT (trade_date) DO UPDATE SET source=EXCLUDED.source, updated_at=now()",
+        [(d, "sina_tool_trade_date_hist") for d in days], page_size=1000)
+    return len(days)
+
+
 def main():
     ap = argparse.ArgumentParser(description="futures_rule 期货专属规则表播种")
     ap.add_argument("--start", default="2015-01-01", help="起始日 YYYY-MM-DD")
@@ -184,6 +205,19 @@ def main():
 
     print(f"[seed] 完成：交易日 {trading_days} 非交易日跳过 {skipped_non} "
           f"共写入 {total_rows} 行，耗时 {round(time.time()-t0)}s", flush=True)
+
+    # 第二源：交易日历（仅日期存在性）。规则源晚发时（2026-12-08 实证：20:45 仍无
+    # 次日，21:47 才拿到），夜盘 assign_td 仍可凭本表归属下一交易日。失败不阻断。
+    try:
+        n_cal = upsert_stock_calendar(cur, date(2015, 1, 1))
+        c.commit()
+        print(f"[seed] 交易日历 l3_ref.trade_date_calendar 已同步 {n_cal} 日"
+              f"（sina 源，CL-20261208-09）", flush=True)
+    except Exception as e:  # noqa: BLE001 —— 第二源失败不阻断 futures_rule 主播种
+        c.rollback()
+        print(f"[seed] ⚠️ 交易日历同步失败（不影响 futures_rule，"
+              f"但规则源晚发时夜盘归属将退回 bar 证据/fail-loud）: "
+              f"{type(e).__name__}: {str(e)[:120]}", flush=True)
 
     # G4：回写「已播种截止日」。futures_rule 只记交易日 → 「无行」二义（休市 or 未来未播种）。
     # 显式记录截止日，app/data/trade_calendar.py 才能把「<= 截止日的缺失行」判为确定的非交易日，

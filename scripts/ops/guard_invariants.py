@@ -11391,6 +11391,29 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
     except Exception as exc:  # noqa: BLE001
         bad.append(f"补种接线静态核查异常 {type(exc).__name__}: {str(exc)[:60]}")
 
+    # 静态：日历源分离接线（CL-20261208-09）。日期存在性不得被合约规则表绑架：
+    # context 必须并集 l3_ref.trade_date_calendar，seed 必须同步 sina 源。
+    try:
+        _root = Path(__file__).resolve().parents[2]
+        _ctx = (_root / "app/strategies/v5x/context.py").read_text(encoding="utf-8")
+        _sd = (_root / "scripts/seed_futures_rule.py").read_text(encoding="utf-8")
+        _need2 = {
+            (_ctx, "l3_ref.trade_date_calendar"):
+                "context 未并集独立交易日历（日期存在性仍被 futures_rule 绑架）",
+            (_ctx, "seeded is not None and d <= seeded"):
+                "日历并集未限定 seeded_through 之后（会反客为主覆盖官方休市判定）",
+            (_sd, "tool_trade_date_hist_sina"):
+                "播种脚本未同步 sina 交易日历源",
+            (_sd, "l3_ref.trade_date_calendar"):
+                "播种脚本未写入 l3_ref.trade_date_calendar",
+        }
+        _miss2 = [msg for (blob, needle), msg in _need2.items() if needle not in blob]
+        if _miss2:
+            bad.extend(_miss2)
+        obs.append("日历源分离接线=calendar并集+sina播种" if not _miss2 else "日历源分离接线缺失")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"日历源分离接线静态核查异常 {type(exc).__name__}: {str(exc)[:60]}")
+
     # 动态：近 2h 不得有日历未覆盖导致的 V5X 失败（窗口化，不等历史衰减）
     try:
         n_fail = c.scalar("""
