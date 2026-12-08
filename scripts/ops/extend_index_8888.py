@@ -190,22 +190,48 @@ def _seam_anchor(cur, variety: str):
     median_rows = float(np.median(counts))
     threshold = max(MIN_SEAM_DAY_ROWS, int(median_rows * DYNAMIC_SEAM_RATIO))
 
-    # 2) 取满足动态门槛的最后一个完整日
+    # 2) 取满足动态门槛的完整日，并**排除「因拒写而残缺的日」**（CL-20261208-02）
+    #
+    # 自锁根因（2026-12-08 实证，6 个品种 C/PF/SF/SM/CF/PX）：
+    #   12-04 夜盘 21:27 主力由 C2701 切 C2703，而该夜盘分钟归属**下一交易日**
+    #   （12-07，日末主力=C2703）。库内 8888 是当日 21:16 实时写入的，用的是当时的
+    #   主力 C2701 ⇒ 事后重算按日末主力 C2703 ⇒ 接缝残差非常数 ⇒ seam_mismatch
+    #   ⇒ 拒写 ⇒ **该日从此停在 21:16（241 行，缺 21:17–23:00）**。
+    #   而 241 ≥ 动态阈值 207，下一轮它仍被选为接缝日 ⇒ 永远拒写（死锁）。
+    #
+    #   判据：真正的完整日，其 index 最后一分钟必须**追平当日合约层最后一分钟**。
+    #   拒写造成的残段日天然不满足（21:16 < 23:00）⇒ 自动回退到换月前的干净日
+    #   （12-03 与 C2701 残差恒 −798，实测已验证）。
+    #
+    #   注意：这不改变「残差非常数就拒写」这条底线 —— 只是不在被污染的日上判残差。
     cur.execute("""
         SELECT ts::date AS d, max(ts) AS mx
         FROM l0_raw.minute_bar
         WHERE layer = 'index' AND symbol = %s
           AND ts >= now() - make_interval(days => %s)
         GROUP BY 1 HAVING count(*) >= %s
-        ORDER BY 1 DESC LIMIT 1
-    """, (variety + "8888", SEAM_LOOKBACK_DAYS, threshold))
-    row = cur.fetchone()
-    if row is None:
+        ORDER BY 1 DESC LIMIT %s
+    """, (variety + "8888", SEAM_LOOKBACK_DAYS, threshold,
+          max(1, REBUILD_LOOKBACK_DAYS)))
+    cands = cur.fetchall()
+    if not cands:
         return None
     last = _last_index(cur, variety)
     if last is None:
         return None
-    return row[0], last[0], last[2], last[3], threshold
+    for d, mx in cands:
+        cur.execute(
+            "SELECT max(ts) FROM l0_raw.minute_bar "
+            "WHERE layer='contract' AND variety_code=%s AND ts::date=%s",
+            (variety, d))
+        cmx = cur.fetchone()[0]
+        # 合约层该日无数据（整日缺失）→ 不能作为接缝锚点
+        if cmx is None:
+            continue
+        # 日末追平：允许 1 分钟容差（终点标签 vs 起点标签）
+        if mx >= cmx - timedelta(minutes=1):
+            return d, last[0], last[2], last[3], threshold
+    return None
 
 
 def _daily_quality(cur, syms: Sequence[str], t0: datetime, t1: datetime) -> pd.DataFrame:
