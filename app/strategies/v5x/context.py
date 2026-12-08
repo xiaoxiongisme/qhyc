@@ -150,6 +150,28 @@ def _open_day_set(session, start: date, end: date,
     days = {r[0] for r in rows}
     seeded = _seeded_through(session)
     synth: list = []
+    # ⑤ 独立交易日历源（CL-20261208-09）：assign_td 只需要「日期存在性」，不应被
+    #    合约规则表的发布节奏绑架（规则源 2026-12-08 直至 21:47 才发布 12-09，
+    #    20:45 的最后一个补种窗口仍拿不到）。l3_ref.trade_date_calendar 由
+    #    seed_futures_rule 每窗口同步（sina 源，发布时点远早于规则源）。
+    #    仅并入 seeded_through 之后的日期：官方已确认区间内 futures_rule 是
+    #    唯一权威（节假日判定以它为准），日历源绝不反客为主。
+    try:
+        cal_rows = session.execute(text("""
+            SELECT trade_date FROM l3_ref.trade_date_calendar
+            WHERE trade_date >= :a AND trade_date <= :b
+        """), {"a": start - timedelta(days=30), "b": end + timedelta(days=30)}).all()
+    except Exception:  # noqa: BLE001 —— 迁移 106 未应用时退化为原行为（守卫钉接线）
+        cal_rows = []
+    for d in {r[0] for r in cal_rows}:
+        if d.weekday() >= 5:            # ③ 周末永不入历（防脏源，同 bar 证据）
+            continue
+        if seeded is not None and d <= seeded:   # ② 官方已确认区间：规则表为准
+            continue
+        if d not in days:
+            days.add(d)
+            synth.append(d)
+    synth = sorted(set(synth))
     for d in bar_days or ():
         if d.weekday() >= 5:            # ③ 周末永不入历
             continue
@@ -160,8 +182,9 @@ def _open_day_set(session, start: date, end: date,
             synth.append(d)
     if synth:
         logger.warning(
-            "[v5x] 日历缺日由 bar 证据补齐 {}（futures_rule 止于 {}，疑似上游未发布；"
-            "CL-20261207-03）", [str(x) for x in sorted(synth)], seeded)
+            "[v5x] 日历缺日已补齐 {}（futures_rule/seeded_through 止于 {}；"
+            "来源=独立交易日历 l3_ref.trade_date_calendar 或 bar 证据；"
+            "CL-20261207-03/20261208-09）", [str(x) for x in sorted(synth)], seeded)
     return days, sorted(synth)
 
 
