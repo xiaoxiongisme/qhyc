@@ -11378,7 +11378,11 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
         _need = {
             '"--end"': "补种未传 --end（无法前瞻到次日交易日）",
             "SEED_RULE_FORWARD_DAYS": "缺前瞻天数开关",
-            'SEED_RULE_CRON_HOURS", "8,20"': "傍晚补种窗口缺失（数据源 20:25 才发布次日规则）",
+            # CL-20261208-08：窗口必须铺到 23:45。20:45 收尾的方案有真实盲区——
+            # 源晚于 20:45 发布时当晚无任何补救窗口，而 assign_td 缺次日即 fail-loud
+            # （is_futures_trading_day 的周一~周五兜底救不了它，是两套判据）。
+            'SEED_RULE_CRON_HOURS", "8,19,20,21,22,23"':
+                "傍晚补种窗口未覆盖到 23:45（源可能晚于 20:45 才发布次日规则）",
         }
         _miss = [msg for needle, msg in _need.items() if needle not in _sched]
         if _miss:

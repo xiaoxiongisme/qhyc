@@ -3249,11 +3249,20 @@ def _build_scheduler() -> BlockingScheduler:
     # 返回 "No tables found"），而 08:00 那次必然拿不到 —— 而 V5X 夜盘 bar 归属下一
     # 交易日，缺它就整晚 ``assign_td`` fail-loud（M7 每天重演的形状）。故：
     #   08:00 / 08:25 —— 早于 08:30 盘前门的主窗口（08:25 为 08:00 失败的二次机会）
-    #   20:00 / 20:25 / 20:45 —— 傍晚窗口，保证 21:00 夜盘开盘前次日规则就位
-    # 交叉积（hour×minute）会产生 08:45 一个多余时点：脚本按日幂等（已播种直接跳过），
-    # 代价是几次空跑，可接受；换来的是不依赖单一时刻的鲁棒性。
-    _srh = os.getenv("SEED_RULE_CRON_HOURS", "8,20")
-    _srm = os.getenv("SEED_RULE_CRON_MINUTES", "0,25,45")
+    #   19:15 ~ 23:45（每 15 分钟）—— 傍晚→夜盘窗口，保证 21:00 开盘前次日规则就位
+    # 交叉积（hour×minute）会产生 08:45 等多余时点：脚本按日幂等（已播种直接跳过），
+    # 代价是几次空跑（实测单次 ~3s），换来的是不依赖单一时刻的鲁棒性。
+    #
+    # ⚠ CL-20261208-08（2026-12-08 实证）：原方案最晚只到 20:45。当日 20:29 实测
+    #   akshare 仍未发布 12-09，若源在 20:45 之后才更新，**当晚就没有任何补救窗口**
+    #   —— 而 ``assign_td`` 直接读 ``futures_rule`` 的 open_days 做 searchsorted，
+    #   缺次日即 raise；``is_futures_trading_day`` 的「周一~周五」兜底**救不了它**
+    #   （两者是不同判据）。夜盘 21:00–02:30 全程可能算出信号，缺日历等于整晚哑火。
+    #   故把重试铺到 23:45，覆盖「源发布晚于 20:45」这一已知真实情形。
+    #   代价：19–23 点每 15 分钟一次空跑，单次 ~3s，可忽略。
+    _srh = os.getenv("SEED_RULE_CRON_HOURS", "8,19,20,21,22,23")
+    # 故意不含 :30 —— 08:30 是盘前门时刻，不与其抢跑；每小时内最大间隔 20 分钟。
+    _srm = os.getenv("SEED_RULE_CRON_MINUTES", "0,15,25,45")
     sched.add_job(
         _seed_futures_rule_job,
         trigger=CronTrigger(hour=_srh, minute=_srm, timezone=settings.env.TZ),
@@ -3264,7 +3273,7 @@ def _build_scheduler() -> BlockingScheduler:
         misfire_grace_time=1800,
     )
     logger.info(f"[scheduler] registered seed_futures_rule at hours={_srh} "
-                f"minutes={_srm} (08:xx 须早于盘前门 08:30；20:xx 覆盖夜盘次日规则)")
+                f"minutes={_srm} (08:xx 须早于盘前门 08:30；19–23:xx 覆盖夜盘次日规则)")
 
     # ---- 2026-10-28 同类治理：把另外 3 个"纯手工、无调度"的字典/采集脚本纳入调度 ----
     # 排查方法：按各表业务日期/updated_at 做全库新鲜度扫描。主数据链路（daily_bar /
