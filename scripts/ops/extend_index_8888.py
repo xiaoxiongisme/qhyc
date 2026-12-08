@@ -121,6 +121,13 @@ REBUILD_BAK_TABLE = "public.bak_8888_auto_rebuild"
 #: 不再是品种集合的定义来源 —— 口径内品种由 ``l3_ref.tradable_variety`` 兜底并集。
 VARIETY_LOOKBACK_DAYS = 45
 
+# ---- CL-20261208-05：阶跃残差的日末定标窗口 ----
+#: 日末段长度（分钟）。只在这一段上判「残差是否常数」，因为这一段的合约口径
+#: 与未来 bar 一致（都用日末主力）。取 30 分钟足以覆盖 10 个以上 bar。
+SEAM_TAIL_MINUTES = 30
+#: 日末段最少点数；不足则不认阶跃，仍按 seam_mismatch 拒写。
+SEAM_TAIL_MIN_ROWS = 10
+
 
 def _connect():
     from load_local_csv_1min import _load_db_creds  # noqa: E402
@@ -538,10 +545,42 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
         return {"variety": variety, "status": f"seam_overlap_too_small({len(common)})", "rows": 0}
     resid = (out.loc[common, "close"] - stored.loc[common]).astype("float64")
     spread = float(resid.max() - resid.min())
+    # CL-20261208-05：区分「真错」与「日末主力≠盘中主力」的阶跃残差
+    # ------------------------------------------------------------
+    # 2026-12-08 实证（口径内 M/OI/SR/SS 四个品种）：全日残差 spread=9/40/12/25
+    # 被当成 seam_mismatch 拒写，但真因不是选错主力，而是**日末主力与盘中主力不同**：
+    #   * 已存序列由实时链写入，盘中用的是当时的主力（M：M2701）；
+    #   * 本脚本重算按「每交易日日末持仓量最大」选主力（M：M2705，OI 仅高 0.6%）；
+    #   * 两段各用不同合约 ⇒ 残差在切换时刻**阶跃**，阶跃幅度恰等于两合约价差。
+    #   实测：M/M2701 vs M2705 OI 1,385,616 vs 1,394,357（差 0.6%）；
+    #        OI 214,376 vs 209,585（2%）；SR 373,330 vs 342,999（8%）；SS 1%（1%）。
+    # 这时**只有切换之后那一段的残差**才是把未来 bar 接上已存曲线的正确偏移：
+    # 未来 bar 用的正是日末主力，切换后重算与已存的合约口径一致 ⇒ 该段残差=常数。
+    # 反之若拿全日中位数（混合了切换前那段「错合约」），新 bar 会整体偏移一个价差。
+    #
+    # 判据从严：尾部窗口必须**整段常数**且点数足够，否则仍判 seam_mismatch 拒写。
+    # 这条底线没变——变的是「不再是全日一个数，而是允许锚定在日末状态上」，
+    # 与 ``_seam_anchor`` 的「日末追平」是同一原则。
+    piecewise = False
+    detail_levels = ""
     if spread > SEAM_EPS:
-        return {"variety": variety, "status": f"seam_mismatch(spread={spread:.6f})",
-                "rows": 0, "seam_day": str(seam_day), "dormant_overridden": dormant_overridden}
-    delta = float(resid.median())
+        tail = resid.tail(SEAM_TAIL_MINUTES)
+        t_spread = float(tail.max() - tail.min()) if len(tail) else float("inf")
+        # 阶跃幅度与位置（仅供干跑排障，帮助人工确认「是主力切换而非选错」）
+        lv = resid.round(6)
+        detail_levels = (f"levels={sorted(lv.unique().tolist())} "
+                         f"tail_n={len(tail)} tail_spread={t_spread:.6f}")
+        if len(tail) < SEAM_TAIL_MIN_ROWS or t_spread > SEAM_EPS:
+            return {"variety": variety, "status": f"seam_mismatch(spread={spread:.6f})",
+                    "rows": 0, "seam_day": str(seam_day),
+                    "dormant_overridden": dormant_overridden, "seam_detail": detail_levels}
+        delta = float(tail.median())
+        piecewise = True
+        logger.warning(
+            f"[8888] {variety} 接缝残差阶跃（日末主力≠盘中主力），按日末段定标："
+            f"full_spread={spread:.4f} tail_delta={delta:.4f} {detail_levels}")
+    else:
+        delta = float(resid.median())
 
     # ---- 3) 只取新增行（坏日已在 stage 层剔除，不会出现在 out 里）----
     new = out[out.index > last_ts].copy()
@@ -563,7 +602,8 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
                 "range": f"{new.index.min()} .. {new.index.max()}",
                 "delta": round(delta, 4), "seam_day": str(seam_day),
                 "dormant_overridden": dormant_overridden,
-                "dynamic_threshold": dynamic_threshold}
+                "dynamic_threshold": dynamic_threshold,
+                "seam_piecewise": piecewise, "seam_detail": detail_levels}
 
     rows = []
     for ts, r in new.iterrows():
@@ -586,7 +626,7 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
             cp.write_row(r)
     return {"variety": variety, "status": "written", "rows": len(rows),
             "ffill_dropped": n_filled, "skipped_days": bad_days,
-            "delta": round(delta, 4)}
+            "delta": round(delta, 4), "seam_piecewise": piecewise}
 
 
 def main() -> int:
