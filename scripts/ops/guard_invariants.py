@@ -11605,14 +11605,17 @@ def _c_kpi_snapshot_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         "SELECT current_date - max(snapshot_date) FROM ops.optimization_kpi_snapshot")
     obs = f"day={day} layers={n_layer} rows={n_rows} age_h={float(age_h or 0):.1f}"
     bad = []
-    if int(stale or 99) > 1:
+    # ⚠ 不能用 `stale or 99`：0 是 falsy，「落后 0 天（今天）」会被替换成 99
+    # 而误报失败（2026-12-09 本断言首次运行真实踩中）。同理 age_h=0.0 也必须保留。
+    if stale is not None and int(stale) > 1:
         bad.append(f"快照落后 {stale} 天")
     if int(n_layer or 0) != 6:
         bad.append(f"六层只到 {n_layer} 层")
     if int(n_rows or 0) < 20:
         bad.append(f"KPI 仅 {n_rows} 行（预期至少 20）")
-    if float(age_h or 999) > 26:
-        bad.append(f"写入距今 {float(age_h):.1f}h")
+    age = float(age_h) if age_h is not None else 999.0
+    if age > 26:
+        bad.append(f"写入距今 {age:.1f}h")
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
