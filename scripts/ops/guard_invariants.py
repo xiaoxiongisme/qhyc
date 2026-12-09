@@ -11406,12 +11406,33 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
         t = now.time()
         in_night = t >= __import__("datetime").time(20, 45) or t <= __import__("datetime").time(2, 40)
         if in_night:
-            nxt = c.scalar(
+            # CL-20261209-12：判据必须与 context._open_day_set 的真实并集语义对齐。
+            # 旧判据只查 futures_rule（规则源发布晚，20:45 常拿不到次日），但
+            # CL-20261208-09 已把「日期存在性」解耦到独立日历 l3_ref.trade_date_calendar：
+            # 它只并入 seeded_through 之后、非周末的日期（官方已确认区间仍以规则表为准）。
+            # 因此夜盘映射的可用日 = 官方源次日 ∪ 独立日历次日，两源皆无才是真故障。
+            n_official = c.scalar(
                 "SELECT count(*) FROM futures_rule WHERE trade_date > :t",
                 t=now.date())
+            # 2026-12-09 实证：21:26 夜盘窗口内 futures_rule max=12-09、无次日 →
+            # 旧判据 FAIL，但独立日历覆盖到 12-31（12-10/11 存在），v5x_scan
+            # 20:05/20:35 success、近 3h 零 failed、assign_td 无 fail-loud → 假阳性。
+            try:
+                n_calendar = c.scalar("""
+                    SELECT count(*) FROM l3_ref.trade_date_calendar
+                    WHERE trade_date > :t
+                      AND (:seed IS NULL OR trade_date > CAST(:seed AS date))
+                      AND extract(isodow FROM trade_date) < 6
+                """, t=now.date(), seed=str(seeded)[:10] if seeded else None)
+            except Exception as exc:  # noqa: BLE001 —— 迁移 106 未应用时退化为官方源
+                n_calendar = 0
+                obs.append(f"独立日历查询失败={type(exc).__name__}")
+            nxt = int(n_official or 0) + int(n_calendar or 0)
             if not nxt:
-                bad.append("夜盘窗口内 futures_rule 无晚于今天的交易日（下一交易日映射必失败）")
-            obs.append(f"夜盘前向交易日={nxt}")
+                bad.append(
+                    "夜盘窗口内 futures_rule 与 l3_ref.trade_date_calendar "
+                    "均无晚于今天的交易日（下一交易日映射必失败）")
+            obs.append(f"夜盘前向交易日=官方{n_official}+独立日历{n_calendar}={nxt}")
 
     # 静态接线（CL-20261208-01）：补种作业**必须**前瞻 + 必须含傍晚窗口。
     # 根因教训：scheduler._seed_futures_rule_job 曾只传 --since，脚本 --end 默认
@@ -11478,7 +11499,7 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
         not bad,
         "日历覆盖夜盘下一交易日且近 2h 无映射失败",
         "; ".join(bad) if bad else " | ".join(obs),
-        "CL-20261207-04 前向覆盖 + 窗口内失败流",
+        "CL-20261207-04 前向覆盖 + CL-20261208-09 独立日历解耦 + CL-20261209-12 双源判据",
     )
 
 
