@@ -435,6 +435,18 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
     q = _daily_quality(cur, syms, t0, t1)
     med_ctr = float(q["ncontract"].median()) if len(q) else 0.0
     max_oi = float(q["front_oi"].max()) if len(q) else 0.0
+    # CL-20261209-05：日合约数门不得拿「历史中位数」当唯一基准 —— 合约会
+    # 正常退市（2026-12-09 SI 活跃 universe 从 10~11 收敛到 4：2704/2707/
+    # 2709 于 12-09 10:00 正常置 inactive），历史中位数仍 ~5.5 ⇒ 当日 4 个
+    # 合约被误判 contracts=4<4.4 → SI8888 拒写 → 38 口径 coverage FAIL。
+    # 有权威活跃 universe 时以它为准：当日合约数 >= 活跃数即视为完整；
+    # 无 universe 行/表缺失时自动退回旧中位数判据（不改其它品种行为）。
+    try:
+        cur.execute("SELECT count(*) FROM l3_ref.contract_universe "
+                    "WHERE variety_code=%s AND is_active", (variety,))
+        active_n = int(cur.fetchone()[0] or 0)
+    except Exception:  # noqa: BLE001 —— 表缺失/迁移未应用时退回旧判据
+        active_n = 0
     bad_days: list[str] = []
     bad_objs: set = set()
     for r in q.itertuples():
@@ -445,7 +457,8 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
         if d <= seam_day:
             continue
         why = None
-        if med_ctr and r.ncontract < med_ctr * CONTRACT_RATIO_MIN:
+        if (med_ctr and r.ncontract < med_ctr * CONTRACT_RATIO_MIN
+                and (not active_n or r.ncontract < active_n)):
             why = f"contracts={r.ncontract}<{med_ctr * CONTRACT_RATIO_MIN:.0f}"
         elif max_oi and (pd.isna(r.front_oi) or float(r.front_oi) < max_oi * FRONT_OI_RATIO_MIN):
             why = f"front_oi={r.front_oi} < {max_oi * FRONT_OI_RATIO_MIN:.0f}"

@@ -493,6 +493,19 @@ def _c_l0_index_coverage(c: Ctx) -> tuple[bool, str, str, str]:
     missing = list(missing or [])
     ratio = active_n / scope_n if scope_n else 0.0
     ok = scope_n >= 20 and ratio >= 0.90
+    # CL-20261209-05 静态接线：日合约数软门必须与权威活跃 universe 对齐，
+    # 否则合约正常退市（SI 10~11→4）会被历史中位数误判成数据缺失 →
+    # 指数层拒写 → 本断言覆盖塌陷。防未来重构把 active_n 兜底删掉。
+    try:
+        _src = (_REPO_ROOT / "scripts/ops/extend_index_8888.py").read_text(encoding="utf-8")
+        _wired = ("l3_ref.contract_universe" in _src
+                  and "not active_n or r.ncontract < active_n" in _src)
+        if not _wired:
+            ok = False
+            missing = list(missing or []) + ["[接线]合约数门未对齐活跃universe"]
+    except Exception as exc:  # noqa: BLE001
+        ok = False
+        missing = list(missing or []) + [f"[接线]静态核查异常 {type(exc).__name__}"]
     obs = (f"基准日 {target}: 口径内 8888 活跃 {active_n}/{scope_n}（{ratio:.0%}）"
            + (f"；缺席 {', '.join(missing[:12])}" if missing else ""))
     return ok, "口径内 8888 在最近完整交易日覆盖率 ≥ 90%", obs, (
