@@ -10055,8 +10055,10 @@ def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
       1. 代码 ``minute_and_bars`` 的 ``CronTrigger(minute="*/5")``；
       2. 字典 ``ops.scheduled_task.minute_and_bars.schedule='*/5 * * * *'``
          （resync 每 30 分钟用字典覆盖代码）；
-      3. 指数层 ``_extend_index_8888``（subprocess ≈110s，日级需求）**不得**每轮都跑，
-         必须退回 30 分钟一次（``minute % 30 == 0``），否则单轮 140s 逼近 300s 间隔。
+      3. 指数层 ``_extend_index_8888``：CL-20261129-16 曾限到 30 分钟一次
+        （``minute % 30 == 0``），因当时 subprocess ≈110s 会让单轮 140s 逼近 300s。
+        CL-20261208-04 已压到 ≈33s，前提消失；CL-20261209-02 恢复每轮补。
+        断言改为「每轮调用且无 30 分钟门」，防旧限频被无意识改回。
 
     另附：S2 扫描作业同频（*/5），否则「信号在下一轮被消费」不成立。
     """
@@ -10071,7 +10073,10 @@ def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
     checks = {
         "mb_cron_every5": 'CronTrigger(minute="*/5"' in mb,
         "mb_no_30min": 'minute="7,37"' not in mb,
-        "index_layer_gated": "minute % 30 == 0" in sched and "_extend_index_8888()" in sched,
+        # CL-20261209-02：33s/轮下每轮补才对；旧 30 分钟门会重新引入 12~27 分钟
+        # 指数层滞后（5m 门误报 NO_MINUTE + 换月 ratio 门输入陈旧）。
+        "index_layer_every_cycle": ("_extend_index_8888()" in sched
+                                     and "minute % 30 == 0" not in sched),
         "s2_cron_every5": 'CronTrigger(minute="*/5"' in s2,
         "s2_no_30min": 'minute="5,35"' not in s2,
         "db_mb_every5": False,

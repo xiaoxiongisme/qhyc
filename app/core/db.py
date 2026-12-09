@@ -39,6 +39,12 @@ def get_engine() -> Engine:
                     max_overflow=settings.yaml.database.max_overflow,
                     echo=settings.yaml.database.echo,
                     pool_pre_ping=True,
+                    # CL-20261209-01：空闲连接 30 分钟客户端回收。2026-12-09 实测
+                    # 14 个空闲后端存活数小时且 RSS 0.9~1.2GB/个，叠加 4GB cgroup
+                    # 上限 ⇒ 日盘 3 次内核 OOM(signal 9)。pool_pre_ping=True 保证
+                    # 回收后首次借出自动重建，不影响在途会话（区别于 DB 级
+                    # idle_session_timeout 会强杀长作业空档中的连接）。
+                    pool_recycle=1800,
                     future=True,
                 )
     return _engine
@@ -119,6 +125,7 @@ def rebind_engine(
             max_overflow=eff_over,
             echo=settings.yaml.database.echo,
             pool_pre_ping=True,
+            pool_recycle=1800,  # CL-20261209-01：与 get_engine 同一回收策略
             future=True,
         )
 
