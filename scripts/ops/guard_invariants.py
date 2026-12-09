@@ -11805,9 +11805,16 @@ def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
         if token not in src:
             bad.append(f"脚本缺 {token}（处置规则被删）")
 
+    # CL-20261209-10 第4件：TOP5 分散化证伪结论固化，防止未来重复无意义实验
+    if "top5_diversify_verdict" not in rows:
+        bad.append("快照缺 top5_diversify_verdict（分散化结论未固化）")
+    elif "证伪" not in rows["top5_diversify_verdict"][1] or "不采纳" not in rows["top5_diversify_verdict"][1]:
+        bad.append("分散化结论被改成非证伪（须保留实测：拒绝0笔/净利不变）")
+
     obs = (f"day={day} state={st} archived_breach={archived_breach} "
            f"old_keys={[k for k in ('mdd_breach','top5_breach') if k in rows]} "
-           f"action={txt[:50]}")
+           f"action={txt[:50]} "
+           f"diversify={'证伪' if '证伪' in rows.get('top5_diversify_verdict', ('','',''))[1] else 'MISSING'}")
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 

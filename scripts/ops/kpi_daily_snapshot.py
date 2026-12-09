@@ -288,6 +288,13 @@ def collect(s, day: date) -> list[dict]:
     out.append(_kpi("G", "breach_action", None, action_text, "",
                     "护栏超限处置规则（归档口径）；动作需人确认，不自动改实盘",
                     action_state, "CL-20261209-09"))
+    # CL-20261209-10 第4件：TOP5 分散化 A/B 结论（证伪，不采纳）。
+    # 固化为可跟踪事实，防止未来重复做无意义的净利归因层约束实验。
+    out.append(_kpi("G", "top5_diversify_verdict", None,
+                    "证伪:单品种净利占比<=50%时序约束拒绝0笔/净利PF-MDD不变;不采纳;"
+                    "TOP5 61.99%为事后截面归因非实时敞口;改用信号层同品种敞口门", "",
+                    "S2归档回测时序敏感性(git 3dca22a);非策略A/B",
+                    "ok", "CL-20261209-10 + qhyc_TOP5分散化A-B_第4件_20261209.md"))
 
     layers = sorted({r["layer"] for r in out})
     out.append(_kpi("G", "snapshot_layers", len(layers), "/6", ",".join(layers),
