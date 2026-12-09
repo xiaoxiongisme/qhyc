@@ -2374,6 +2374,38 @@ def _seed_futures_rule_job() -> None:
         raise
 
 
+def _kpi_daily_snapshot_job() -> None:
+    """每日冻结六维优化 KPI 基线（CL-20261209-06）。
+
+    为什么在 08:55（守卫 09:10 之前）：快照一旦成为优化假设卡的「前值」，
+    就必须先于当天守卫轮次落库，否则同一天里守卫看到的是新行为、快照记录的
+    是旧状态，前后对照会错位一天。频率单一真相在 ops.scheduled_task.schedule
+    （迁移 107），本处 CronTrigger 与之保持一致，resync 覆盖后语义不变。
+
+    失败必须大声：subprocess 非 0 一律经 _require_subprocess_success 抛异常，
+    否则 ops.scheduled_task_run 会把「脚本挂了」记成 success（skill 坑 #9）。
+    """
+    import sys as _sys
+
+    script = _scripts_dir() / "kpi_daily_snapshot.py"
+    if not script.is_file():
+        logger.error(f"[scheduler][KPI] 找不到快照脚本 {script}")
+        return
+    cmd = [_sys.executable, str(script), "--apply"]
+    logger.info(f"[scheduler] kpi_daily_snapshot start: {' '.join(cmd)}")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+        logger.info(f"[scheduler] kpi_daily_snapshot exit={proc.returncode} "
+                    f"tail={(proc.stdout or '')[-600:]}")
+        _require_subprocess_success(proc, "kpi_daily_snapshot")
+    except subprocess.TimeoutExpired:
+        logger.warning("[scheduler] kpi_daily_snapshot timeout>600s")
+        raise
+    except Exception:
+        logger.exception("[scheduler] kpi_daily_snapshot failed")
+        raise
+
+
 def _collect_roll_yield_job() -> None:
     """每日补采 roll_yield（展期收益）。
 
@@ -3274,6 +3306,21 @@ def _build_scheduler() -> BlockingScheduler:
     )
     logger.info(f"[scheduler] registered seed_futures_rule at hours={_srh} "
                 f"minutes={_srm} (08:xx 须早于盘前门 08:30；19–23:xx 覆盖夜盘次日规则)")
+
+    # CL-20261209-06：六维优化 KPI 每日快照，08:55（守卫 09:10 前）。
+    # 字典 ops.scheduled_task.schedule = '55 8 * * *' 是频率单一真相（迁移 107），
+    # scheduler_resync 覆盖后与此处 CronTrigger 同义，不会把分钟误覆盖成整点。
+    sched.add_job(
+        _kpi_daily_snapshot_job,
+        trigger=CronTrigger(hour=8, minute=55, second=0, timezone=settings.env.TZ),
+        id="kpi_daily_snapshot",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=1800,
+    )
+    logger.info("[scheduler] registered kpi_daily_snapshot at 08:55 "
+                "(before 09:10 invariant guard)")
 
     # ---- 2026-10-28 同类治理：把另外 3 个"纯手工、无调度"的字典/采集脚本纳入调度 ----
     # 排查方法：按各表业务日期/updated_at 做全库新鲜度扫描。主数据链路（daily_bar /
