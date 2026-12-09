@@ -268,6 +268,26 @@ def collect(s, day: date) -> list[dict]:
                     "需真实成交按品种归因；归档 61.99% 不可当实盘",
                     NA, "P1 阻塞：真实水单 CSV 未提供"))
 
+    # CL-20261209-09 第3件：护栏超限的处置规则（显式、可审计、非自动交易）。
+    # 关键纪律：归档回测口径超限 ≠ 实盘超限，绝不据此自动暂停/降仓实盘。
+    # 处置对象是「研究与资金决策」，由人确认后才执行；动作写进快照留痕，
+    # 由 OPS-KPI-BREACH-ACTION 守卫钉死「超限时不得静默」。
+    if mdd_breach or top5_breach:
+        actions = []
+        if mdd_breach:
+            actions.append("MDD超限:冻结加仓/提高现金比例待复评")
+        if top5_breach:
+            actions.append("TOP5超限:做分散化A/B(同池同滑点)后再定")
+        actions.append("P1真实水单+净值优先解锁实盘裁判")
+        action_text = "归档口径超限→" + "；".join(actions) + "（仅决策建议,非自动交易）"
+        action_state = "warn"
+    else:
+        action_text = "归档口径未超限→维持当前策略与资金计划"
+        action_state = "ok"
+    out.append(_kpi("G", "breach_action", None, action_text, "",
+                    "护栏超限处置规则（归档口径）；动作需人确认，不自动改实盘",
+                    action_state, "CL-20261209-09"))
+
     layers = sorted({r["layer"] for r in out})
     out.append(_kpi("G", "snapshot_layers", len(layers), "/6", ",".join(layers),
                     "六层齐全性；缺层即视为快照失效",

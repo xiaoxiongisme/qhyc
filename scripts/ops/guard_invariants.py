@@ -11757,6 +11757,60 @@ def _c_kpi_archive_caliber(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
+def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261209-09 第3件：护栏超限时必须有显式处置动作，且不得静默/自动交易。
+
+    三件事：A 最新快照有 breach_action；B 归档确已超限时动作必须是 warn
+    且写明需人确认（不是自动改实盘）；C 三套 breach 口径不混淆——
+    旧 mdd_breach/top5_breach 无口径后缀的 key 不应再出现在最新快照。
+    """
+    label = "护栏超限有显式处置动作（非静默/非自动交易/口径不混）"
+    root = Path(__file__).resolve().parents[2]
+    src = (root / "scripts" / "ops" / "kpi_daily_snapshot.py").read_text(
+        encoding="utf-8") if (root / "scripts" / "ops" / "kpi_daily_snapshot.py").is_file() else ""
+    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
+    rows: dict[str, tuple[object, str, str]] = {}
+    if day:
+        for k, v, txt, st in c.rows(
+            "SELECT kpi_key, kpi_value, kpi_text, state "
+            "FROM ops.optimization_kpi_snapshot WHERE snapshot_date = :d", d=day
+        ):
+            rows[k] = (v, txt or "", st or "")
+
+    bad: list[str] = []
+    # A：处置动作行存在
+    if "breach_action" not in rows:
+        bad.append("快照缺 breach_action（护栏超限无处置动作）")
+        return False, label, f"day={day} no_breach_action", "；".join(bad)
+    v, txt, st = rows["breach_action"]
+    # B：当前归档确超限（26.91>20 或 61.99>50），动作必须 warn 且写明非自动交易
+    archived_breach = (
+        ("mdd_breach_archive" in rows and rows["mdd_breach_archive"][0] == 1)
+        or ("top5_breach_archive" in rows and rows["top5_breach_archive"][0] == 1)
+    )
+    if archived_breach:
+        if st != "warn":
+            bad.append(f"归档已超限但 breach_action state={st}（应为 warn，不得静默）")
+        if "非自动交易" not in txt or "人确认" not in txt:
+            bad.append(f"处置动作未声明「非自动交易/需人确认」：{txt[:60]}")
+        for token in ("冻结加仓", "分散化A/B", "P1"):
+            if token not in txt:
+                bad.append(f"处置动作缺「{token}」具体建议")
+    # C：旧无后缀 breach key 不得再写（三套口径混淆）
+    for k in ("mdd_breach", "top5_breach"):
+        if k in rows:
+            bad.append(f"最新快照仍有旧 key {k}（应与 _archive/_live 合并清理）")
+    # 源码钉死：处置规则存在且标注非自动交易
+    for token in ("breach_action", "非自动交易", "冻结加仓"):
+        if token not in src:
+            bad.append(f"脚本缺 {token}（处置规则被删）")
+
+    obs = (f"day={day} state={st} archived_breach={archived_breach} "
+           f"old_keys={[k for k in ('mdd_breach','top5_breach') if k in rows]} "
+           f"action={txt[:50]}")
+    return not bad, label, obs, "" if not bad else "；".join(bad)
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -12303,6 +12357,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261209-07 第1件：归档基线入快照后，护栏有裁判对象且归档不冒充实盘。
     ("OPS-KPI-ARCHIVE-CALIBER", "归档基线入快照且未冒充实盘（caliber 钉死+实盘仍缺）",
      "block", _c_kpi_archive_caliber),
+    # CL-20261209-09 第3件：护栏超限有显式处置动作，非静默/非自动交易。
+    ("OPS-KPI-BREACH-ACTION", "护栏超限有显式处置动作（非静默/非自动交易/口径不混）",
+     "block", _c_kpi_breach_action),
 ]
 
 
