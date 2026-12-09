@@ -11417,13 +11417,22 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
             # 2026-12-09 实证：21:26 夜盘窗口内 futures_rule max=12-09、无次日 →
             # 旧判据 FAIL，但独立日历覆盖到 12-31（12-10/11 存在），v5x_scan
             # 20:05/20:35 success、近 3h 零 failed、assign_td 无 fail-loud → 假阳性。
+            # psycopg3 坑：SQL 里写 `:seed IS NULL` 会让参数类型无法推断
+            # （AmbiguousParameter），污染整个事务。NULL 分支改在 Python 侧处理。
             try:
-                n_calendar = c.scalar("""
-                    SELECT count(*) FROM l3_ref.trade_date_calendar
-                    WHERE trade_date > :t
-                      AND (:seed IS NULL OR trade_date > CAST(:seed AS date))
-                      AND extract(isodow FROM trade_date) < 6
-                """, t=now.date(), seed=str(seeded)[:10] if seeded else None)
+                if seeded:
+                    n_calendar = c.scalar("""
+                        SELECT count(*) FROM l3_ref.trade_date_calendar
+                        WHERE trade_date > :t
+                          AND trade_date > CAST(:seed AS date)
+                          AND extract(isodow FROM trade_date) < 6
+                    """, t=now.date(), seed=str(seeded)[:10])
+                else:
+                    n_calendar = c.scalar("""
+                        SELECT count(*) FROM l3_ref.trade_date_calendar
+                        WHERE trade_date > :t
+                          AND extract(isodow FROM trade_date) < 6
+                    """, t=now.date())
             except Exception as exc:  # noqa: BLE001 —— 迁移 106 未应用时退化为官方源
                 n_calendar = 0
                 obs.append(f"独立日历查询失败={type(exc).__name__}")
