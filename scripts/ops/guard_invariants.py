@@ -11581,6 +11581,108 @@ def _c_notify_category_routed(c: Ctx) -> tuple[bool, str, str, str]:
     )
 
 
+def _c_kpi_snapshot_fresh(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261209-06：每日快照必须真的在产出，且六层齐全。
+
+    这是「现在的行为」断言而非历史凑数：只看最新快照日的层数与行数，
+    并限制写入时间不超过 26 小时（跨时区/调度延迟的容差）。
+    六层缺一层即视为失效 —— 否则某层被悄悄删掉也不会有人发现。
+    """
+    label = "六维 KPI 每日快照新鲜且六层齐全"
+    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
+    if not day:
+        return False, label, "no_snapshot", "快照表存在但无任何行（调度未生效或脚本从未成功）"
+    n_layer = c.scalar(
+        "SELECT count(DISTINCT layer) FROM ops.optimization_kpi_snapshot "
+        "WHERE snapshot_date = :d", d=day)
+    n_rows = c.scalar(
+        "SELECT count(*) FROM ops.optimization_kpi_snapshot "
+        "WHERE snapshot_date = :d", d=day)
+    age_h = c.scalar(
+        "SELECT extract(epoch FROM (now() - max(captured_at)))/3600.0 "
+        "FROM ops.optimization_kpi_snapshot WHERE snapshot_date = :d", d=day)
+    stale = c.scalar(
+        "SELECT current_date - max(snapshot_date) FROM ops.optimization_kpi_snapshot")
+    obs = f"day={day} layers={n_layer} rows={n_rows} age_h={float(age_h or 0):.1f}"
+    bad = []
+    if int(stale or 99) > 1:
+        bad.append(f"快照落后 {stale} 天")
+    if int(n_layer or 0) != 6:
+        bad.append(f"六层只到 {n_layer} 层")
+    if int(n_rows or 0) < 20:
+        bad.append(f"KPI 仅 {n_rows} 行（预期至少 20）")
+    if float(age_h or 999) > 26:
+        bad.append(f"写入距今 {float(age_h):.1f}h")
+    return not bad, label, obs, "" if not bad else "；".join(bad)
+
+
+def _c_kpi_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261209-06：防「表建了没人读」——脚本/调度/字典/表四处必须真接线。"""
+    label = "六维 KPI 快照真接线（脚本/调度/字典/表）"
+    root = Path(__file__).resolve().parents[2]
+    script = root / "scripts" / "ops" / "kpi_daily_snapshot.py"
+    src = script.read_text(encoding="utf-8") if script.is_file() else ""
+    try:
+        sched = (root / "app" / "scheduler.py").read_text(encoding="utf-8")
+    except OSError:
+        sched = ""
+    job_id = ('id="kpi_daily_snapshot"' in sched
+              and "_kpi_daily_snapshot_job" in sched)
+    writes = "INSERT INTO ops.optimization_kpi_snapshot" in src
+    table_ok = c.scalar(
+        "SELECT count(*) FROM information_schema.tables "
+        "WHERE table_schema='ops' AND table_name='optimization_kpi_snapshot'")
+    dict_ok = c.scalar(
+        "SELECT count(*) FROM ops.scheduled_task "
+        "WHERE task_id='kpi_daily_snapshot' AND enabled")
+    obs = (f"script={bool(src)} writes={writes} job={job_id} "
+           f"table={int(table_ok or 0)} dict={int(dict_ok or 0)}")
+    bad = []
+    if not src:
+        bad.append("scripts/ops/kpi_daily_snapshot.py 缺失")
+    if not writes:
+        bad.append("脚本里没有对快照表的 INSERT（写了但没入库）")
+    if not job_id:
+        bad.append("scheduler.py 未注册 kpi_daily_snapshot 作业")
+    if not table_ok:
+        bad.append("ops.optimization_kpi_snapshot 表不存在（迁移 107 未应用）")
+    if not dict_ok:
+        bad.append("ops.scheduled_task 无 kpi_daily_snapshot 或已禁用（双开关打架）")
+    return not bad, label, obs, "" if not bad else "；".join(bad)
+
+
+def _c_kpi_guardrail_pinned(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261209-06：用户 18:45 确认的 MDD<=20% / TOP5<=50% 不得被悄悄改掉。"""
+    label = "MDD<=20% / TOP5<=50% 护栏已钉死并写入快照"
+    root = Path(__file__).resolve().parents[2]
+    script = root / "scripts" / "ops" / "kpi_daily_snapshot.py"
+    src = script.read_text(encoding="utf-8") if script.is_file() else ""
+    mdd_ok = "MDD_LIMIT_PCT = 20.0" in src
+    top5_ok = "TOP5_LIMIT_PCT = 50.0" in src
+    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
+    vals: dict[str, float] = {}
+    if day:
+        for k, v in c.rows(
+            "SELECT kpi_key, kpi_value FROM ops.optimization_kpi_snapshot "
+            "WHERE snapshot_date = :d "
+            "AND kpi_key IN ('mdd_limit_pct', 'top5_limit_pct')", d=day
+        ):
+            if v is not None:
+                vals[k] = float(v)
+    obs = (f"src_mdd={mdd_ok} src_top5={top5_ok} "
+           f"snap_mdd={vals.get('mdd_limit_pct')} snap_top5={vals.get('top5_limit_pct')}")
+    bad = []
+    if not mdd_ok:
+        bad.append("脚本缺 MDD_LIMIT_PCT = 20.0（用户 2026-12-09 确认）")
+    if not top5_ok:
+        bad.append("脚本缺 TOP5_LIMIT_PCT = 50.0（用户 2026-12-09 确认）")
+    if vals.get("mdd_limit_pct") != 20.0:
+        bad.append("最新快照未写入 mdd_limit_pct=20")
+    if vals.get("top5_limit_pct") != 50.0:
+        bad.append("最新快照未写入 top5_limit_pct=50")
+    return not bad, label, obs, "" if not bad else "；".join(bad)
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -12125,108 +12227,6 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-KPI-GUARDRAIL-PINNED", "MDD<=20% / TOP5<=50% 护栏已钉死并写入快照",
      "block", _c_kpi_guardrail_pinned),
 ]
-
-
-def _c_kpi_snapshot_fresh(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261209-06：每日快照必须真的在产出，且六层齐全。
-
-    这是「现在的行为」断言而非历史凑数：只看最新快照日的层数与行数，
-    并限制写入时间不超过 26 小时（跨时区/调度延迟的容差）。
-    六层缺一层即视为失效 —— 否则某层被悄悄删掉也不会有人发现。
-    """
-    label = "六维 KPI 每日快照新鲜且六层齐全"
-    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
-    if not day:
-        return False, label, "no_snapshot", "快照表存在但无任何行（调度未生效或脚本从未成功）"
-    n_layer = c.scalar(
-        "SELECT count(DISTINCT layer) FROM ops.optimization_kpi_snapshot "
-        "WHERE snapshot_date = :d", d=day)
-    n_rows = c.scalar(
-        "SELECT count(*) FROM ops.optimization_kpi_snapshot "
-        "WHERE snapshot_date = :d", d=day)
-    age_h = c.scalar(
-        "SELECT extract(epoch FROM (now() - max(captured_at)))/3600.0 "
-        "FROM ops.optimization_kpi_snapshot WHERE snapshot_date = :d", d=day)
-    stale = c.scalar(
-        "SELECT current_date - max(snapshot_date) FROM ops.optimization_kpi_snapshot")
-    obs = f"day={day} layers={n_layer} rows={n_rows} age_h={float(age_h or 0):.1f}"
-    bad = []
-    if int(stale or 99) > 1:
-        bad.append(f"快照落后 {stale} 天")
-    if int(n_layer or 0) != 6:
-        bad.append(f"六层只到 {n_layer} 层")
-    if int(n_rows or 0) < 20:
-        bad.append(f"KPI 仅 {n_rows} 行（预期至少 20）")
-    if float(age_h or 999) > 26:
-        bad.append(f"写入距今 {float(age_h):.1f}h")
-    return not bad, label, obs, "" if not bad else "；".join(bad)
-
-
-def _c_kpi_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261209-06：防「表建了没人读」——脚本/调度/字典/表四处必须真接线。"""
-    label = "六维 KPI 快照真接线（脚本/调度/字典/表）"
-    root = Path(__file__).resolve().parents[2]
-    script = root / "scripts" / "ops" / "kpi_daily_snapshot.py"
-    src = script.read_text(encoding="utf-8") if script.is_file() else ""
-    try:
-        sched = (root / "app" / "scheduler.py").read_text(encoding="utf-8")
-    except OSError:
-        sched = ""
-    job_id = ('id="kpi_daily_snapshot"' in sched
-              and "_kpi_daily_snapshot_job" in sched)
-    writes = "INSERT INTO ops.optimization_kpi_snapshot" in src
-    table_ok = c.scalar(
-        "SELECT count(*) FROM information_schema.tables "
-        "WHERE table_schema='ops' AND table_name='optimization_kpi_snapshot'")
-    dict_ok = c.scalar(
-        "SELECT count(*) FROM ops.scheduled_task "
-        "WHERE task_id='kpi_daily_snapshot' AND enabled")
-    obs = (f"script={bool(src)} writes={writes} job={job_id} "
-           f"table={int(table_ok or 0)} dict={int(dict_ok or 0)}")
-    bad = []
-    if not src:
-        bad.append("scripts/ops/kpi_daily_snapshot.py 缺失")
-    if not writes:
-        bad.append("脚本里没有对快照表的 INSERT（写了但没入库）")
-    if not job_id:
-        bad.append("scheduler.py 未注册 kpi_daily_snapshot 作业")
-    if not table_ok:
-        bad.append("ops.optimization_kpi_snapshot 表不存在（迁移 107 未应用）")
-    if not dict_ok:
-        bad.append("ops.scheduled_task 无 kpi_daily_snapshot 或已禁用（双开关打架）")
-    return not bad, label, obs, "" if not bad else "；".join(bad)
-
-
-def _c_kpi_guardrail_pinned(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261209-06：用户 18:45 确认的 MDD<=20% / TOP5<=50% 不得被悄悄改掉。"""
-    label = "MDD<=20% / TOP5<=50% 护栏已钉死并写入快照"
-    root = Path(__file__).resolve().parents[2]
-    script = root / "scripts" / "ops" / "kpi_daily_snapshot.py"
-    src = script.read_text(encoding="utf-8") if script.is_file() else ""
-    mdd_ok = "MDD_LIMIT_PCT = 20.0" in src
-    top5_ok = "TOP5_LIMIT_PCT = 50.0" in src
-    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
-    vals: dict[str, float] = {}
-    if day:
-        for k, v in c.rows(
-            "SELECT kpi_key, kpi_value FROM ops.optimization_kpi_snapshot "
-            "WHERE snapshot_date = :d "
-            "AND kpi_key IN ('mdd_limit_pct', 'top5_limit_pct')", d=day
-        ):
-            if v is not None:
-                vals[k] = float(v)
-    obs = (f"src_mdd={mdd_ok} src_top5={top5_ok} "
-           f"snap_mdd={vals.get('mdd_limit_pct')} snap_top5={vals.get('top5_limit_pct')}")
-    bad = []
-    if not mdd_ok:
-        bad.append("脚本缺 MDD_LIMIT_PCT = 20.0（用户 2026-12-09 确认）")
-    if not top5_ok:
-        bad.append("脚本缺 TOP5_LIMIT_PCT = 50.0（用户 2026-12-09 确认）")
-    if vals.get("mdd_limit_pct") != 20.0:
-        bad.append("最新快照未写入 mdd_limit_pct=20")
-    if vals.get("top5_limit_pct") != 50.0:
-        bad.append("最新快照未写入 top5_limit_pct=50")
-    return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
 def _load_waivers(session) -> dict[str, str]:
