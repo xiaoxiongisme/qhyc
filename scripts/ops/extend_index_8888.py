@@ -568,13 +568,25 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
         t_spread = float(tail.max() - tail.min()) if len(tail) else float("inf")
         # 阶跃幅度与位置（仅供干跑排障，帮助人工确认「是主力切换而非选错」）
         lv = resid.round(6)
+        # CL-20261209-04：尾段可能不止一次阶跃（盘中 OI 反复交叉 → 残差多级
+        # 台阶，2026-12-09 M/OI/SS 实测 tail_spread=2/3/5）。整段常数要求过严，
+        # 会把「日末主力仍在交替」误判为真错。按 N15 取**最后一段常数游程**
+        # （未来 bar 接的就是这个口径），底线不变：游程仍需 >= SEAM_TAIL_MIN_ROWS
+        # 根且 spread <= SEAM_EPS，否则仍 seam_mismatch 拒写。
+        vals = tail.to_numpy(dtype="float64")
+        cut = len(vals) - 1
+        while cut > 0 and abs(float(vals[cut - 1]) - float(vals[-1])) <= SEAM_EPS:
+            cut -= 1
+        cal = tail.iloc[cut:]
+        c_spread = float(cal.max() - cal.min()) if len(cal) else float("inf")
         detail_levels = (f"levels={sorted(lv.unique().tolist())} "
-                         f"tail_n={len(tail)} tail_spread={t_spread:.6f}")
-        if len(tail) < SEAM_TAIL_MIN_ROWS or t_spread > SEAM_EPS:
+                         f"tail_n={len(tail)} tail_spread={t_spread:.6f} "
+                         f"suffix_n={len(cal)} suffix_spread={c_spread:.6f}")
+        if len(cal) < SEAM_TAIL_MIN_ROWS or c_spread > SEAM_EPS:
             return {"variety": variety, "status": f"seam_mismatch(spread={spread:.6f})",
                     "rows": 0, "seam_day": str(seam_day),
                     "dormant_overridden": dormant_overridden, "seam_detail": detail_levels}
-        delta = float(tail.median())
+        delta = float(cal.median())
         piecewise = True
         logger.warning(
             f"[8888] {variety} 接缝残差阶跃（日末主力≠盘中主力），按日末段定标："
