@@ -279,7 +279,8 @@ def collect(s, day: date) -> list[dict]:
         if top5_breach:
             actions.append("TOP5超限:做分散化A/B(同池同滑点)后再定")
         actions.append("P1真实水单+净值优先解锁实盘裁判")
-        action_text = "归档口径超限→" + "；".join(actions) + "（仅决策建议,非自动交易）"
+        action_text = ("归档口径超限→" + "；".join(actions)
+                       + "（仅决策建议,非自动交易,需人确认后执行）")
         action_state = "warn"
     else:
         action_text = "归档口径未超限→维持当前策略与资金计划"
