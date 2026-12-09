@@ -7642,6 +7642,29 @@ def _c_git_sync_env_guard(c: Ctx) -> tuple[bool, str, str, str]:
         "" if not bad else "；".join(bad) + " → 见 CL-20261110-20/22")
 
 
+def _c_deploy_mark_head(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261209-11：部署标记写入逻辑必须在满额时仍保留新首行。
+
+    2026-12-09 实证：`.deployed_sha` 满 41 行时，旧版
+    `{ printf 新首行; cat 全部旧行 } | tail -n 41` 会丢掉新首行（新1+旧41=42，
+    tail-41 取后 41 行恰好留下旧首行），C5 永远漂移。修复=先把旧内容裁到 40 行
+    再 prepend 新首行。本守卫静态钉死正确写法，行为层由 check_git_prod_sync C5 覆盖。
+    """
+    label = "部署标记满额时仍写新首行（head -n 40 prepend，非 tail-41）"
+    p = Path(__file__).resolve().parents[2] / "scripts" / "ops" / "publish.py"
+    src = p.read_text(encoding="utf-8", errors="ignore") if p.is_file() else ""
+    bad: list[str] = []
+    if "head -n 40 {DEPLOY_MARK}" not in src:
+        bad.append("publish.py 未用 head -n 40 裁剪旧标记（满额时会丢新首行）")
+    if "| tail -n 41 > {DEPLOY_MARK}.tmp" in src:
+        bad.append("publish.py 仍用旧的 tail-41 写法（CL-20261209-11 已证伪）")
+    if "printf '%s %s\\n' {head}" not in src:
+        bad.append("publish.py 未把 {head} 写在新首行")
+    obs = (f"head40={'head -n 40 {DEPLOY_MARK}' in src} "
+           f"old_tail41={'| tail -n 41 > {DEPLOY_MARK}.tmp' in src}")
+    return not bad, label, obs, "" if not bad else "；".join(bad)
+
+
 def _c_v5x_brief_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261110-21：收盘链必须真接线状态简报，且去重/静默/持仓复用都真实。
 
@@ -12309,6 +12332,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_jobhb_status_source),
     ("OPS-GIT-SYNC-ENV-GUARD", "一致性检查有宿主环境自检，容器内误跑不推假告警",
      "block", _c_git_sync_env_guard),
+    # CL-20261209-11：部署标记满额时丢新首行 → C5 永远漂移。
+    ("OPS-DEPLOY-MARK-HEAD", "部署标记满额时仍写新首行（head -n 40 prepend）",
+     "block", _c_deploy_mark_head),
     # CL-20261110-21：无信号的收盘根原本完全静默，用户看不到任何推送。
     ("OPS-V5X-BRIEF-WIRED", "收盘链真接线 V5X 状态简报且去重/静默齐全",
      "block", _c_v5x_brief_wired),

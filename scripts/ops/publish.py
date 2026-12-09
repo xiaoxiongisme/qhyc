@@ -386,10 +386,12 @@ def main() -> int:
     #   00:30 那次双重启误杀的在途 fetch，若被新部署覆盖就重新被判严重）。
     #   现改为：当前部署写**首行**（C5 守卫读 `read_text().split()[0]` 取首 token
     #   = 首行 sha = 当前 HEAD，兼容不变），旧内容（含更早历史）整体下沉为历史行。
-    #   `tail -n 41` 兜底长度：新首行 + 最多 40 行历史。若历史已满 40 行，
-    #   `tail -n 40` 会丢掉刚追加的新首行，导致 C5 永远漂移（CL-20261205-10）。
+    #   ★ CL-20261209-11 修复边界 bug：旧版 `{ printf 新首行; cat 全部旧行; } | tail -n 41`
+    #   在旧文件已满 41 行时 = 新1+旧41=42 行，tail-41 恰好丢掉**新首行**、留下旧首行，
+    #   C5 永远漂移（实测 2026-12-09：旧 41 行，手写复现首行仍是 3dca22a）。
+    #   正确做法：先把旧内容裁到 40 行（head -n 40），再 prepend 新首行 → 恒 41 行。
     _ssh(f"cd {PROD_REPO} && {{ printf '%s %s\\n' {head} \"$(date -u +%FT%TZ)\"; "
-         f"cat {DEPLOY_MARK} 2>/dev/null; }} | tail -n 41 > {DEPLOY_MARK}.tmp "
+         f"head -n 40 {DEPLOY_MARK} 2>/dev/null; }} > {DEPLOY_MARK}.tmp "
          f"&& mv {DEPLOY_MARK}.tmp {DEPLOY_MARK}")
     print(f"部署标记 {DEPLOY_MARK} = {head}（首行；历史部署已下沉）")
     print(f"\n✓ 发布完成：本地 = 生产 = GitHub = {head}")
