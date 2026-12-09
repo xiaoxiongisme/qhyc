@@ -51,10 +51,25 @@ MDD_LIMIT_PCT = 20.0
 TOP5_LIMIT_PCT = 50.0
 EQUITY_MIN_DAYS = 20
 
+# ---- S2 归档基线（CL-20261209-07 / 第1件）----------------------------------
+# 出处：长效思考_第1次_20261207 附录A 第198/199/203/212行 + CL-20261206-06。
+# 精确值来自 12/06 归档 `s2_manual_full-diag.json`，1354 笔人工1手口径。
+# 纪律：这些是**归档回测口径**，不是 DB 真源、更不是实盘。caliber 必须显式
+# 标注，source 指向归档文档；一旦 E 层 P1 水单到位，实盘字段另起 key 填真值，
+# 不得覆盖这些归档 key —— 归档值要与实盘值长期并存做跟踪误差对照。
+S2_OOS_NET = 128_962.29       # 1 跳净利（6.9 年累计，禁止年化外推）
+S2_PF = 1.4100
+S2_WINRATE_PCT = 33.09
+S2_SLIP_NET = {0: 217_963.0, 1: 128_962.0, 2: 42_513.0, 3: -40_387.0}
+S2_TOP5_PCT = 61.99
+S2_MDD_PCT = 26.91             # 13,454.79 / 50,000（M6 已消解，非 20.094%）
+S_ARCHIVE_CALIBER = ("S2人工口径归档/5万本金/1跳/next_open代理/1354笔；"
+                     "归档回测口径，非DB真源、非实盘，禁止年化外推")
+
 LAYERS = ("O", "S", "D", "I", "E", "G")
 NA = "unavailable"
 S_CALIBER = "5万本金/单笔R1000/1跳滑点/next_open代理；归档口径，非DB真源"
-R_ARCHIVE = "长效思考_第1次_20261207#附录A"
+R_ARCHIVE = "长效思考_第1次_20261207#附录A:198/199/203/212 + CL-20261206-06"
 R_USER = "user_confirmed_20261209"
 OPEN_STATUS = ("proposed", "approved", "in_progress", "deferred")
 
@@ -98,15 +113,31 @@ def collect(s, day: date) -> list[dict]:
     out.append(_kpi("O", "top5_limit_pct", TOP5_LIMIT_PCT, unit="%",
                     caliber="护栏上限：TOP5 品种净利占比", source=R_USER))
 
-    # ---- S 策略与信号：收益类指标无 DB 真源，显式声明 unavailable ----
-    for key, label, unit in (
-        ("s2_oos_net", "S2 5万本金1跳样本外净利", "元"),
-        ("s2_pf", "S2 盈亏因子", ""),
-        ("s2_winrate_pct", "S2 胜率", "%"),
-        ("slippage_2jump_net", "S2 2跳滑点净利（腰斩点）", "元"),
-        ("top5_concentration_pct", "TOP5 品种净利占比", "%"),
-    ):
-        out.append(_kpi("S", key, None, label, unit, S_CALIBER, NA, R_ARCHIVE))
+    # ---- S 策略与信号：归档回测口径真值（CL-20261209-07 第1件）------------
+    # 这些数字有明确归档出处，此前因「保守」一律写 unavailable，导致护栏
+    # MDD/TOP5 钉死却没有裁判对象。现以归档口径写入真实数值，caliber 显式
+    # 标注「非DB真源/非实盘」，source 指向归档文档行号 —— 既不推算填充，
+    # 也让 G 层 breach 有可判定对象。E 层实盘字段仍保持 unavailable。
+    out.append(_kpi("S", "s2_oos_net", _n(S2_OOS_NET), "S2 归档1跳净利（6.9年累计）",
+                    "元", S_ARCHIVE_CALIBER, "ok", R_ARCHIVE))
+    out.append(_kpi("S", "s2_pf", _n(S2_PF), "S2 归档盈亏因子",
+                    "", S_ARCHIVE_CALIBER, "ok", R_ARCHIVE))
+    out.append(_kpi("S", "s2_winrate_pct", _n(S2_WINRATE_PCT), "S2 归档胜率",
+                    "%", S_ARCHIVE_CALIBER, "ok", R_ARCHIVE))
+    out.append(_kpi("S", "s2_mdd_pct", _n(S2_MDD_PCT), "S2 归档最大回撤/峰值权益",
+                    "%", S_ARCHIVE_CALIBER,
+                    "block" if S2_MDD_PCT > MDD_LIMIT_PCT else "ok", R_ARCHIVE))
+    out.append(_kpi("S", "slippage_0jump_net", _n(S2_SLIP_NET[0]), "S2 归档0跳净利",
+                    "元", S_ARCHIVE_CALIBER, "ok", R_ARCHIVE))
+    out.append(_kpi("S", "slippage_1jump_net", _n(S2_SLIP_NET[1]), "S2 归档1跳净利",
+                    "元", S_ARCHIVE_CALIBER, "ok", R_ARCHIVE))
+    out.append(_kpi("S", "slippage_2jump_net", _n(S2_SLIP_NET[2]), "S2 归档2跳净利（腰斩）",
+                    "元", S_ARCHIVE_CALIBER, "ok", R_ARCHIVE))
+    out.append(_kpi("S", "slippage_3jump_net", _n(S2_SLIP_NET[3]), "S2 归档3跳净利（转负）",
+                    "元", S_ARCHIVE_CALIBER, "ok", R_ARCHIVE))
+    out.append(_kpi("S", "top5_concentration_pct", _n(S2_TOP5_PCT),
+                    "TOP5品种净利占比（UR/JD/I/SM/JM）", "%", S_ARCHIVE_CALIBER,
+                    "block" if S2_TOP5_PCT > TOP5_LIMIT_PCT else "ok", R_ARCHIVE))
     bt_rows = _one(s, "SELECT count(*) FROM public.backtest_result "
                       "WHERE created_at >= now() - interval '24 hours'")
     out.append(_kpi("S", "bt_result_rows_24h", _n(bt_rows), unit="行",
@@ -214,13 +245,27 @@ def collect(s, day: date) -> list[dict]:
     out.append(_kpi("G", "change_open_count", _n(open_n), unit="条",
                     caliber="未闭环台账数（含挂账，非违约数）",
                     source="ops.change_log"))
-    out.append(_kpi("G", "mdd_breach", None,
-                    f"实盘 MDD 是否超 {MDD_LIMIT_PCT:.0f}%", "",
-                    "需真实账户净值曲线；S2 回测 26.91% 不可当实盘",
+    # CL-20261209-07 第1件：breach 按**归档回测口径**转真，让护栏有裁判对象。
+    # 关键区分：这里判的是「归档口径是否超限」，不是「实盘是否超限」；
+    # 实盘 breach 等 P1 到位后另起 key（mdd_breach_live/top5_breach_live），
+    # 两者长期并存做跟踪误差对照，绝不混用。
+    mdd_breach = 1 if S2_MDD_PCT > MDD_LIMIT_PCT else 0
+    top5_breach = 1 if S2_TOP5_PCT > TOP5_LIMIT_PCT else 0
+    out.append(_kpi("G", "mdd_breach_archive", _n(mdd_breach),
+                    f"归档 MDD 是否超 {MDD_LIMIT_PCT:.0f}%", "0/1",
+                    S_ARCHIVE_CALIBER + "；仅判归档回测，不代表实盘",
+                    "ok", R_ARCHIVE))
+    out.append(_kpi("G", "top5_breach_archive", _n(top5_breach),
+                    f"归档 TOP5 占比是否超 {TOP5_LIMIT_PCT:.0f}%", "0/1",
+                    S_ARCHIVE_CALIBER + "；仅判归档回测，不代表实盘",
+                    "ok", R_ARCHIVE))
+    out.append(_kpi("G", "mdd_breach_live", None,
+                    f"实盘 MDD 是否超 {MDD_LIMIT_PCT:.0f}%", "0/1",
+                    "需真实账户净值曲线；归档 26.91% 不可当实盘",
                     NA, "P1 阻塞：20 日净值 CSV 未提供"))
-    out.append(_kpi("G", "top5_breach", None,
-                    f"TOP5 占比是否超 {TOP5_LIMIT_PCT:.0f}%", "",
-                    "需真实成交按品种归因；S2 回测 61.99% 不可当实盘",
+    out.append(_kpi("G", "top5_breach_live", None,
+                    f"实盘 TOP5 占比是否超 {TOP5_LIMIT_PCT:.0f}%", "0/1",
+                    "需真实成交按品种归因；归档 61.99% 不可当实盘",
                     NA, "P1 阻塞：真实水单 CSV 未提供"))
 
     layers = sorted({r["layer"] for r in out})

@@ -11686,6 +11686,77 @@ def _c_kpi_guardrail_pinned(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
+def _c_kpi_archive_caliber(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261209-07 第1件：归档基线入快照后，三件事必须同时成立。
+
+    A 归档真值入快照（有出处的 S2 数字不再是 unavailable，护栏有裁判对象）；
+    B 归档绝不冒充实盘（caliber 含「归档」「非实盘」，实盘 breach key 仍 unavailable）；
+    C 归档数值精确（防止改一个数就悄悄美化历史，破坏 A/B 对照基线）。
+    """
+    label = "归档基线入快照且未冒充实盘（caliber 钉死+实盘仍缺）"
+    root = Path(__file__).resolve().parents[2]
+    src = (root / "scripts" / "ops" / "kpi_daily_snapshot.py").read_text(
+        encoding="utf-8") if (root / "scripts" / "ops" / "kpi_daily_snapshot.py").is_file() else ""
+    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
+    rows: dict[str, tuple[object, str, str]] = {}
+    if day:
+        for k, v, cal, st in c.rows(
+            "SELECT kpi_key, kpi_value, caliber, state "
+            "FROM ops.optimization_kpi_snapshot WHERE snapshot_date = :d", d=day
+        ):
+            rows[k] = (v, cal or "", st or "")
+
+    # A：归档真值必须入快照（关键 5 条不再 unavailable）
+    need_archive = ("s2_oos_net", "s2_pf", "s2_winrate_pct",
+                    "s2_mdd_pct", "top5_concentration_pct")
+    # C：精确值（归档 12/06 s2_manual_full-diag.json）
+    expect = {
+        "s2_oos_net": 128962.29, "s2_pf": 1.41, "s2_winrate_pct": 33.09,
+        "s2_mdd_pct": 26.91, "top5_concentration_pct": 61.99,
+        "slippage_3jump_net": -40387.0,
+    }
+    bad: list[str] = []
+    for k in need_archive:
+        if k not in rows:
+            bad.append(f"归档 KPI {k} 缺行（第1件未生效）")
+            continue
+        v, cal, _st = rows[k]
+        if v is None:
+            bad.append(f"归档 KPI {k} 仍是 unavailable（护栏无裁判对象）")
+        if "归档" not in cal or "非实盘" not in cal:
+            bad.append(f"归档 KPI {k} caliber 未标注「归档/非实盘」：{cal[:40]}")
+    for k, ev in expect.items():
+        if k in rows and rows[k][0] is not None:
+            if abs(float(rows[k][0]) - ev) > 0.02:
+                bad.append(f"归档 KPI {k}={rows[k][0]} 偏离精确值 {ev}")
+
+    # B：归档 breach 必须转真但标归档；实盘 breach 必须仍 unavailable
+    for k in ("mdd_breach_archive", "top5_breach_archive"):
+        if k not in rows or rows[k][0] is None:
+            bad.append(f"{k} 未按归档口径判定（护栏仍无对象）")
+        elif "非实盘" not in rows[k][1]:
+            bad.append(f"{k} caliber 未标「非实盘」，会被误读为实盘达标")
+    for k in ("mdd_breach_live", "top5_breach_live"):
+        if k in rows and rows[k][0] is not None:
+            bad.append(f"{k} 有值但 P1 未到位——实盘字段不得推算填充")
+        if k in rows and "unavailable" not in rows[k][2]:
+            bad.append(f"{k} state 非 unavailable，实盘缺数被伪装成有真源")
+
+    # 源码钉死：归档常量存在，且与实盘 key 分离
+    for token in ("S_ARCHIVE_CALIBER", "mdd_breach_archive", "mdd_breach_live",
+                  "S2_MDD_PCT = 26.91", "S2_TOP5_PCT = 61.99"):
+        if token not in src:
+            bad.append(f"脚本缺 {token}（归档/实盘分离被破坏）")
+
+    obs = (f"day={day} archive_keys={sum(1 for k in need_archive if k in rows and rows[k][0] is not None)}"
+           f"/{len(need_archive)} archive_breach="
+           f"{sum(1 for k in ('mdd_breach_archive','top5_breach_archive') if k in rows and rows[k][0] is not None)}"
+           f"/2 live_still_na="
+           f"{sum(1 for k in ('mdd_breach_live','top5_breach_live') if k in rows and rows[k][2]=='unavailable')}"
+           f"/2")
+    return not bad, label, obs, "" if not bad else "；".join(bad)
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -12229,6 +12300,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_kpi_snapshot_wired),
     ("OPS-KPI-GUARDRAIL-PINNED", "MDD<=20% / TOP5<=50% 护栏已钉死并写入快照",
      "block", _c_kpi_guardrail_pinned),
+    # CL-20261209-07 第1件：归档基线入快照后，护栏有裁判对象且归档不冒充实盘。
+    ("OPS-KPI-ARCHIVE-CALIBER", "归档基线入快照且未冒充实盘（caliber 钉死+实盘仍缺）",
+     "block", _c_kpi_archive_caliber),
 ]
 
 
