@@ -7658,10 +7658,14 @@ def _c_deploy_mark_head(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("publish.py 未用 head -n 40 裁剪旧标记（满额时会丢新首行）")
     if "| tail -n 41 > {DEPLOY_MARK}.tmp" in src:
         bad.append("publish.py 仍用旧的 tail-41 写法（CL-20261209-11 已证伪）")
-    if "printf '%s %s\\n' {head}" not in src:
-        bad.append("publish.py 未把 {head} 写在新首行")
+    # 用不含转义的锚点：写入命令必须同时含 {head}（新首行）与 printf，
+    # 避免 f-string 里 \\n 的反斜杠层级在守卫/源码两处写法不一致造成假 FAIL。
+    write_line = next((ln for ln in src.splitlines() if "{head}" in ln and "printf" in ln), "")
+    if not write_line:
+        bad.append("publish.py 未把 {head} 用 printf 写在新首行")
     obs = (f"head40={'head -n 40 {DEPLOY_MARK}' in src} "
-           f"old_tail41={'| tail -n 41 > {DEPLOY_MARK}.tmp' in src}")
+           f"old_tail41={'| tail -n 41 > {DEPLOY_MARK}.tmp' in src} "
+           f"write_line={bool(write_line)}")
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
