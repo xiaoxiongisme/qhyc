@@ -64,6 +64,7 @@ PROD_HOST = "qhyc"
 PROD_REPO = "/Docker/qhyc"
 SCHED_SVC = "qhyc-scheduler"
 API_CONTAINER = "qhyc-api"
+DB_CONTAINER = "qhyc-timescaledb"
 API_IMAGE_FALLBACK = "qhyc:latest"
 DEPLOY_MARK = ".deployed_sha"  # 生产仓库根，untracked；守卫 C5 读它
 #: CL-20261113-02：fetch cron（宿主 crontab）用 flock -n /tmp/fetch_1min.lock
@@ -93,6 +94,36 @@ def _run(cmd: list[str], cwd: Path | None = None, check: bool = True,
 
 def _ssh(script: str, check: bool = True, timeout: int = 120) -> str:
     return _run(["ssh", PROD_HOST, script], check=check, timeout=timeout)
+
+
+def _drain_minute_pipeline(timeout: int = 420) -> bool:
+    """重启 scheduler 前等分钟管线 advisory 锁空闲（N17 / CL-20261209-03）。
+
+    2026-12-08 22:52 实证：publish 双重启时 22:50 轮 ``minute_and_bars`` 在途
+    被杀 → 合约分钟线缺口 22:48~23:00（12 分钟），直到 23:00 轮才回填。
+    api 侧已有 fetch 锁保护，scheduler 侧此前**完全没有排空**。
+
+    复用 ``app.ingest.synthesizer.minute_pipeline_lock`` 的会话级 advisory lock
+    （键 ``qhyc_minute_bar_pipeline``）：采集/合成每轮全程持有，锁空闲即无在途
+    管线。按秒轮询至多 ``timeout`` 秒；超时只告警不阻断（紧急修复优先），
+    但留痕要求人工确认是否有泄漏锁。
+    """
+    script = (
+        f"for i in $(seq 1 {timeout}); do "
+        f"n=$(docker exec {DB_CONTAINER} psql -U futures -d futures -t -A "
+        "-c \"SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted "
+        "AND objid=hashtext('qhyc_minute_bar_pipeline')\"); "
+        "if [ \"$n\" = \"0\" ]; then echo DRAINED; exit 0; fi; "
+        "sleep 1; done; echo 'DRAIN TIMEOUT'; exit 1"
+    )
+    try:
+        out = _ssh(script, check=True, timeout=timeout + 60).strip()
+        print(f"  分钟管线排空：{out}")
+        return True
+    except Exception as exc:  # noqa: BLE001 —— 紧急通道优先，不让排空卡住发布
+        print(f"  ⚠ 分钟管线排空超时/失败（{type(exc).__name__}）：{exc}；"
+              f"继续重启，但须人工确认是否残留泄漏锁")
+        return False
 
 
 def _banner(t: str) -> None:
@@ -310,6 +341,9 @@ def main() -> int:
     if need_restart and not a.no_restart:
         print(f"{'app/ 有 ' + str(len(touched_app)) + ' 个文件变更' if touched_app else '补完上次未收口的部署'}"
               f" → 双重启 {SCHED_SVC} + {API_CONTAINER}")
+        # N17 / CL-20261209-03：先等在途 minute_and_bars 收口，再重启 scheduler，
+        # 避免把正在写的分钟线拦腰截断（12-08 事故：缺口 12 分钟）。
+        _drain_minute_pipeline()
         _ssh(f"sudo systemctl restart {SCHED_SVC} && sleep 6 && "
              f"systemctl is-active {SCHED_SVC}")
         if a.emergency_skip_api:
