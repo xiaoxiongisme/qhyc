@@ -292,9 +292,18 @@ def collect(s, day: date) -> list[dict]:
     # 固化为可跟踪事实，防止未来重复做无意义的净利归因层约束实验。
     out.append(_kpi("G", "top5_diversify_verdict", None,
                     "证伪:单品种净利占比<=50%时序约束拒绝0笔/净利PF-MDD不变;不采纳;"
-                    "TOP5 61.99%为事后截面归因非实时敞口;改用信号层同品种敞口门", "",
-                    "S2归档回测时序敏感性(git 3dca22a);非策略A/B",
+                    "TOP5 61.99%为事后截面归因非实时敞口,不是可执行的实时风控变量", "",
+                    "S2归档回测时序敏感性(git 3dca22a);非策略A/B;"
+                    "信号层同品种敞口门已由CL-20261206-03实现(5M-S2-VARIETY-EXPOSURE守卫),"
+                    "2026-12-10更正早期误导措辞",
                     "ok", "CL-20261209-10 + qhyc_TOP5分散化A-B_第4件_20261209.md"))
+    # CL-20261210-01 第2件：R500 风险预算对照结论（不采纳，R1000 不变）。
+    # 固化「降 R 不改回撤率」这一可复用教训，防未来重复劳动。
+    out.append(_kpi("G", "risk_budget_r500_verdict", None,
+                    "不采纳降R:R900 dd_pct20.107%反高于R1000的20.094%(等比例缩放不改回撤率);"
+                    "R500净利-41.8%/net_per_risk-13.9%,效率倒退;维持R1000", "",
+                    "S2归档回测同池同滑点三档A/B(git 3dca22a);逐笔已实现权益口径,非实盘",
+                    "ok", "CL-20261210-01 + qhyc_R500风险对照A-B_第2件_20261210.md"))
 
     layers = sorted({r["layer"] for r in out})
     out.append(_kpi("G", "snapshot_layers", len(layers), "/6", ",".join(layers),
