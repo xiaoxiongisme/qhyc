@@ -11394,8 +11394,13 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
     else:
         try:
             seed_d = date.fromisoformat(str(seeded)[:10])
-            if seed_d < now.date():
-                bad.append(f"seeded_through={seed_d} 落后今天 {now.date()}")
+            # CL-20261210-03：seeded_through 落后今天在白天是**结构性预期**——
+            # akshare 次日规则 20:25 前后才发布（scheduler.py 补种窗口注释实证），
+            # 白天 08:xx 补种拿不到次日、按非交易日跳过，seeded 停在昨天属正常；
+            # 19–23 点每 15 分钟重试会在 21:00 夜盘前补齐。旧判据白天也硬卡
+            # seeded>=today，与「夜盘双源并集」判据打架 → 每天白天假阳性 FAIL。
+            # 真故障只在夜盘窗口内才有意义（那时才真需要次日映射），故把该检查
+            # 下沉到夜盘分支（下方 in_night），白天只校验格式合法 + 非空。
             obs.append(f"seeded={seed_d} cal_max={cal_max}")
         except ValueError:
             bad.append(f"seeded_through 格式非法: {seeded}")
@@ -11406,6 +11411,16 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
         t = now.time()
         in_night = t >= __import__("datetime").time(20, 45) or t <= __import__("datetime").time(2, 40)
         if in_night:
+            # CL-20261210-03：seeded_through 落后今天只在夜盘窗口内才是真故障
+            # （此刻必须能映射下一交易日；白天落后是 akshare 发布时点所致，属预期）。
+            try:
+                _sd = date.fromisoformat(str(seeded)[:10])
+                if _sd < now.date():
+                    bad.append(
+                        f"夜盘窗口内 seeded_through={_sd} 仍落后今天 {now.date()}"
+                        "（19–23 点补种窗口未补上次日规则）")
+            except ValueError:
+                pass  # 格式非法已在上方 bad 登记
             # CL-20261209-12：判据必须与 context._open_day_set 的真实并集语义对齐。
             # 旧判据只查 futures_rule（规则源发布晚，20:45 常拿不到次日），但
             # CL-20261208-09 已把「日期存在性」解耦到独立日历 l3_ref.trade_date_calendar：
