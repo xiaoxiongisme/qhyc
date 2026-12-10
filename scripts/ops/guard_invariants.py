@@ -11867,11 +11867,19 @@ def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("快照缺 top5_diversify_verdict（分散化结论未固化）")
     elif "证伪" not in rows["top5_diversify_verdict"][1] or "不采纳" not in rows["top5_diversify_verdict"][1]:
         bad.append("分散化结论被改成非证伪（须保留实测：拒绝0笔/净利不变）")
+    # CL-20261210-01 第2件：R500 风险预算对照结论固化（不采纳降R，维持R1000）
+    if "risk_budget_r500_verdict" not in rows:
+        bad.append("快照缺 risk_budget_r500_verdict（R500 A/B 结论未固化）")
+    else:
+        rv = rows["risk_budget_r500_verdict"][1]
+        if "不采纳" not in rv or "R1000" not in rv:
+            bad.append("R500 A/B 结论被改成采纳（须保留实测：net_per_risk-13.9%/R900回撤率反升）")
 
     obs = (f"day={day} state={st} archived_breach={archived_breach} "
            f"old_keys={[k for k in ('mdd_breach','top5_breach') if k in rows]} "
            f"action={txt[:50]} "
-           f"diversify={'证伪' if '证伪' in rows.get('top5_diversify_verdict', ('','',''))[1] else 'MISSING'}")
+           f"diversify={'证伪' if '证伪' in rows.get('top5_diversify_verdict', ('','',''))[1] else 'MISSING'} "
+           f"r500={'不采纳' if '不采纳' in rows.get('risk_budget_r500_verdict', ('','',''))[1] else 'MISSING'}")
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
