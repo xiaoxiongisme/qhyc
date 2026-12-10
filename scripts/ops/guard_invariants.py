@@ -7669,6 +7669,33 @@ def _c_deploy_mark_head(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
+def _c_cross_tf_chunk_prune(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261210-04：跨周期一致性校验必须显式产出 timestamptz 目标戳。
+
+    2026-12-10 实证：旧写法 `b.bucket::date + p::time` 产出 timestamp(无时区)，
+    与 timestamptz 的 bucket 比较时 TimescaleDB 运行时 chunk 剪枝失效
+    （Chunks excluded=0，单品种单字段 3327ms）；显式 `AT TIME ZONE 'Asia/Shanghai'`
+    后 Chunks excluded=90（82ms，约 40x）。5 天窗口白名单 A/B：96.21s -> 24.41s，
+    输出逐字一致。本守卫静态钉死写法，防回退到慢查询形态。
+    """
+    label = "跨周期校验显式 timestamptz 目标戳（TimescaleDB chunk 剪枝生效）"
+    p = (Path(__file__).resolve().parents[2] / "scripts" / "validate"
+         / "check_cross_tf_consistency.py")
+    src = p.read_text(encoding="utf-8", errors="ignore") if p.is_file() else ""
+    bad: list[str] = []
+    if "AT TIME ZONE 'Asia/Shanghai'" not in src:
+        bad.append("缺少显式 AT TIME ZONE 'Asia/Shanghai'（chunk 剪枝会失效）")
+    if "timezone('Asia/Shanghai', b.bucket)::date" not in src:
+        bad.append("缺少显式时区取日期（依赖 session TimeZone 不可靠）")
+    # 旧写法：ARRAY(SELECT b.bucket::date + p::time FROM unnest —— 必须被清除。
+    if "ARRAY(SELECT b.bucket::date + p::time FROM unnest" in src:
+        bad.append("仍存在旧 timestamp 写法（CL-20261210-04 已证伪，会退回 516s 慢查询）")
+    obs = (f"explicit_tz={'AT TIME ZONE' in src} "
+           f"tz_date={'timezone(' in src} "
+           f"old_form={'ARRAY(SELECT b.bucket::date + p::time FROM unnest' in src}")
+    return not bad, label, obs, "" if not bad else "；".join(bad)
+
+
 def _c_v5x_brief_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261110-21：收盘链必须真接线状态简报，且去重/静默/持仓复用都真实。
 
@@ -12463,6 +12490,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261209-09 第3件：护栏超限有显式处置动作，非静默/非自动交易。
     ("OPS-KPI-BREACH-ACTION", "护栏超限有显式处置动作（非静默/非自动交易/口径不混）",
      "block", _c_kpi_breach_action),
+    # CL-20261210-04：跨周期校验 timestamptz 显式写法防回退（516s 慢查询）。
+    ("DATA-CROSS-TF-CHUNK-PRUNE", "跨周期校验显式 timestamptz 目标戳（chunk 剪枝生效）",
+     "block", _c_cross_tf_chunk_prune),
 ]
 
 
