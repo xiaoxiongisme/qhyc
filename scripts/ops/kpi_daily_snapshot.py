@@ -304,6 +304,17 @@ def collect(s, day: date) -> list[dict]:
                     "R500净利-41.8%/net_per_risk-13.9%,效率倒退;维持R1000", "",
                     "S2归档回测同池同滑点三档A/B(git 3dca22a);逐笔已实现权益口径,非实盘",
                     "ok", "CL-20261210-01 + qhyc_R500风险对照A-B_第2件_20261210.md"))
+    # CL-20261210-02 第3件：数据扩展门槛的决策规则（非数值守卫）。
+    # 为什么不做独立"边际增益"守卫：ops 无数据扩展登记表、无增益数值真源；
+    # 强建会误伤 70 条历史 CL（仅 6 条含 OOS 关键词）或成低频恒真守卫（skill 禁止）。
+    # 改法：门槛写成可跟踪决策规则，执行层复用两条已 PASS 的真 OOS 守卫。
+    out.append(_kpi("G", "data_expansion_gate", None,
+                    "新增数据/因子门槛:须证边际增益(同池同滑点A/B净利或PF提升)+OOS检验"
+                    "(walk-forward/影子预测,禁止样本内);无真源则标unavailable不推算;"
+                    "执行层=BT-WALKFORWARD-SAME-SOURCE+ML-XGB-SHADOW-LOGGED", "",
+                    "决策规则非数值守卫(无数据扩展登记表,强建守卫会误伤历史/恒真);"
+                    "门槛依据六维框架D层+CL-20261109-19挑品种证伪教训",
+                    "ok", "CL-20261210-02"))
 
     layers = sorted({r["layer"] for r in out})
     out.append(_kpi("G", "snapshot_layers", len(layers), "/6", ",".join(layers),

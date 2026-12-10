@@ -11874,6 +11874,19 @@ def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
         rv = rows["risk_budget_r500_verdict"][1]
         if "不采纳" not in rv or "R1000" not in rv:
             bad.append("R500 A/B 结论被改成采纳（须保留实测：net_per_risk-13.9%/R900回撤率反升）")
+    # CL-20261210-02 第3件：数据扩展门槛决策规则 + 执行层真 OOS 守卫仍在线
+    if "data_expansion_gate" not in rows:
+        bad.append("快照缺 data_expansion_gate（数据扩展门槛未固化）")
+    else:
+        gv = rows["data_expansion_gate"][1]
+        for token in ("边际增益", "OOS", "BT-WALKFORWARD-SAME-SOURCE", "ML-XGB-SHADOW-LOGGED"):
+            if token not in gv:
+                bad.append(f"数据扩展门槛缺「{token}」（规则被删或执行层真源丢失）")
+    # 执行层守卫必须仍在注册表里（读本文件源码，防真 OOS 源被悄悄删掉）
+    guard_src = Path(__file__).read_text(encoding="utf-8")
+    for oos_key in ("BT-WALKFORWARD-SAME-SOURCE", "ML-XGB-SHADOW-LOGGED"):
+        if f'("{oos_key}"' not in guard_src:
+            bad.append(f"真 OOS 守卫 {oos_key} 被移除（门槛失去执行层）")
 
     obs = (f"day={day} state={st} archived_breach={archived_breach} "
            f"old_keys={[k for k in ('mdd_breach','top5_breach') if k in rows]} "
