@@ -159,10 +159,16 @@ def _check_one(conn, *, hi_tbl: str, lo_tbl: str,
             SELECT {{agg}} AS {{k}}, count(*) AS n
             FROM l1_mkt.{lo_tbl} x
             WHERE x.symbol = b.symbol
-              -- 可索引写法：直接算出低周期目标时刻戳（日期 + 墙钟分），而非对 bucket 套函数，
-              -- 否则会对百万级低周期表做全表顺序扫描（每个高周期行扫一遍）。
+              -- CL-20261210-04：目标时刻戳必须显式产出 timestamptz，否则 TimescaleDB
+              -- 运行时 chunk 剪枝失效。旧写法 date + time 产出 timestamp(无时区)，
+              -- 与 timestamptz 的 bucket 比较时 Chunks excluded=0（单品种单字段 3327ms）；
+              -- 显式 AT TIME ZONE 后 Chunks excluded=90（82ms，约 40x）。
+              -- 不依赖 session TimeZone：映射表按北京时间墙钟定义，故显式取 Asia/Shanghai。
+              -- 语义等价实证：近 30 天 177 根日盘 30m 行，旧/新目标戳 diff=0。
               AND x.bucket = ANY(
-                    ARRAY(SELECT b.bucket::date + p::time FROM unnest(m.parts) AS _(p))
+                    ARRAY(SELECT (timezone('Asia/Shanghai', b.bucket)::date + p::time)
+                                       AT TIME ZONE 'Asia/Shanghai'
+                          FROM unnest(m.parts) AS _(p))
                   )
         ) a ON true
         WHERE b.bucket::time BETWEEN '09:00' AND '15:00'
