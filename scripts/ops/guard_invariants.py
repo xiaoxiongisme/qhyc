@@ -6424,6 +6424,88 @@ def _c_strategy_single_push_source(c: Ctx) -> tuple[bool, str, str, str]:
     return ok, label, observed, detail
 
 
+def _c_strategy_primary_push_s2(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261212-07：用户授权 S2 接管唯一推送源、V5X 下线后，
+    生产必须真实处于「S2 推、V5X 停」状态，且 S2 推送链真接线。
+
+    为什么这条必须存在（skill 坑 #7「表建了没人读」的推送版）：
+      单纯把 ``v5x_live_enabled`` 改成 off，既有 V5X 守卫全部检查的是
+      「代码接线存在」而非开关值 —— 它们照样 PASS，于是守卫无法证明
+      「推送源真的切了」。而 S2 侧若四段推送没真接线，切完就是「谁都不推」，
+      而且没有任何断言会红。这正是本项目反复踩过的失效模式。
+
+    故判据分三层，全部衡量「此刻」：
+      1. 开关层：v5x_live_enabled=off 且 fusion_v34_live_enabled=off；
+         five_min_s2_push_enabled / sim_enabled / near_enabled = on。
+      2. 字典层：v5x 自动推送任务（v5x_hourly_brief）enabled=f，
+         S2 四段任务（brief/eod/scan）enabled=t —— 防「关开关没关字典」。
+      3. 接线层：scheduler 源码里 S2 四段 job 注册 + 主开关门控 +
+         brief.py 账本驱动（execution_order / 到价≠成交文案），
+         防「推送源名义切了、实则没接线」。
+    """
+    label = "S2 为唯一生产推送源（V5X 已停 + S2 四段真接线）"
+    bad: list[str] = []
+    obs: list[str] = []
+
+    # ---- 1) 开关层 ----
+    try:
+        rows = c.rows(
+            "SELECT switch_key, enabled FROM cfg_feature_switch WHERE switch_key IN "
+            "('v5x_live_enabled','fusion_v34_live_enabled','five_min_s2_push_enabled',"
+            "'five_min_s2_sim_enabled','five_min_s2_near_enabled')")
+        sw = {str(r[0]): bool(r[1]) for r in rows}
+        want = {"v5x_live_enabled": False, "fusion_v34_live_enabled": False,
+                "five_min_s2_push_enabled": True, "five_min_s2_sim_enabled": True,
+                "five_min_s2_near_enabled": True}
+        for k, v in want.items():
+            if k not in sw:
+                bad.append(f"缺开关 {k}")
+            elif sw[k] != v:
+                bad.append(f"{k}={'on' if sw[k] else 'off'}（应={'on' if v else 'off'}）")
+        obs.append("v5x=" + ("off" if not sw.get("v5x_live_enabled", True) else "on")
+                   + " s2push=" + ("on" if sw.get("five_min_s2_push_enabled") else "off"))
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"开关层查询失败 {type(exc).__name__}: {exc}")
+
+    # ---- 2) 字典层（字典优先于代码注册，skill 坑 #2/#3）----
+    try:
+        rows = c.rows(
+            "SELECT task_id, enabled FROM ops.scheduled_task WHERE task_id IN "
+            "('v5x_hourly_brief','five_min_s2_brief','five_min_s2_eod','five_min_s2_scan')")
+        tk = {str(r[0]): bool(r[1]) for r in rows}
+        if tk.get("v5x_hourly_brief", False):
+            bad.append("字典 v5x_hourly_brief 仍 enabled=True（resync 会重新注册 V5X 推送）")
+        for k in ("five_min_s2_brief", "five_min_s2_eod", "five_min_s2_scan"):
+            if not tk.get(k, False):
+                bad.append(f"字典 {k} 未 enabled=True（S2 推送链被移除）")
+        obs.append(f"v5x_brief={'on' if tk.get('v5x_hourly_brief') else 'off'}"
+                   f" s2={'on' if all(tk.get(k) for k in ('five_min_s2_brief','five_min_s2_eod','five_min_s2_scan')) else 'off'}")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"字典层查询失败 {type(exc).__name__}: {exc}")
+
+    # ---- 3) 接线层（真实引用，防名义切换）----
+    try:
+        sched = _5m_src("app", "scheduler.py")
+        brief = _5m_src("app", "strategies", "five_min", "brief.py")
+        checks = {
+            "brief_job": 'id="five_min_s2_brief"' in sched and "def _five_min_s2_brief_job(" in sched,
+            "eod_job": 'id="five_min_s2_eod"' in sched and "def _five_min_s2_eod_job(" in sched,
+            "scan_job": 'id="five_min_s2_scan"' in sched and "def _five_min_s2_scan_job(" in sched,
+            "master_switch": '_switch_on("five_min_s2_push_enabled"' in sched,
+            "ledger_driven": "execution_order" in brief,
+            "not_instruction": "不是指令" in brief,
+            "dedup": "ops.notify_dedup" in brief,
+        }
+        miss = [k for k, okv in checks.items() if not okv]
+        if miss:
+            bad.append("S2接线缺失：" + ",".join(miss))
+        obs.append("wired=" + ("ok" if not miss else "miss:" + ",".join(miss)))
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"接线层检查失败 {type(exc).__name__}: {exc}")
+
+    return not bad, label, " ".join(obs), ("；".join(bad) if bad else "")
+
+
 def _c_v5x_replay_seeded(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261108-28：V5 的统计起点必须真的落在库里，而不是只写在文档里。
 
@@ -12755,6 +12837,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 微信里会同时出现「开多」和「平空」，而两边都自认为对。
     ("STRATEGY-SINGLE-PUSH-SOURCE", "V3.4 与 V5X.3 不得同时作为生产推送源",
      "block", _c_strategy_single_push_source),
+    # CL-20261212-07：用户授权 S2 接管唯一推送源、V5X 下线。旧守卫只管
+    # V3.4/V5X 互斥、且只查代码接线不查开关值，证明不了「推送源真的切了」，
+    # 故新增 block 断言钉死「S2 推 / V5X 停」的此刻状态 + S2 四段真接线。
+    ("STRATEGY-PRIMARY-PUSH-S2", "S2 为唯一生产推送源（V5X 已停 + S2 四段真接线）",
+     "block", _c_strategy_primary_push_s2),
     # CL-20261108-28：V5 统计起点（2026-11-05 夜盘）必须落在库里。
     # warn 而非 block：回放是一次性数据动作，清库重来不该把守卫打成永久红。
     ("V5X-REPLAY-SEEDED", "V5X 回放补录已落库（source 列 + replay 行）",
