@@ -11892,7 +11892,10 @@ def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append(f"归档已超限但 breach_action state={st}（应为 warn，不得静默）")
         if "非自动交易" not in txt or "人确认" not in txt:
             bad.append(f"处置动作未声明「非自动交易/需人确认」：{txt[:60]}")
-        for token in ("冻结加仓", "分散化A/B", "P1"):
+        # CL-20261211-01：旧 token「分散化A/B」已被证伪（CL-20261210-01），
+        # 快照文案改为「分散化A/B已证伪...不采纳」。守卫必须钉死新口径，
+        # 否则未来有人把文案退回「做分散化A/B后再定」会重复无意义实验。
+        for token in ("冻结加仓", "分散化A/B已证伪", "不采纳", "P1"):
             if token not in txt:
                 bad.append(f"处置动作缺「{token}」具体建议")
     # C：旧无后缀 breach key 不得再写（三套口径混淆）
@@ -11929,12 +11932,25 @@ def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
     for oos_key in ("BT-WALKFORWARD-SAME-SOURCE", "ML-XGB-SHADOW-LOGGED"):
         if f'("{oos_key}"' not in guard_src:
             bad.append(f"真 OOS 守卫 {oos_key} 被移除（门槛失去执行层）")
+    # CL-20261211-01 C2：滑点敏感决策规则固化 + 真源不可推算纪律。
+    if "slippage_decision_gate" not in rows:
+        bad.append("快照缺 slippage_decision_gate（滑点决策规则未固化）")
+    else:
+        sv = rows["slippage_decision_gate"][1]
+        for token in ("滑点是S2命门", "3跳转负", "真实水单", "unavailable", "R1000"):
+            if token not in sv:
+                bad.append(f"滑点决策规则缺「{token}」（规则被删或口径漂移）")
+        # 真实滑点 p90 在无 C1 水单时必须保持 unavailable（禁止假数值）。
+        real_p90 = rows.get("slippage_bp_p90", (None, "", "unavailable"))[2]
+        if real_p90 != "unavailable":
+            bad.append(f"slippage_bp_p90 state={real_p90}（无水单时应为 unavailable）")
 
     obs = (f"day={day} state={st} archived_breach={archived_breach} "
            f"old_keys={[k for k in ('mdd_breach','top5_breach') if k in rows]} "
            f"action={txt[:50]} "
            f"diversify={'证伪' if '证伪' in rows.get('top5_diversify_verdict', ('','',''))[1] else 'MISSING'} "
-           f"r500={'不采纳' if '不采纳' in rows.get('risk_budget_r500_verdict', ('','',''))[1] else 'MISSING'}")
+           f"r500={'不采纳' if '不采纳' in rows.get('risk_budget_r500_verdict', ('','',''))[1] else 'MISSING'} "
+           f"slip_gate={'ok' if 'slippage_decision_gate' in rows else 'MISSING'}")
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
