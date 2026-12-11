@@ -3642,6 +3642,84 @@ def _c_v5x_pnl_scope_label(c: Ctx) -> tuple[bool, str, str, str]:
         + "。分口径失效 = 没推过的补录混进实盘观感（CL-20261211-03）")
 
 
+def _c_v5x_position_reconcile(c: Ctx) -> tuple[bool, str, str, str]:
+    """V5X 持仓必须双口径展示：系统理论持仓 + 按已推送信号跟随持仓（CL-20261212-01）。
+
+    要挡的失效模式：把「当前代码重放出的理论持仓」直接当成用户实盘持仓展示 ——
+    2026-12-12 实证两者在 5 个共有品种上方向/手数全部不符，且跟随者流有 26 处
+    孤儿事件。引擎无状态回放 + 代码变更会回溯改写历史路径，这个分叉只能靠
+    「两条路径都显示、差异如实报」来约束，不能靠偷偷抹平。
+
+    断言三面：
+      1. 源码级：snapshot 真实实现 follower_positions + format_position_reconciliation，
+         且 FOLLOWER_EVENTS_SQL 只认 source=live AND notify_ok IS TRUE；
+      2. 接线级：live.py 与 brief.py 都调用对账函数并把结果渲染进消息；
+      3. 行为级：合成两条持仓，format_position_reconciliation 必须报出方向/手数差异，
+         且不得伪造（sys 有/push 无、push 有/sys 无要分开说）。
+    """
+    label = "V5X 持仓双口径对账（系统理论 vs 已推送跟随）"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+    snap_src = (root / "app" / "strategies" / "v5x" / "snapshot.py").read_text(
+        encoding="utf-8", errors="ignore")
+    live_src = (root / "app" / "strategies" / "v5x" / "live.py").read_text(
+        encoding="utf-8", errors="ignore")
+    brief_src = (root / "app" / "strategies" / "v5x" / "brief.py").read_text(
+        encoding="utf-8", errors="ignore")
+
+    for needle in ("def follower_positions(", "def format_position_reconciliation(",
+                   "FOLLOWER_EVENTS_SQL", "notify_ok IS TRUE", "source = 'live'"):
+        if needle not in snap_src:
+            bad.append(f"snapshot.py 缺 {needle}")
+    # 跟随者流绝不能混入 replay（未推送）或 notify_ok=false（推送失败）
+    m = re.search(r"FOLLOWER_EVENTS_SQL\s*=\s*\((.*?)\)", snap_src, re.S)
+    sql_block = m.group(1) if m else ""
+    if "notify_ok IS NOT TRUE" in sql_block or "source <> 'live'" in sql_block \
+            or "!= 'live'" in sql_block:
+        bad.append("FOLLOWER_EVENTS_SQL 出现排除 live/notify_ok 的反向条件（应只取正向）")
+    if "notify_ok IS TRUE" not in sql_block or "source = 'live'" not in sql_block:
+        bad.append("FOLLOWER_EVENTS_SQL 未完整限定 source=live AND notify_ok IS TRUE")
+    # 两处消息链路都必须接线
+    for fname, src in (("live.py", live_src), ("brief.py", brief_src)):
+        for needle in ("follower_positions", "format_position_reconciliation"):
+            if needle not in src:
+                bad.append(f"{fname} 未接线 {needle}")
+    obs.append("wiring=ok")
+
+    # 行为级：合成一对方向/手数不符的持仓，必须报差异且区分两个方向
+    try:
+        from app.strategies.v5x.snapshot import format_position_reconciliation
+        theo = {"rows": [
+            {"symbol": "AP888", "dir": "SHORT", "lots": 1.0},   # 两边一致
+            {"symbol": "BU888", "dir": "SHORT", "lots": 2.0},   # 仅系统有
+            {"symbol": "CT888", "dir": "SHORT", "lots": 3.0},   # 方向/手数不符
+        ]}
+        foll = {
+            "rows": [
+                {"symbol": "AP888", "dir": "SHORT", "lots": 1.0},
+                {"symbol": "HC888", "dir": "SHORT", "lots": 2.0},  # 仅推送有
+                {"symbol": "CT888", "dir": "LONG", "lots": 1.0},
+            ],
+            "n_orphans": 3,
+        }
+        lines = format_position_reconciliation(theo, foll)
+        joined = "\n".join(lines)
+        if "方向/手数不符" not in joined:
+            bad.append("对账文案未报出方向/手数差异")
+        if "系统持有、推送无" not in joined or "按推送持有、系统已无" not in joined:
+            bad.append("对账文案未区分两个单边方向（不能把未推送开仓说成脚本已无）")
+        if "3 处无法配对" not in joined:
+            bad.append("对账文案未如实报出 orphan 数")
+        obs.append("behavior=ok")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"format_position_reconciliation 对拍异常：{type(exc).__name__}: {exc}")
+
+    return not bad, label, " ".join(obs), (
+        "" if not bad else "；".join(bad)
+        + "。双口径失效 = 理论持仓被当成实盘持仓，用户照单核对处处无仓（CL-20261212-01）")
+
+
 def _c_v5x_stop_kind_label_honest(c: Ctx) -> tuple[bool, str, str, str]:
     """离场机制文案不得暗示盈利方向（CL-20261211-03）。
 
@@ -12485,6 +12563,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_v5x_pnl_scope_label),
     ("V5X-STOP-KIND-LABEL", "V5X 离场文案中性（无「锁盈」误导后缀）",
      "block", _c_v5x_stop_kind_label_honest),
+    # CL-20261212-01：系统理论持仓被当成实盘持仓展示 → 用户照单核对处处无仓。
+    # 12-12 实证两者在 5 个共有品种方向/手数全不符；必须双口径如实展示差异。
+    ("V5X-POSITION-RECONCILE", "V5X 持仓双口径对账（系统理论 vs 已推送跟随）",
+     "block", _c_v5x_position_reconcile),
     # CL-20261109-17：用户要求「60m 收盘 +10s 扫描推送」。四个接缝都可静默断掉
     # （标签不同源 / 没注册 / 字典被写成 5 段 cron / 半截桶门失效），且表现都是
     # 「照常运行就是不推」。这条把它们钉在一处。

@@ -758,7 +758,8 @@ def format_message(sigs: list[V5XSignal], *, retry: bool = False,
                    batch: str = "", brake_note: str = "",
                    positions: list[dict] | None = None,
                    cumulative: float | None = None,
-                   pnl_detail: dict | None = None) -> tuple[str, str]:
+                   pnl_detail: dict | None = None,
+                   reconcile: list[str] | None = None) -> tuple[str, str]:
     """生成**交易专用**推送标题与正文（CL-20261128-03）。
 
     正文只有三段：当前持仓 / 交易计划 / 累计交易信号盈亏。扫描品种数、分钟覆盖、
@@ -820,6 +821,8 @@ def format_message(sigs: list[V5XSignal], *, retry: bool = False,
     if positions is not None:
         from app.strategies.v5x.snapshot import format_positions
         lines += format_positions(positions)
+        if reconcile:
+            lines += [""] + list(reconcile)
         lines.append("")
 
     if brake_note:
@@ -970,22 +973,32 @@ def run_v5x_scan(session, *, now: datetime | None = None,
     positions: list[dict] | None = None
     cumulative: float | None = None
     pnl_detail: dict | None = None
+    reconcile: list[str] | None = None
     try:
         from app.strategies.v5x.snapshot import (
             cumulative_signal_pnl, pnl_by_source, theoretical_positions,
+            follower_positions, format_position_reconciliation,
         )
 
-        positions = (theoretical_positions(session).get("rows") or [])
+        snap = theoretical_positions(session)
+        positions = snap.get("rows") or []
         pnl_detail = pnl_by_source(session)
         # cumulative 仅作 pnl_detail 取数失败时的回退值，保留旧口径单一真相。
         cumulative = cumulative_signal_pnl(session)
+        # CL-20261212-01：系统理论持仓 vs 已推送跟随持仓对账（取数失败仅省略该段）。
+        try:
+            reconcile = format_position_reconciliation(snap, follower_positions(session))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[v5x.live] 持仓对账取数失败（省略对账段）: "
+                           f"{type(exc).__name__}: {exc}")
     except Exception as exc:  # noqa: BLE001 —— 展示降级，不阻断交易推送
         logger.warning(f"[v5x.live] 交易消息持仓/累计盈亏取数失败（省略该段）: "
                        f"{type(exc).__name__}: {exc}")
 
     title, content = format_message(unsent, retry=retry, batch=batch,
                                    brake_note=brake_note, positions=positions,
-                                   cumulative=cumulative, pnl_detail=pnl_detail)
+                                   cumulative=cumulative, pnl_detail=pnl_detail,
+                                   reconcile=reconcile)
     ok, via = send_notify(title, content, fallback, category=CAT_SIGNAL)
     _mark_notify(session, unsent, ok, via)
     session.commit()
