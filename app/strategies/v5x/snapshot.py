@@ -51,7 +51,18 @@ from app.strategies.v5x.params import config_from  # noqa: E402
 __all__ = ["theoretical_positions", "format_snapshot", "push_snapshot",
            "latest_real_prices", "PNL_SINCE", "pnl_since_sql",
            "cumulative_signal_pnl", "format_positions",
-           "pnl_by_source", "format_cumulative_pnl"]
+           "pnl_by_source", "format_cumulative_pnl",
+           "follower_positions", "format_position_reconciliation"]
+
+#: CL-20261212-01：跟随者持仓重建的 SQL 单一真相（守卫做源码对拍）。
+#: 只认「source=live 且 notify_ok IS TRUE」——即用户**真实收到过**的开/加/平信号；
+#: replay 补录（从未推送）与推送失败（notify_ok=false）一律不计入跟随者持仓。
+FOLLOWER_EVENTS_SQL = (
+    "SELECT id, symbol, bar_ts, action, side, price_ba, lots, stop_ba "
+    "FROM public.v5x_signal_log "
+    "WHERE source = 'live' AND notify_ok IS TRUE "
+    "ORDER BY bar_ts, id"
+)
 
 #: CL-20261128-03：累计交易信号盈亏的统计起点（用户指定 2026-11-02）。
 #: 信号表 live 最早 11-09、replay 补录最早 11-05，取 11-02 才能覆盖整段策略期。
@@ -151,6 +162,173 @@ def format_positions(rows: list[dict], *, max_rows: int = 20) -> list[str]:
             f"止损：{r['stop_real']:.1f}，持仓手数：{r['lots']:g}手")
     if len(rows) > max_rows:
         lines.append(f"  …另 {len(rows) - max_rows} 个略")
+    return lines
+
+
+def follower_positions(session) -> dict:
+    """按**已成功推送**的事件流重建跟随者理论持仓（CL-20261212-01，只读）。
+
+    与 :func:`theoretical_positions` 的区别（这是本函数存在的全部理由）：
+      * ``theoretical_positions`` —— 用**当前代码 + 当前全量数据**重放整段历史，
+        回答「按现在的规则，此刻应该持有什么」。代码一改，历史路径会被回溯改写。
+      * ``follower_positions`` —— 只认 ``v5x_signal_log`` 中 ``source='live'``
+        且 ``notify_ok IS TRUE`` 的事件，严格按 OPEN/ADD/CLOSE 顺序重建，回答
+        「按**用户实际收到过的信号**操作，此刻应持有什么」。
+
+    2026-12-12 审计实证：两条路径在 5 个共有品种上方向/手数全部不符，
+    跟随者流自身有 26 处「无仓却平 / 未平又开」（历史代码变更改写路径所致）。
+    本函数如实暴露这些缺口（``orphans``），不静默修复、不伪造持仓。
+
+    返回 ``{"rows": [...], "orphans": [...], "n_events", "n_orphans"}``；行结构与
+    ``theoretical_positions()['rows']`` 对齐（symbol/dir/lots/avg_px_real/
+    last_price/stop_real/unrealized_yuan），便于同一套对账/渲染。
+
+    纪律：纯只读；只认 notify_ok IS TRUE；查询失败返回带 error 的空结果，不降级成 0。
+    """
+    out: dict = {"rows": [], "orphans": [], "n_events": 0, "n_orphans": 0}
+    try:
+        ev = session.execute(text(FOLLOWER_EVENTS_SQL)).all()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[v5x.snapshot] 跟随者持仓事件读取失败: {0}: {1}".format(
+            type(exc).__name__, str(exc)[:120]))
+        out["error"] = f"{type(exc).__name__}: {exc}"
+        return out
+
+    # pos: symbol -> {side, qty, cost_ba}；均价用 BA 空间累加（与主重放一致）。
+    pos: dict[str, dict] = {}
+    for e in ev:
+        _id, sym, bar_ts, action, side, price_ba, lots, stop_ba = e
+        s = str(sym)
+        act = str(action)
+        q = float(lots or 1.0)
+        p_ba = float(price_ba or 0.0)
+        p = pos.get(s)
+        out["n_events"] += 1
+        if act == "OPEN":
+            if p and p["qty"] > 1e-9:
+                out["orphans"].append({"symbol": s, "kind": "REOPEN_WITHOUT_CLOSE",
+                                       "bar_ts": str(bar_ts), "qty": p["qty"]})
+            pos[s] = {"side": str(side), "qty": q, "cost_ba": p_ba * q,
+                      "stop_ba": stop_ba, "entry_ts": str(bar_ts)}
+        elif act == "ADD":
+            if not p or p["qty"] <= 1e-9:
+                out["orphans"].append({"symbol": s, "kind": "ADD_WITHOUT_OPEN",
+                                       "bar_ts": str(bar_ts), "qty": q})
+                pos[s] = {"side": str(side), "qty": q, "cost_ba": p_ba * q,
+                          "stop_ba": stop_ba, "entry_ts": str(bar_ts)}
+            else:
+                p["cost_ba"] += p_ba * q
+                p["qty"] += q
+                if stop_ba is not None:
+                    p["stop_ba"] = stop_ba
+        elif act == "CLOSE":
+            if not p or p["qty"] <= 1e-9:
+                out["orphans"].append({"symbol": s, "kind": "CLOSE_WITHOUT_OPEN",
+                                       "bar_ts": str(bar_ts), "qty": q})
+                continue
+            p["qty"] -= q
+            if p["qty"] <= 1e-9:
+                pos.pop(s, None)
+        # 其它 action 忽略（不伪造）
+    out["n_orphans"] = len(out["orphans"])
+
+    held = [s for s, p in pos.items() if p["qty"] > 1e-9]
+    live = latest_real_prices(session, held) if held else {}
+    # 各品种最新 BA 偏移（把 BA 均价/止损反解到真实价空间）
+    offs: dict[str, float] = {}
+    if held:
+        try:
+            for r in session.execute(text(
+                "SELECT DISTINCT ON (symbol) symbol, adj_offset FROM l2_adj.bar_60m_ba "
+                "WHERE symbol = ANY(:syms) ORDER BY symbol, bucket DESC"
+            ), {"syms": held}).all():
+                if r[1] is not None:
+                    offs[str(r[0])] = float(r[1])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[v5x.snapshot] 跟随者持仓 BA 偏移读取失败（省略止损价）: {0}".format(
+                type(exc).__name__))
+
+    mult = _base_multipliers(session, held) if held else {}
+    rows: list[dict] = []
+    for s, p in pos.items():
+        if p["qty"] <= 1e-9:
+            continue
+        off = offs.get(s)
+        avg_ba = p["cost_ba"] / p["qty"]
+        avg_real = avg_ba - off if off is not None else None
+        hit = live.get(s)
+        last_price = hit[0] if hit else (avg_real if avg_real is not None else None)
+        stop_real = (float(p["stop_ba"]) - off) if (p["stop_ba"] is not None and off is not None) else None
+        unreal = ((last_price - avg_real) * (1 if p["side"] == "LONG" else -1)
+                  * p["qty"] * mult.get(s, 1.0)) if (last_price is not None and avg_real is not None) else None
+        rows.append({
+            "symbol": s,
+            "dir": "LONG" if p["side"] == "LONG" else "SHORT",
+            "lots": round(p["qty"], 2),
+            "avg_px_real": round(avg_real, 4) if avg_real is not None else None,
+            "last_price": round(last_price, 4) if last_price is not None else None,
+            "stop_real": round(stop_real, 4) if stop_real is not None else None,
+            "unrealized_yuan": round(unreal, 2) if unreal is not None else None,
+            "entry_bar": p["entry_ts"],
+            "price_source": "minute" if hit else "unavailable",
+        })
+    rows.sort(key=lambda r: (r["dir"] != "LONG", r["symbol"]))
+    out["rows"] = rows
+    return out
+
+
+def _base_multipliers(session, symbols: list[str]) -> dict[str, float]:
+    """取基础品种乘数：主连 888 归一到基础码（JD888 实测须用 JD=10 而非 5）。"""
+    bases = sorted({s[:-3] if s.endswith("888") else s for s in symbols})
+    if not bases:
+        return {}
+    try:
+        rows = session.execute(text(
+            "SELECT variety_code, multiplier FROM public.dim_variety "
+            "WHERE variety_code = ANY(:b) AND multiplier IS NOT NULL"
+        ), {"b": bases}).all()
+        out = {str(r[0]): float(r[1]) for r in rows}
+    except Exception:  # noqa: BLE001
+        out = {}
+    return {s: out.get(s[:-3] if s.endswith("888") else s, 1.0) for s in symbols}
+
+
+def format_position_reconciliation(theoretical: dict, follower: dict,
+                                   *, max_rows: int = 12) -> list[str]:
+    """渲染「系统理论持仓 vs 跟随者持仓」对账段（CL-20261212-01）。
+
+    只陈述差异事实，不替用户下交易决策；缺口（orphans）如实报数。
+    """
+    t_rows = theoretical.get("rows") or [] if isinstance(theoretical, dict) else []
+    f_rows = follower.get("rows") or [] if isinstance(follower, dict) else []
+    tmap = {r["symbol"]: r for r in t_rows}
+    fmap = {r["symbol"]: r for r in f_rows}
+    lines = ["持仓口径对账：",
+             f"  系统理论持仓：{len(t_rows)} 个（按当前规则回放）",
+             f"  按已推送信号跟随：{len(f_rows)} 个（仅含实际送达的开/加/平）"]
+    diffs: list[str] = []
+    for sym in sorted(set(tmap) | set(fmap)):
+        t, f = tmap.get(sym), fmap.get(sym)
+        if t and not f:
+            diffs.append(f"{sym}：系统持有、推送无（未推送过的开仓，勿追）")
+        elif f and not t:
+            diffs.append(f"{sym}：按推送持有、系统已无（路径改写后无平仓推送，需人工确认）")
+        elif t and f:
+            if t["dir"] != f["dir"] or abs(float(t["lots"]) - float(f["lots"])) > 1e-6:
+                diffs.append(f"{sym}：方向/手数不符（系统{t['dir']}{t['lots']:g}手 / "
+                             f"推送{f['dir']}{f['lots']:g}手）")
+    if diffs:
+        lines.append(f"  差异 {len(diffs)} 项：")
+        for d in diffs[:max_rows]:
+            lines.append(f"    · {d}")
+        if len(diffs) > max_rows:
+            lines.append(f"    …另 {len(diffs) - max_rows} 项略")
+    else:
+        lines.append("  两者一致。")
+    n_orph = int(follower.get("n_orphans", 0) or 0) if isinstance(follower, dict) else 0
+    if n_orph:
+        lines.append(f"  注：推送历史含 {n_orph} 处无法配对事件（历史路径改写遗留，未伪造持仓）")
+    lines.append("  提示：V5X 无状态回放，代码变更会改写历史路径；存量不追，只跟之后的新开仓。")
     return lines
 
 
@@ -316,8 +494,12 @@ def theoretical_positions(session, symbols: list[str] | None = None,
     }
 
 
-def format_snapshot(snap: dict, max_rows: int = 20) -> str:
-    """把快照渲染成推送文本（可直接发微信）。"""
+def format_snapshot(snap: dict, max_rows: int = 20,
+                    reconcile_lines: list[str] | None = None) -> str:
+    """把快照渲染成推送文本（可直接发微信）。
+
+    ``reconcile_lines``（CL-20261212-01）：可选的对账段；None 时保持历史行为。
+    """
     rows = snap.get("rows") or []
     head = f"[qhyc V5X] 理论持仓\n截至 {snap.get('last_bar') or '—'}"
     if not rows:
@@ -346,6 +528,9 @@ def format_snapshot(snap: dict, max_rows: int = 20) -> str:
     if stale is not None and stale >= 2:
         lines.append(f"⚠ 最后一根 bar 已是 {stale} 天前，清单可能过期")
     lines.append("纪律：存量不追，只跟之后的新开仓")
+    if reconcile_lines:
+        lines.append("")
+        lines += list(reconcile_lines)
     return "\n".join(lines)
 
 
@@ -355,12 +540,26 @@ def push_snapshot(session=None, asof: date | None = None) -> dict:
     from app.notify import send_notify
     from app.notify.pushplus import CAT_STATE  # CL-20261207-02
 
+    # CL-20261212-01：快照附带「系统理论 vs 已推送跟随」对账，两者各报各的口径。
+    # 对账取数失败只省略该段，不影响快照本身推送（展示降级，不阻断）。
+    reconcile: list[str] | None = None
+
+    def _build(s):
+        nonlocal reconcile
+        snap = theoretical_positions(s, asof=asof)
+        try:
+            reconcile = format_position_reconciliation(snap, follower_positions(s))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[v5x.snapshot] 持仓对账取数失败（省略对账段）: {0}: {1}".format(
+                type(exc).__name__, str(exc)[:120]))
+        return snap
+
     if session is None:
         with session_scope() as s:
-            snap = theoretical_positions(s, asof=asof)
+            snap = _build(s)
     else:
-        snap = theoretical_positions(session, asof=asof)
-    text = format_snapshot(snap)
+        snap = _build(session)
+    text = format_snapshot(snap, reconcile_lines=reconcile)
     # 备用通道与交易信号共用同一个配置项（CL-20261109-06 的教训：漏传 = 单点）
     fallback = getattr(get_settings().fusion, "fallback_webhook", "") or ""
     ok, via = send_notify("[qhyc V5X] 理论持仓", text, fallback,

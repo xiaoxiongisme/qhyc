@@ -152,16 +152,25 @@ def build_trade_brief(session, label: datetime) -> tuple[str, str]:
     from app.strategies.v5x.snapshot import (
         cumulative_signal_pnl, format_cumulative_pnl, pnl_by_source,
         format_positions, theoretical_positions,
+        follower_positions, format_position_reconciliation,
     )
 
     rows: list[dict] = []
     cumulative: float | None = None
     pnl_detail: dict | None = None
+    reconcile: list[str] | None = None
     try:
-        rows = theoretical_positions(session).get("rows") or []
+        snap = theoretical_positions(session)
+        rows = snap.get("rows") or []
         # 守卫对拍仍依赖 cumulative_signal_pnl 被调用；同时取分口径结果。
         cumulative = cumulative_signal_pnl(session)
         pnl_detail = pnl_by_source(session)
+        # CL-20261212-01：系统理论持仓 vs 已推送跟随持仓对账（取数失败仅省略该段）。
+        try:
+            reconcile = format_position_reconciliation(snap, follower_positions(session))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("[v5x.brief] 持仓对账取数失败（省略对账段）: {0}: {1}".format(
+                type(exc).__name__, str(exc)[:120]))
     except Exception as exc:  # noqa: BLE001 —— 展示降级，不阻断状态确认
         logger.warning("[v5x.brief] 交易信息取数不可用（降级照推）: {0}: {1}".format(
             type(exc).__name__, str(exc)[:120]))
@@ -169,6 +178,8 @@ def build_trade_brief(session, label: datetime) -> tuple[str, str]:
     title = f"[交易信息] {label:%m-%d %H:%M}"
     lines: list[str] = []
     lines += format_positions(rows)
+    if reconcile:
+        lines += [""] + reconcile
     lines += ["", "交易计划：", "  本时段无新增交易计划"]
     if pnl_detail is not None:
         lines += [""] + format_cumulative_pnl(pnl_detail)
