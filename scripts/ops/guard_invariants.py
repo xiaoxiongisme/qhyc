@@ -8208,9 +8208,11 @@ def _c_v5x_brief_wired(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_v5x_hourlybrief_wired(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261111-01：每小时状态简报必须真接线（函数定义 + scheduler 调用 + DB 行）。
+    """CL-20261111-01 / CL-20261212-07：每小时状态简报必须真接线（函数 + scheduler + DB 行）。
 
     防「函数写了但从没被调度」「scheduler 没注册作业」「DB 字典缺行导致 resync 不认」三类复发。
+    CL-20261212-07 起 V5X 下线：DB 行必须仍存在（保可恢复性），但 enabled=f
+    为合法的物理下线态，不判失败；「S2主/V5X停」由 STRATEGY-PRIMARY-PUSH-S2 独立钉死。
     """
     import ast  # noqa: PLC0415
 
@@ -8259,7 +8261,12 @@ def _c_v5x_hourlybrief_wired(c: Ctx) -> tuple[bool, str, str, str]:
         if not row:
             bad.append("ops.scheduled_task 无 v5x_hourly_brief 行")
         elif not row[0][0]:
-            bad.append("v5x_hourly_brief 行 enabled=f")
+            # CL-20261212-07：用户授权 V5X 下线、S2 接管唯一推送源后，
+            # 字典行 enabled=f 是**正确的物理下线状态**（scheduler_resync
+            # 据此移除作业），不再判失败。原始守卫意图「DB 行必须存在」
+            # 仍保留（缺行 = 破坏 V5X 可恢复性，仍 FAIL）。S2主/V5X停的
+            # 完整状态由 STRATEGY-PRIMARY-PUSH-S2 独立钉死，二者组合闭环。
+            obs.append("DB 行存在 disabled(V5X已下线)")
         else:
             obs.append("DB 行存在且 enabled")
     except Exception as e:  # noqa: BLE001
