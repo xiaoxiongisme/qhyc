@@ -209,8 +209,13 @@ def collect(s, day: date) -> list[dict]:
     gbf = _one(s, "SELECT count(*) FROM ops.invariant_check "
                "WHERE checked_at >= now() - interval '24 hours' "
                "AND severity = 'block' AND status = 'FAIL'")
+    # CL-20261211-01：原 caliber 称「未挂账的 block 违约」，但此查询未做豁免
+    # 过滤，ops.invariant_check 落的是每次运行原始 status（FAIL 不会被回填），
+    # 因此值里含当日已修复的历史 FAIL（如 12-10 的日历误报/5M 短暂滞后）。
+    # 如实标注为「原始记录」，避免把它误读成「当前仍有 N 项阻断」。
     out.append(_kpi("I", "guard_block_fail_24h", _n(gbf), unit="次",
-                    caliber="近24h 未挂账的 block 级违约（发布门禁口径）",
+                    caliber="近24h block 级 FAIL 原始记录数（含已修复项，非当前状态；"
+                            "当前真实状态以守卫 --no-waiver 运行结果为准）",
                     source="ops.invariant_check"))
 
     # ---- E 执行与交易：真实成交/权益可查，滑点与跟踪误差必须等水单 ----
@@ -277,7 +282,10 @@ def collect(s, day: date) -> list[dict]:
         if mdd_breach:
             actions.append("MDD超限:冻结加仓/提高现金比例待复评")
         if top5_breach:
-            actions.append("TOP5超限:做分散化A/B(同池同滑点)后再定")
+            # CL-20261211-01：分散化 A/B 已于 CL-20261210-01 证伪（cap50/40/30
+            # 拒绝 0 笔、净利 PF MDD 全不变；61.99% 是事后截面归因非实时敞口）。
+            # 旧文案「做分散化A/B后再定」会让人重复无意义实验，改为结论直陈。
+            actions.append("TOP5超限:分散化A/B已证伪(CL-20261210-01)不采纳;维持并监控")
         actions.append("P1真实水单+净值优先解锁实盘裁判")
         action_text = ("归档口径超限→" + "；".join(actions)
                        + "（仅决策建议,非自动交易,需人确认后执行）")
@@ -315,6 +323,18 @@ def collect(s, day: date) -> list[dict]:
                     "决策规则非数值守卫(无数据扩展登记表,强建守卫会误伤历史/恒真);"
                     "门槛依据六维框架D层+CL-20261109-19挑品种证伪教训",
                     "ok", "CL-20261210-02"))
+    # CL-20261211-01 C2：滑点敏感决策规则。真实滑点校准依赖 P1 水单（C1 未提供），
+    # 按 skill 铁律不推算假数值——归档三档净利是真源常量，直接写入；
+    # 转实盘门槛固化为可跟踪规则，执行层复用已 PASS 的成本/滑点真守卫。
+    out.append(_kpi("G", "slippage_decision_gate", None,
+                    "滑点是S2命门:0跳净利%.0f/1跳%.0f/2跳%.0f/3跳%.0f元(归档,5万本金1354笔);"
+                    "3跳转负;转实盘前须真实水单校准滑点p90+同口径逐笔对拍,"
+                    "无真源标unavailable不推算;当前按1跳口径+单笔R1000维持"
+                    % (S2_SLIP_NET[0], S2_SLIP_NET[1], S2_SLIP_NET[2], S2_SLIP_NET[3]), "",
+                    "决策规则非数值守卫(真实滑点无真源,P1水单未到位);"
+                    "数字来自S2归档A/B真源常量;执行层=E层slippage_bp_p90/tracking_error"
+                    "(unavailable直到C1到位)",
+                    "ok", "CL-20261211-01 + qhyc_长效思考_第1次_20261207#附录A"))
 
     layers = sorted({r["layer"] for r in out})
     out.append(_kpi("G", "snapshot_layers", len(layers), "/6", ",".join(layers),
