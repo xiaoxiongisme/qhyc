@@ -6200,28 +6200,67 @@ def _c_roll_min5_no_fake_jump(c: Ctx) -> tuple[bool, str, str, str]:
     段数差），根因是 ``idx_delta`` 门控依赖的 8888 指数在早年缺失，重跑只会
     得到更少事件，需要单独拍板，暂不并入这条断言。
     """
-    label = "5m 换月 delta 精确落在段首（无假跳空）"
+    # CL-20261211-02：窗口收窄到近 1 年，须在 label/detail 显式标注，
+    # 避免把「近 1 年无假跳空」误读成「全历史无假跳空」。
+    label = "5m 换月 delta 精确落在段首（近1年窗口，无假跳空）"
     if not c.whitelist:
         return False, label, "白名单为空", "l3_ref.tradable_variety 无有效品种"
+    # CL-20261211-02：静态防回退——本函数源码必须保留 chunk 剪枝写法，
+    # 否则退回开放区间 LATERAL 会重现 109s 慢查询 + signal 9 OOM。
+    _self_src = Path(__file__).read_text(encoding="utf-8", errors="ignore")
+    _fn_src = _self_src.split("def _c_roll_min5_no_fake_jump", 1)[-1].split("\ndef ", 1)[0]
+    _regress = []
+    if "b.bucket = ANY(ARRAY(SELECT seg_start FROM bd))" not in _fn_src:
+        _regress.append("缺 =ANY(seg_start) 点查（会退回全表解压）")
+    if "interval '3 days'" not in _fn_src:
+        _regress.append("缺前收 3 天窗口（开放区间会 OOM）")
+    if "seg_start >= now() - interval '1 year'" not in _fn_src:
+        _regress.append("缺近 1 年下界")
+    if _regress:
+        return False, label, "静态防回退失败", "；".join(_regress)
     syms = sorted({w if w.endswith("888") else w + "888" for w in c.whitelist})
+    # CL-20261211-02：原写法两个 LATERAL 用开放区间 x.bucket < seg_start，
+    # TimescaleDB 无法剪枝 → PG 选 Hash/Merge Join 全量解压 3700 万行压缩块 →
+    # 109s 慢查询，2026-12-11 12:50 实测直接触发 signal 9（OOM killer）。
+    # 修复：① seg_start 经 CTE 物化后走 =ANY(:segs) 精确点查（ChunkAppend 只解压
+    # 命中的少数 chunk，cost 679381→1562）；② 加 1 年下界（老历史段漂移不该
+    # 每天扛 OOM，符合 skill「断言衡量当下」）；③ 前收 LATERAL 加 3 天窗口。
+    # A/B 实证：全白名单原版 109s / 新版 11.8s，bad=0、skipped=0 完全一致；
+    # 2 品种小样本原版 6.1s / 新版 3.1s，n/bad/skipped 逐项一致。
     sql = """
+        WITH bd AS (
+            SELECT symbol, seg_start, roll_delta FROM l2_adj.roll_segment
+            WHERE freq = 'min5' AND symbol = ANY(:syms)
+              AND seg_start >= now() - interval '1 year'
+        ),
+        ba_at AS (
+            SELECT b.symbol, b.bucket, b.close FROM l2_adj.bar_5m_ba b
+            WHERE b.symbol = ANY(:syms)
+              AND b.bucket = ANY(ARRAY(SELECT seg_start FROM bd))
+        ),
+        raw_at AS (
+            SELECT r.symbol, r.bucket, r.close FROM l1_mkt.bar_5m r
+            WHERE r.symbol = ANY(:syms)
+              AND r.bucket = ANY(ARRAY(SELECT seg_start FROM bd))
+        )
         SELECT bd.symbol,
                count(*) AS n,
                count(*) FILTER (
-                 WHERE abs((b.close - p.close) - (r.close - q.close)
+                 WHERE abs((ba_at.close - p.close) - (raw_at.close - q.close)
                            + bd.roll_delta) > 1e-6) AS bad,
-               max(abs((b.close - p.close) - (r.close - q.close)
+               max(abs((ba_at.close - p.close) - (raw_at.close - q.close)
                        + bd.roll_delta))::float AS mx,
-               count(*) FILTER (WHERE abs(b.close - p.close) > 50) AS big
-          FROM (SELECT symbol, seg_start, roll_delta FROM l2_adj.roll_segment
-                 WHERE freq = 'min5' AND symbol = ANY(:syms)) bd
-          JOIN l2_adj.bar_5m_ba b ON b.symbol = bd.symbol AND b.bucket = bd.seg_start
-          JOIN l1_mkt.bar_5m   r ON r.symbol = bd.symbol AND r.bucket = bd.seg_start
+               count(*) FILTER (WHERE abs(ba_at.close - p.close) > 50) AS big
+          FROM bd
+          JOIN ba_at  ON ba_at.symbol = bd.symbol AND ba_at.bucket = bd.seg_start
+          JOIN raw_at ON raw_at.symbol = bd.symbol AND raw_at.bucket = bd.seg_start
           JOIN LATERAL (SELECT close FROM l2_adj.bar_5m_ba x
                          WHERE x.symbol = bd.symbol AND x.bucket < bd.seg_start
+                           AND x.bucket >= bd.seg_start - interval '3 days'
                          ORDER BY x.bucket DESC LIMIT 1) p ON true
           JOIN LATERAL (SELECT close FROM l1_mkt.bar_5m y
                          WHERE y.symbol = bd.symbol AND y.bucket < bd.seg_start
+                           AND y.bucket >= bd.seg_start - interval '3 days'
                          ORDER BY y.bucket DESC LIMIT 1) q ON true
          GROUP BY bd.symbol
     """
@@ -6238,7 +6277,7 @@ def _c_roll_min5_no_fake_jump(c: Ctx) -> tuple[bool, str, str, str]:
     n_big = sum(int(r[4]) for r in rows)
     worst = [f"{r[0]}={int(r[2])}" for r in rows if int(r[2])]
     return tot == 0, label, (
-        f"边界 {n_bd} 根 / 残差违约 {tot} 根 / 最大 {mx:.3f}"
+        f"近1年边界 {n_bd} 根 / 残差违约 {tot} 根 / 最大 {mx:.3f}"
         f"（|Δba|>50 的段首 {n_big} 根，均已由 roll_delta 解释）"
         + (f"（{','.join(worst)}）" if worst else "")
     ), ("" if tot == 0 else
