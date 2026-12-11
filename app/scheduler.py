@@ -2880,6 +2880,24 @@ def _build_scheduler() -> BlockingScheduler:
     )
     logger.info("[scheduler] registered v5x_snapshot at 15:20 mon-fri")
 
+    # ★ V5X 漏扫补扫（CL-20261211-04）：每交易日盘前 08:50 重放近 7 日，
+    #   把 scan_once 因作业失败永久漏掉的 bar 补进 signal_log（只落库不推送）。
+    #   放在盘前是因为此时前一日夜盘（至 02:30）已全部收盘，能补齐到最后一根；
+    #   25 分钟余量避免与 08:45 盘前播报争用。
+    #   ⚠ 字典 ops.scheduled_task.schedule 刻意写**非 cron 描述文本**，否则
+    #     scheduler_resync 用 from_crontab 覆盖会踩 apscheduler 星期位坑（skill #1/#2）。
+    sched.add_job(
+        _v5x_backfill_job,
+        trigger=CronTrigger(day_of_week="mon-fri", hour=8, minute=50,
+                            timezone=settings.env.TZ),
+        id="v5x_backfill",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=1800,
+    )
+    logger.info("[scheduler] registered v5x_backfill at 08:50 mon-fri (近7日补扫,只落库)")
+
     # 复权主连每日重算（adjust_cont_adj）已于 2026-10-04 随 fdf 模块退役停用：
     # cont_adj 不再由定时作业生成（fdf 为唯一生产者，已删）。保留 minute_bar（L0 原始）。
     logger.info("[scheduler] adjust_cont_adj 停用（fdf 退役，无生产者）")
@@ -3488,6 +3506,45 @@ def _push_spool_replay_job() -> dict:
         raise
     except Exception as e:  # noqa: BLE001
         logger.exception(f"[scheduler] push_spool_replay failed: {e}")
+        raise
+
+
+def _v5x_backfill_job() -> None:
+    """V5X 漏扫 bar 每日补扫（CL-20261211-04）—— 只落库不推送。
+
+    为什么需要独立作业（而不是改 scan_once）：
+      ``scan_once`` 每轮只处理末根已收盘 bar，作业 failed/aborted 时那根信号
+      **永久丢失**（12-07 实证 13 failed + 2 aborted，漏 65 条）。补扫用同一
+      引擎 ``scan_range`` 重放近 N 日，与去重键对账后只补缺失（source=replay，
+      ``notify_ok=NULL``）。幂等，重复跑不会重复记账。
+
+    为什么是「只落库不推送」：回放的是历史 bar，价格已过时，补推会误导下单。
+    用户要的是总账完整与可审计，不是把过期信号再推一遍。
+
+    执行纪律（skill 坑 #9）：子进程非 0 退出**必须外抛**，不能只 logger.warning
+    —— 否则补扫脚本挂了也会被 ops.scheduled_task_run 记成 success。
+    """
+    import sys as _sys
+    from pathlib import Path
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "ops" / "v5x_signal_backfill.py"
+    if not script.exists():
+        raise RuntimeError(f"[scheduler] 补扫脚本缺失: {script}")
+    # 近 7 日窗口足够覆盖一次作业故障；历史一次性缺口已在 CL-20261211-03 补齐。
+    # 全量回放起点（PNL_SINCE）仍可由人工显式跑脚本做全量对账。
+    cmd = [_sys.executable, str(script), "--start",
+           (datetime.now(_SH_TZ) - timedelta(days=7)).strftime("%Y-%m-%d")]
+    logger.info("[scheduler] v5x_backfill start")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+        logger.info(f"[scheduler] v5x_backfill exit={proc.returncode} "
+                    f"tail={(proc.stdout or '')[-500:]}")
+        _require_subprocess_success(proc, "v5x_backfill")
+    except subprocess.TimeoutExpired:
+        logger.warning("[scheduler] v5x_backfill timeout>900s")
+        raise
+    except Exception as e:  # noqa: BLE001
+        logger.exception(f"[scheduler] v5x_backfill failed: {e}")
         raise
 
 
