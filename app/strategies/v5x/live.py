@@ -156,8 +156,9 @@ class V5XSignal:
     etype: str = ""             # pb=回踩 / bk=突破
     reason: str | None = None   # stop / tp
     #: CL-20261124-05：离场时哪条止损线生效（initial/trail/be）——纯诊断，
-    #: 不参与任何决策；仅用于把「吊灯锁盈」与「亏损止损」在文案上区分开。
-    #: None = 非止损离场（止盈/开仓/加仓）或历史行未记录该字段。
+    #: 不参与任何决策；仅用于在文案上区分「哪条止损线更紧」。
+    #: CL-20261211-03：此字段不代表盈亏方向（trail/be 实测多为亏损平仓），
+    #: 盈亏一律看 net_yuan。None = 非止损离场或历史行未记录该字段。
     stop_kind: str | None = None
     net_yuan: float | None = None
     source: str = "live"        # live=实盘推送；replay=历史回放补录（不推送）
@@ -756,7 +757,8 @@ def _apply_v5x_portfolio_brake(session, sigs: list["V5XSignal"]) -> tuple[str, d
 def format_message(sigs: list[V5XSignal], *, retry: bool = False,
                    batch: str = "", brake_note: str = "",
                    positions: list[dict] | None = None,
-                   cumulative: float | None = None) -> tuple[str, str]:
+                   cumulative: float | None = None,
+                   pnl_detail: dict | None = None) -> tuple[str, str]:
     """生成**交易专用**推送标题与正文（CL-20261128-03）。
 
     正文只有三段：当前持仓 / 交易计划 / 累计交易信号盈亏。扫描品种数、分钟覆盖、
@@ -767,6 +769,9 @@ def format_message(sigs: list[V5XSignal], *, retry: bool = False,
         positions: 理论持仓行（``theoretical_positions()['rows']``）；None 时不渲染该段，
             保持纯函数历史调用（守卫/单测）行为不变。
         cumulative: 自 2026-11-02 起的累计已实现盈亏；None 时省略该行，绝不降级成 0。
+        pnl_detail: CL-20261211-03 新增，``pnl_by_source()`` 的按 source 拆分结果；
+            非 None 时用它渲染「已推送实盘 / 含回放补录」两行，替代旧的单行
+            ``cumulative``。None 时回退旧文案，保持守卫/单测历史调用行为不变。
         retry/batch/brake_note: 同旧版 —— 补发警示、批次标签、组合熔断警示。
     """
     n_open = sum(1 for s in sigs if s.action == "OPEN")
@@ -779,12 +784,14 @@ def format_message(sigs: list[V5XSignal], *, retry: bool = False,
     # CL-20261128-03：动作/方向改为「方向：多/空 + 买入/平仓数量」的行内字段，
     # 不再用「开多单/平空单」这种需二次翻译的标签（保留下方 reason/stop_kind 映射）。
     reason_cn = {"stop": "止损", "tp": "止盈"}
-    # CL-20261124-05：stop 的三条来源必须分开显示，否则盈利锁盈单被误读成亏损止损。
-    # 判定来自引擎离场那刻的 stop_kind（真实引用），不靠 net_yuan 反推——
-    # 吊灯触发但扣费后小亏、保本锁盈都会让 net 反推误标。
+    # CL-20261124-05：stop 的三条来源必须分开显示。
+    # 判定来自引擎离场那刻的 stop_kind（真实引用），不靠 net_yuan 反推。
+    # CL-20261211-03：去掉误导性的「（锁盈）」后缀——机制名只表示「哪条止损线更紧」，
+    # 不代表该笔盈利：实测 11-02 以来 13 笔 trail 中 11 笔实亏（-6,069 元）、
+    # 5 笔 be 全亏。该笔是盈是亏一律看紧随其后的「本笔盈亏：±X元」。
     stop_kind_cn = {
-        "trail": "吊灯移动止损（锁盈）",
-        "be": "保本止损（锁盈）",
+        "trail": "吊灯移动止损",
+        "be": "保本止损",
         "initial": "初始止损",
     }
 
@@ -856,7 +863,18 @@ def format_message(sigs: list[V5XSignal], *, retry: bool = False,
     if retry:
         lines.append("")
         lines.append("⚠️ 补推：以上信号来自较早的 bar，价格可能已不可用，请勿直接照此下单。")
-    if cumulative is not None:
+    if pnl_detail is not None:
+        # CL-20261211-03：分口径两行，杜绝「没推过的回放补录混进实盘观感」。
+        try:
+            from app.strategies.v5x.snapshot import format_cumulative_pnl
+            lines.append("")
+            lines += format_cumulative_pnl(pnl_detail)
+        except Exception:  # noqa: BLE001 —— 展示降级回退旧单行
+            if cumulative is not None:
+                lines.append("")
+                lines.append(
+                    f"自2026年11月2日以来，累计交易信号盈亏：{cumulative:+,.0f}元。")
+    elif cumulative is not None:
         lines.append("")
         lines.append(
             f"自2026年11月2日以来，累计交易信号盈亏：{cumulative:+,.0f}元。")
@@ -951,10 +969,15 @@ def run_v5x_scan(session, *, now: datetime | None = None,
     # 取数失败就省略对应行，绝不影响信号落库/送达标记。
     positions: list[dict] | None = None
     cumulative: float | None = None
+    pnl_detail: dict | None = None
     try:
-        from app.strategies.v5x.snapshot import cumulative_signal_pnl, theoretical_positions
+        from app.strategies.v5x.snapshot import (
+            cumulative_signal_pnl, pnl_by_source, theoretical_positions,
+        )
 
         positions = (theoretical_positions(session).get("rows") or [])
+        pnl_detail = pnl_by_source(session)
+        # cumulative 仅作 pnl_detail 取数失败时的回退值，保留旧口径单一真相。
         cumulative = cumulative_signal_pnl(session)
     except Exception as exc:  # noqa: BLE001 —— 展示降级，不阻断交易推送
         logger.warning(f"[v5x.live] 交易消息持仓/累计盈亏取数失败（省略该段）: "
@@ -962,7 +985,7 @@ def run_v5x_scan(session, *, now: datetime | None = None,
 
     title, content = format_message(unsent, retry=retry, batch=batch,
                                    brake_note=brake_note, positions=positions,
-                                   cumulative=cumulative)
+                                   cumulative=cumulative, pnl_detail=pnl_detail)
     ok, via = send_notify(title, content, fallback, category=CAT_SIGNAL)
     _mark_notify(session, unsent, ok, via)
     session.commit()

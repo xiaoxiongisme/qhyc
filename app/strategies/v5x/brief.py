@@ -150,14 +150,18 @@ def build_trade_brief(session, label: datetime) -> tuple[str, str]:
     取数失败时照推（持仓标空仓、累计行省略），不拖垮推送链。
     """
     from app.strategies.v5x.snapshot import (
-        cumulative_signal_pnl, format_positions, theoretical_positions,
+        cumulative_signal_pnl, format_cumulative_pnl, pnl_by_source,
+        format_positions, theoretical_positions,
     )
 
     rows: list[dict] = []
     cumulative: float | None = None
+    pnl_detail: dict | None = None
     try:
         rows = theoretical_positions(session).get("rows") or []
+        # 守卫对拍仍依赖 cumulative_signal_pnl 被调用；同时取分口径结果。
         cumulative = cumulative_signal_pnl(session)
+        pnl_detail = pnl_by_source(session)
     except Exception as exc:  # noqa: BLE001 —— 展示降级，不阻断状态确认
         logger.warning("[v5x.brief] 交易信息取数不可用（降级照推）: {0}: {1}".format(
             type(exc).__name__, str(exc)[:120]))
@@ -166,7 +170,9 @@ def build_trade_brief(session, label: datetime) -> tuple[str, str]:
     lines: list[str] = []
     lines += format_positions(rows)
     lines += ["", "交易计划：", "  本时段无新增交易计划"]
-    if cumulative is not None:
+    if pnl_detail is not None:
+        lines += [""] + format_cumulative_pnl(pnl_detail)
+    elif cumulative is not None:
         lines += ["", f"自2026年11月2日以来，累计交易信号盈亏：{cumulative:+,.0f}元。"]
     return title, "\n".join(lines)
 

@@ -50,7 +50,8 @@ from app.strategies.v5x.params import config_from  # noqa: E402
 
 __all__ = ["theoretical_positions", "format_snapshot", "push_snapshot",
            "latest_real_prices", "PNL_SINCE", "pnl_since_sql",
-           "cumulative_signal_pnl", "format_positions"]
+           "cumulative_signal_pnl", "format_positions",
+           "pnl_by_source", "format_cumulative_pnl"]
 
 #: CL-20261128-03：累计交易信号盈亏的统计起点（用户指定 2026-11-02）。
 #: 信号表 live 最早 11-09、replay 补录最早 11-05，取 11-02 才能覆盖整段策略期。
@@ -66,11 +67,12 @@ def pnl_since_sql() -> str:
 
 
 def cumulative_signal_pnl(session, since: date | None = None) -> float | None:
-    """自 :data:`PNL_SINCE` 起全部交易信号的已实现盈亏（元）。
+    """自 :data:`PNL_SINCE` 起全部交易信号的已实现盈亏（元）——含回放补录。
 
-    ``net_yuan`` 只有 CLOSE 行有值（实测 11-02 以来 33 条 CLOSE：live +965.64、
-    replay -1742.85，合计 -777.21）。**含回放补录**：用户口径是「交易信号」整体，
-    不按 source 拆分；若只算 live 会把 11-05/11-06 那段策略期抹掉。
+    保留此函数签名与口径（守卫 `V5X-PUSH-TRADE-ONLY` 对拍依赖）：
+    ``SELECT coalesce(sum(net_yuan),0) ... WHERE bar_ts >= :since``，不按 source 拆。
+    2026-12-11 起文案改用 :func:`pnl_by_source` 分口径展示，本函数作为「全量」
+    口径的单一真相继续保留（审计/守卫/对账仍用它）。
 
     查询失败返回 ``None``（文案省略该行），绝不降级成 0 冒充"没赚没亏"。
     """
@@ -82,6 +84,57 @@ def cumulative_signal_pnl(session, since: date | None = None) -> float | None:
         logger.warning("[v5x.snapshot] 累计信号盈亏查询失败（文案省略该行）: {0}: {1}".format(
             type(exc).__name__, str(exc)[:120]))
         return None
+
+
+def pnl_by_source(session, since: date | None = None) -> dict[str, float] | None:
+    """按 source 拆分自 :data:`PNL_SINCE` 起的已实现盈亏（CL-20261211-03）。
+
+    返回 ``{"live": X, "replay": Y, "total": X+Y}``：
+      * ``live``   —— 实时扫描产生、**已随信号推送**的平仓（source='live'）；
+      * ``replay`` —— 历史回放补录、**从未推送**的平仓（source='replay'）。
+
+    为什么要拆：2026-12-11 实证旧文案 -8,797 里混着 3 条从未推送的 replay
+    平仓（-1,742.85）。用户「抽查推送都在赚、总账却亏」的直接原因之一就是
+    把没推过的回放补录算进了实盘观感。拆开后两行各自可核对，不再互相污染。
+
+    查询失败返回 ``None``（调用方省略口径行），不降级成 0。
+    """
+    try:
+        rows = session.execute(text(
+            "SELECT source, coalesce(sum(net_yuan), 0) AS yuan "
+            "FROM public.v5x_signal_log "
+            "WHERE bar_ts >= :since AND net_yuan IS NOT NULL "
+            "GROUP BY source"
+        ), {"since": since or PNL_SINCE}).all()
+        out = {"live": 0.0, "replay": 0.0}
+        for r in rows:
+            key = str(r[0] or "")
+            if key in out:
+                out[key] = float(r[1] or 0.0)
+        out["total"] = round(out["live"] + out["replay"], 2)
+        return out
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[v5x.snapshot] 分口径累计盈亏查询失败（文案省略）: {0}: {1}".format(
+            type(exc).__name__, str(exc)[:120]))
+        return None
+
+
+def format_cumulative_pnl(pnl: dict[str, float] | None) -> list[str]:
+    """把 :func:`pnl_by_source` 的结果渲染成两行用户文案（CL-20261211-03）。
+
+    始终显示「已推送实盘」与「含回放补录」两行，杜绝「把没推过的补录混进
+    实盘总账」造成的抽查错觉。入参 None 时返回空列表（调用方省略）。
+    """
+    if pnl is None:
+        return []
+    live = float(pnl.get("live", 0.0))
+    total = float(pnl.get("total", live))
+    return [
+        f"自2026年11月2日以来，已推送交易盈亏：{live:+,.0f}元。"
+        f"（仅含实际推送过的交易信号）",
+        f"含回放补录合计：{total:+,.0f}元。"
+        f"（回放补录为历史补记、从未推送）",
+    ]
 
 
 def format_positions(rows: list[dict], *, max_rows: int = 20) -> list[str]:
