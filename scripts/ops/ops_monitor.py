@@ -61,7 +61,12 @@ DISK_WARN = 85.0           # %
 DISK_CRIT = 93.0           # %
 DATA_LAG_WARN = 2          # 天（自然日；仅在交易日真源不可用时兜底）
 DATA_LAG_TRADE_WARN = 0    # 个交易日；落后 >0 即报（期望值已扣除未收盘的今天）
-SETTLE_HOUR = 19           # 日线入库截止小时（daily_futures_refresh 18:10 触发，留 50min 余量）
+# 日线入库截止小时（CL-20261211-04）
+# 原值 19 基于「daily_futures_refresh 18:10 触发」的旧链路 —— 但该作业只采
+# contract_daily/主连映射，**不写 l0_raw.daily_bar**。真实写入方是 ingest_pre_night
+# （ops.scheduled_task cron = 0 20 * * *），实测每日 20:00:00~20:01:36 落 53 行。
+# 判据停在 19 会在 19:00~20:00 把当天误计为「应有日线」，每天产生 1 小时假告警。
+SETTLE_HOUR = 20           # 与 ingest_pre_night 的真实 20:00 入库对齐
 PUSH_SILENCE_WARN = 24     # 小时
 MARKET_LIVE_H = 6          # 市场数据 6h 内有更新 ⇒ 视为交易时段（休市静默不算故障）
 SIGNAL_STALL_WARN = 3      # 小时；交易时段内无任何推送记录超过该值 ⇒ 链路停摆

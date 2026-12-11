@@ -3549,9 +3549,51 @@ def _c_v5x_signal_backfill_wired(c: Ctx) -> tuple[bool, str, str, str]:
         obs.append("import=ok")
     except Exception as exc:                                  # noqa: BLE001
         bad.append(f"补扫脚本导入/接线异常：{type(exc).__name__}: {exc}")
+    # CL-20261211-04：脚本存在 ≠ 常态化跑起来。必须同时钉住调度接线与判据时刻，
+    # 否则「写了工具但没人跑」「判据停在旧入库时刻」两类静默失效仍会复发。
+    # ① 调度字典：v5x_backfill 已登记且 enabled；
+    try:
+        rows = c.rows("SELECT enabled, executor FROM ops.scheduled_task "
+                      "WHERE task_id = 'v5x_backfill'")
+        if not rows:
+            bad.append("ops.scheduled_task 缺 v5x_backfill（补扫未纳入调度）")
+        elif not rows[0][0]:
+            bad.append("v5x_backfill.enabled=false（补扫被字典关停）")
+        else:
+            obs.append(f"sched=on/{rows[0][1]}")
+    except Exception as exc:                                  # noqa: BLE001
+        bad.append(f"调度字典查询失败：{type(exc).__name__}: {exc}")
+    # ② scheduler.py AST：真实注册 _v5x_backfill_job 作业（防「字典有行、代码没接线」）
+    try:
+        import ast
+        sch_src = (root / "app" / "scheduler.py").read_text(encoding="utf-8")
+        tree = ast.parse(sch_src)
+        has_def = any(isinstance(n, ast.FunctionDef) and n.name == "_v5x_backfill_job"
+                      for n in ast.walk(tree))
+        has_reg = "id=\"v5x_backfill\"" in sch_src or "id='v5x_backfill'" in sch_src
+        obs.append(f"job_def={has_def}/reg={has_reg}")
+        if not has_def or not has_reg:
+            bad.append("scheduler.py 未真实定义/注册 _v5x_backfill_job")
+    except Exception as exc:                                  # noqa: BLE001
+        bad.append(f"scheduler.py 检查失败：{type(exc).__name__}: {exc}")
+    # ③ 日线判据时刻对齐真实入库作业（ingest_pre_night 20:00），防止 19:00~20:00 假告警复发
+    try:
+        mon_src = (root / "scripts" / "ops" / "ops_monitor.py").read_text(encoding="utf-8")
+        m = __import__("re").search(r"^SETTLE_HOUR\s*=\s*(\d+)", mon_src, __import__("re").M)
+        settle = int(m.group(1)) if m else None
+        obs.append(f"SETTLE_HOUR={settle}")
+        if settle != 20:
+            bad.append(f"SETTLE_HOUR={settle}，与 ingest_pre_night 20:00 入库错位"
+                       f"（19:00~20:00 会误报日线落后，CL-20261211-04）")
+        # 真实写入方 cron 若漂移也要发现
+        cron_rows = c.rows("SELECT schedule FROM ops.scheduled_task WHERE task_id = 'ingest_pre_night'")
+        if cron_rows and "20" not in str(cron_rows[0][0]):
+            bad.append(f"ingest_pre_night cron 已漂离 20 点：{cron_rows[0][0]}")
+    except Exception as exc:                                  # noqa: BLE001
+        bad.append(f"SETTLE_HOUR 检查失败：{type(exc).__name__}: {exc}")
     return not bad, label, " ".join(obs), (
         "" if not bad else "；".join(bad)
-        + "。漏扫补扫失效 = 作业失败那根 bar 的信号永久丢失（CL-20261211-03）")
+        + "。漏扫补扫失效 = 作业失败那根 bar 的信号永久丢失（CL-20261211-03/04）")
 
 
 def _c_v5x_pnl_scope_label(c: Ctx) -> tuple[bool, str, str, str]:
@@ -12437,7 +12479,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261211-03：漏扫补扫 / 分口径盈亏 / 中性文案三件套。
     # 12-11 实证：应出 142 条仅落库 101（漏 65 条净 -7,325）；-8,797 混入
     # 3 条从未推送的 replay；13 笔 trail 中 11 笔实亏却被标「锁盈」。
-    ("V5X-SIGNAL-COMPLETENESS", "V5X 漏扫补扫工具真实接线（只落库/不推送）",
+    ("V5X-SIGNAL-COMPLETENESS", "V5X 漏扫补扫接入调度 + 日线判据时刻对齐入库",
      "block", _c_v5x_signal_backfill_wired),
     ("V5X-PNL-SCOPE-LABEL", "V5X 累计盈亏分 live/replay 两口径展示",
      "block", _c_v5x_pnl_scope_label),
