@@ -3720,6 +3720,86 @@ def _c_v5x_position_reconcile(c: Ctx) -> tuple[bool, str, str, str]:
         + "。双口径失效 = 理论持仓被当成实盘持仓，用户照单核对处处无仓（CL-20261212-01）")
 
 
+def _c_v5x_signal_pairing(c: Ctx) -> tuple[bool, str, str, str]:
+    """推送信号必须带账本配对标注，孤儿信号不得静默当可执行指令（CL-20261212-03）。
+
+    要挡：引擎无状态重放 + 代码改写历史路径 → 推送流出现「无仓加仓/无仓却平/
+    数量不符/方向相反」。2026-12-12 实证仍在持续（最近 12-10 HC888 无仓加仓，
+    12-04 CLOSE 2 手但账本仅 1 手）。修法只允许「标注不拦截」——补推历史 OPEN
+    用过时价误导下单，拦截孤儿信号等于变相改策略，均越界。
+
+    断言三面：
+      1. 源码：snapshot 实现 annotate_signal_pairing + PAIRING_LABELS；
+         live.py 接线 annotate_signal_pairing 并传入 format_message 的 pairing；
+      2. 行为：合成 OPEN→ADD→CLOSE 序列 + 空账本，ADD/CLOSE 必须被标 orphan，
+         且文案含「勿照此」提示；
+      3. 纪律：PAIRING_LABELS 的 ok 必须为空串（不打扰正常信号），
+         且所有非 ok 状态都含「勿照此」警示。
+    """
+    label = "V5X 推送信号账本配对标注（孤儿信号勿照单操作）"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+    snap_src = (root / "app" / "strategies" / "v5x" / "snapshot.py").read_text(
+        encoding="utf-8", errors="ignore")
+    live_src = (root / "app" / "strategies" / "v5x" / "live.py").read_text(
+        encoding="utf-8", errors="ignore")
+
+    for needle in ("def annotate_signal_pairing(", "PAIRING_LABELS",
+                   "orphan_add", "orphan_close", "qty_short", "side_mismatch"):
+        if needle not in snap_src:
+            bad.append(f"snapshot.py 缺 {needle}")
+    for needle in ("annotate_signal_pairing", "pairing="):
+        if needle not in live_src:
+            bad.append(f"live.py 未接线 {needle}")
+    obs.append("wiring=ok")
+
+    try:
+        from app.strategies.v5x.snapshot import annotate_signal_pairing, PAIRING_LABELS
+
+        class _S:
+            def __init__(self, k, sym, act, side, lots):
+                self.dedupe_key, self.symbol, self.action = k, sym, act
+                self.side, self.lots, self.bar_ts = side, lots, "2026-12-10 22:00"
+
+        # 空账本下 ADD/CLOSE 都是孤儿；OPEN 建仓后同轮 CLOSE 可执行。
+        empty = {"rows": []}
+        sigs = [
+            _S("k1", "HC888", "ADD", "SHORT", 1.0),
+            _S("k2", "OI888", "CLOSE", "LONG", 2.0),
+        ]
+        got = annotate_signal_pairing(sigs, empty)
+        if got.get("k1") != "orphan_add" or got.get("k2") != "orphan_close":
+            bad.append(f"空账本孤儿判定错误：{got}")
+        # 有账本：持仓充足的同向 CLOSE 可执行；手数不足标 qty_short。
+        ledger = {"rows": [
+            {"symbol": "BU888", "dir": "SHORT", "lots": 1.0},
+            {"symbol": "HC888", "dir": "SHORT", "lots": 1.0},
+        ]}
+        sigs2 = [
+            _S("k3", "BU888", "CLOSE", "SHORT", 2.0),   # 手数不足（1<2）
+            _S("k4", "HC888", "ADD", "LONG", 1.0),       # 方向不符（账本 SHORT）
+        ]
+        got2 = annotate_signal_pairing(sigs2, ledger)
+        if got2.get("k3") != "qty_short":
+            bad.append(f"手数不足判定错误：{got2}")
+        if got2.get("k4") != "orphan_add":
+            bad.append(f"方向不符 ADD 判定错误：{got2}")
+        # 纪律：ok 文案为空；非 ok 必含「勿照此」
+        if PAIRING_LABELS.get("ok", "x") != "":
+            bad.append("PAIRING_LABELS['ok'] 非空（会打扰正常信号）")
+        for st, txt in PAIRING_LABELS.items():
+            if st != "ok" and "勿照此" not in txt:
+                bad.append(f"PAIRING_LABELS[{st}]={txt!r} 缺「勿照此」警示")
+        obs.append("behavior=ok")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"annotate_signal_pairing 对拍异常：{type(exc).__name__}: {exc}")
+
+    return not bad, label, " ".join(obs), (
+        "" if not bad else "；".join(bad)
+        + "。配对标注失效 = 用户照孤儿信号下单处处失败（CL-20261212-03）")
+
+
 def _c_v5x_stop_kind_label_honest(c: Ctx) -> tuple[bool, str, str, str]:
     """离场机制文案不得暗示盈利方向（CL-20261211-03）。
 
@@ -12567,6 +12647,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 12-12 实证两者在 5 个共有品种方向/手数全不符；必须双口径如实展示差异。
     ("V5X-POSITION-RECONCILE", "V5X 持仓双口径对账（系统理论 vs 已推送跟随）",
      "block", _c_v5x_position_reconcile),
+    # CL-20261212-03：孤儿信号（无仓加仓/无仓却平/手数不足/方向相反）持续发生，
+    # 最近 12-10 HC888 仍在推。必须标注「勿照此下单」，不拦截、不改策略。
+    ("V5X-SIGNAL-PAIRING", "V5X 推送信号账本配对标注（孤儿信号勿照单操作）",
+     "block", _c_v5x_signal_pairing),
     # CL-20261109-17：用户要求「60m 收盘 +10s 扫描推送」。四个接缝都可静默断掉
     # （标签不同源 / 没注册 / 字典被写成 5 段 cron / 半截桶门失效），且表现都是
     # 「照常运行就是不推」。这条把它们钉在一处。

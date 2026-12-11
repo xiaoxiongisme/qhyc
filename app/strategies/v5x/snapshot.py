@@ -52,7 +52,8 @@ __all__ = ["theoretical_positions", "format_snapshot", "push_snapshot",
            "latest_real_prices", "PNL_SINCE", "pnl_since_sql",
            "cumulative_signal_pnl", "format_positions",
            "pnl_by_source", "format_cumulative_pnl",
-           "follower_positions", "format_position_reconciliation"]
+           "follower_positions", "format_position_reconciliation",
+           "annotate_signal_pairing", "PAIRING_LABELS"]
 
 #: CL-20261212-01：跟随者持仓重建的 SQL 单一真相（守卫做源码对拍）。
 #: 只认「source=live 且 notify_ok IS TRUE」——即用户**真实收到过**的开/加/平信号；
@@ -275,6 +276,87 @@ def follower_positions(session) -> dict:
     rows.sort(key=lambda r: (r["dir"] != "LONG", r["symbol"]))
     out["rows"] = rows
     return out
+
+
+#: CL-20261212-03：配对状态 → 用户文案。只标注、不拦截（不丢信号、不改落库）。
+PAIRING_LABELS = {
+    "ok": "",                                          # 账本配对正常，无额外提示
+    "orphan_add": "⚠ 账本无对应持仓：此加仓源自己被改写的回放路径，勿照此加仓",
+    "orphan_close": "⚠ 账本无对应持仓：此平仓源自己被改写的回放路径，勿照此平仓",
+    "qty_short": "⚠ 账本持仓不足：引擎回放手数大于你按推送持有的手数，勿照此下单",
+    "side_mismatch": "⚠ 账本方向不符：引擎回放方向与你的推送持仓相反，勿照此下单",
+}
+
+
+def annotate_signal_pairing(sigs, ledger: dict) -> dict[str, str]:
+    """用已推送账本标注每条信号的可执行性（CL-20261212-03，纯函数）。
+
+    背景：V5X 无状态重放，代码变更会回溯改写历史路径。结果是推送流里出现
+    「无仓加仓 / 无仓却平 / 数量不符 / 方向相反」——用户照单操作会失败。
+    2026-12-12 实证这类孤儿事件仍在持续发生（最近 12-10 HC888 无仓加仓）。
+
+    本函数**只读标注、不拦截、不改信号、不改落库**：返回
+    ``{dedupe_key: status}``，status ∈ :data:`PAIRING_LABELS`。调用方在渲染每条
+    信号时附上对应提示，让用户一眼分清「可执行」与「回放产物勿操作」。
+
+    为什么不拦截孤儿信号：
+      1. 拦截 = 改变推送决策，等于变相改策略，超出本轮「不改策略」约束；
+      2. 补推历史 OPEN = 用过时价格误导下单（历史纪律明确禁止）；
+      3. 保留信号 + 如实标注 = 信息完整且不可误操作，是风险最低的闭环形式。
+
+    Args:
+        sigs: 本轮待推信号序列（含 ``dedupe_key/symbol/action/side/lots``）。
+        ledger: :func:`follower_positions` 的返回值（已推送账本，不含本轮）。
+
+    模拟规则（按时间顺序 apply 本轮信号，避免同轮 OPEN→ADD→CLOSE 互相误判）：
+      * OPEN：建立/重置账本仓（push 流的 OPEN 语义是新建）；
+      * ADD：账本有同向仓 → ok，否则 orphan_add；无论结果都累加，保持与引擎路径同步；
+      * CLOSE：账本有同向仓且手数足 → ok；无仓→orphan_close；手数不足→qty_short；
+        方向相反→side_mismatch。
+    """
+    result: dict[str, str] = {}
+    rows = ledger.get("rows") or [] if isinstance(ledger, dict) else []
+    sim: dict[str, dict] = {
+        str(r["symbol"]): {"dir": str(r.get("dir")), "lots": float(r.get("lots") or 0)}
+        for r in rows
+    }
+    order = {"OPEN": 0, "ADD": 1, "CLOSE": 2}
+    seq = sorted(sigs, key=lambda s: (str(getattr(s, "bar_ts", "")),
+                                      order.get(str(getattr(s, "action", "")), 9)))
+    for s in seq:
+        key = getattr(s, "dedupe_key", None)
+        if key is None:
+            continue
+        sym = str(getattr(s, "symbol", ""))
+        act = str(getattr(s, "action", ""))
+        side = str(getattr(s, "side", ""))
+        try:
+            q = float(getattr(s, "lots", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            q = 1.0
+        p = sim.get(sym)
+        status = "ok"
+        if act == "OPEN":
+            sim[sym] = {"dir": side, "lots": q}
+        elif act == "ADD":
+            if not p or p["dir"] != side or p["lots"] <= 1e-9:
+                status = "orphan_add"
+            base = p["lots"] if (p and p["dir"] == side) else 0.0
+            sim[sym] = {"dir": side, "lots": base + q}
+        elif act == "CLOSE":
+            if not p or p["lots"] <= 1e-9:
+                status = "orphan_close"
+            elif p["dir"] != side:
+                status = "side_mismatch"
+            elif p["lots"] + 1e-9 < q:
+                status = "qty_short"
+            remain = (p["lots"] if p else 0.0) - q
+            if remain <= 1e-9:
+                sim.pop(sym, None)
+            else:
+                sim[sym] = {"dir": p["dir"], "lots": remain}
+        result[key] = status
+    return result
 
 
 def _base_multipliers(session, symbols: list[str]) -> dict[str, float]:

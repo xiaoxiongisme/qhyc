@@ -759,7 +759,8 @@ def format_message(sigs: list[V5XSignal], *, retry: bool = False,
                    positions: list[dict] | None = None,
                    cumulative: float | None = None,
                    pnl_detail: dict | None = None,
-                   reconcile: list[str] | None = None) -> tuple[str, str]:
+                   reconcile: list[str] | None = None,
+                   pairing: dict[str, str] | None = None) -> tuple[str, str]:
     """生成**交易专用**推送标题与正文（CL-20261128-03）。
 
     正文只有三段：当前持仓 / 交易计划 / 累计交易信号盈亏。扫描品种数、分钟覆盖、
@@ -843,6 +844,17 @@ def format_message(sigs: list[V5XSignal], *, retry: bool = False,
         except (TypeError, ValueError):  # pragma: no cover - 备注异常不能拖垮推送
             ba_ref = ""
         ts_note = _bt_str(s.bar_ts)
+        # CL-20261212-03：账本配对标注。只提示不拦截——孤儿信号照常推送，
+        # 但明确告知「账本无对应持仓/手数不足/方向不符，勿照此下单」。
+        pair_note = ""
+        if pairing:
+            try:
+                from app.strategies.v5x.snapshot import PAIRING_LABELS
+                st = pairing.get(s.dedupe_key, "ok")
+                pair_note = PAIRING_LABELS.get(st, "")
+            except Exception:  # noqa: BLE001 —— 标注降级不影响信号本身
+                pair_note = ""
+        pair_suffix = (f"\n      {pair_note}" if pair_note else "")
         if s.action == "CLOSE":
             r = reason_cn.get((s.reason or "").lower(), s.reason or "未注明")
             # CL-20261124-05：stop 的三种来源必须分开显示，不靠 net 反推。
@@ -853,7 +865,7 @@ def format_message(sigs: list[V5XSignal], *, retry: bool = False,
             lines.append(
                 f"  {i}、{s.symbol}（{cn}），方向：{dr}，"
                 f"平仓点位：{s.price_real:,.2f}{ba_ref}，离场原因：{r}，"
-                f"平仓数量：{s.lots:g}手{pnl}，信号时间：{ts_note}")
+                f"平仓数量：{s.lots:g}手{pnl}，信号时间：{ts_note}" + pair_suffix)
         else:
             word = {"OPEN": "买入数量", "ADD": "加仓数量"}.get(s.action, "数量")
             stop = (f"，止损点位：{s.stop_real:,.2f}"
@@ -861,7 +873,7 @@ def format_message(sigs: list[V5XSignal], *, retry: bool = False,
             lines.append(
                 f"  {i}、{s.symbol}（{cn}），方向：{dr}，"
                 f"交易点位：{s.price_real:,.2f}{ba_ref}{stop}，"
-                f"{word}：{s.lots:g}手，信号时间：{ts_note}")
+                f"{word}：{s.lots:g}手，信号时间：{ts_note}" + pair_suffix)
 
     if retry:
         lines.append("")
@@ -974,10 +986,12 @@ def run_v5x_scan(session, *, now: datetime | None = None,
     cumulative: float | None = None
     pnl_detail: dict | None = None
     reconcile: list[str] | None = None
+    pairing: dict[str, str] | None = None
     try:
         from app.strategies.v5x.snapshot import (
             cumulative_signal_pnl, pnl_by_source, theoretical_positions,
             follower_positions, format_position_reconciliation,
+            annotate_signal_pairing,
         )
 
         snap = theoretical_positions(session)
@@ -986,10 +1000,14 @@ def run_v5x_scan(session, *, now: datetime | None = None,
         # cumulative 仅作 pnl_detail 取数失败时的回退值，保留旧口径单一真相。
         cumulative = cumulative_signal_pnl(session)
         # CL-20261212-01：系统理论持仓 vs 已推送跟随持仓对账（取数失败仅省略该段）。
+        # CL-20261212-03：follower_positions 读 notify_ok=true 的行，本轮 unsent
+        # 尚未标记送达 → 正是「推送前账本」，用它标注本轮信号的可执行性。
         try:
-            reconcile = format_position_reconciliation(snap, follower_positions(session))
+            ledger = follower_positions(session)
+            reconcile = format_position_reconciliation(snap, ledger)
+            pairing = annotate_signal_pairing(unsent, ledger)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(f"[v5x.live] 持仓对账取数失败（省略对账段）: "
+            logger.warning(f"[v5x.live] 持仓对账/配对标注取数失败（省略该段）: "
                            f"{type(exc).__name__}: {exc}")
     except Exception as exc:  # noqa: BLE001 —— 展示降级，不阻断交易推送
         logger.warning(f"[v5x.live] 交易消息持仓/累计盈亏取数失败（省略该段）: "
@@ -998,7 +1016,7 @@ def run_v5x_scan(session, *, now: datetime | None = None,
     title, content = format_message(unsent, retry=retry, batch=batch,
                                    brake_note=brake_note, positions=positions,
                                    cumulative=cumulative, pnl_detail=pnl_detail,
-                                   reconcile=reconcile)
+                                   reconcile=reconcile, pairing=pairing)
     ok, via = send_notify(title, content, fallback, category=CAT_SIGNAL)
     _mark_notify(session, unsent, ok, via)
     session.commit()
