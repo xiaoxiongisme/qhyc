@@ -3513,6 +3513,132 @@ def _c_v5x_stop_kind(c: Ctx) -> tuple[bool, str, str, str]:
         + "。离场原因若被改成新 reason 或用盈亏反推 = 成交层/对拍错位（CL-20261124-05）")
 
 
+def _c_v5x_signal_backfill_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """V5X 漏扫补扫工具真实存在且接线正确（CL-20261211-03）。
+
+    要挡的失效模式：补扫脚本写了却没人能跑（缺 main/缺 scan_range）、或补扫
+    被错误地做成「推送」而不是「只落库 replay」——历史 bar 价格过时，补推会
+    误导下单。做源码级 AST/文本断言 + 行为级 dry-run 导入对拍。
+    """
+    label = "V5X 漏扫补扫工具接线（scan_range/只落库/不推送）"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+    script = root / "scripts" / "ops" / "v5x_signal_backfill.py"
+    if not script.exists():
+        return False, label, "missing", "缺少 scripts/ops/v5x_signal_backfill.py（CL-20261211-03）"
+    src = script.read_text(encoding="utf-8", errors="ignore")
+    for needle in ("scan_range", "_persist", "source=\"replay\"", "--dry-run",
+                   "def main(", "PNL_SINCE"):
+        if needle not in src:
+            bad.append(f"补扫脚本缺 {needle}")
+    # 绝不能推送：补扫脚本里不许出现 send_notify / format_message 实际发送
+    for banned in ("send_notify(", "format_message("):
+        if banned in src:
+            bad.append(f"补扫脚本含推送调用 {banned}（历史 bar 补推会误导下单）")
+    obs.append(f"script={script.stat().st_size}B")
+    # 行为级：模块可导入、scan_range 是 live 真函数（同一重放实现）
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("_v5x_backfill", str(script))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)                     # noqa: B018
+        from app.strategies.v5x.live import scan_range as real_scan
+        if mod.scan_range is not real_scan:
+            bad.append("补扫脚本的 scan_range 不是 live.py 的真函数（重放实现分叉）")
+        obs.append("import=ok")
+    except Exception as exc:                                  # noqa: BLE001
+        bad.append(f"补扫脚本导入/接线异常：{type(exc).__name__}: {exc}")
+    return not bad, label, " ".join(obs), (
+        "" if not bad else "；".join(bad)
+        + "。漏扫补扫失效 = 作业失败那根 bar 的信号永久丢失（CL-20261211-03）")
+
+
+def _c_v5x_pnl_scope_label(c: Ctx) -> tuple[bool, str, str, str]:
+    """累计盈亏必须分 live/replay 两口径展示（CL-20261211-03）。
+
+    要挡：-8,797 里混入从未推送的 replay（-1,742.85）却仍显示成「实盘总账」，
+    造成「抽查推送都在赚、总账却亏」的错觉。源码要求 live.py/brief.py 都真实
+    调用 pnl_by_source + format_cumulative_pnl；旧 cumulative_signal_pnl 保留
+    （守卫 V5X-PUSH-TRADE-ONLY 依赖），但不得作为唯一展示口径。
+    """
+    label = "V5X 累计盈亏分 live/replay 两口径展示"
+    bad: list[str] = []
+    obs: list[str] = []
+    root = Path(__file__).resolve().parents[2]
+    snapshot_src = (root / "app" / "strategies" / "v5x" / "snapshot.py").read_text(
+        encoding="utf-8", errors="ignore")
+    live_src = (root / "app" / "strategies" / "v5x" / "live.py").read_text(
+        encoding="utf-8", errors="ignore")
+    brief_src = (root / "app" / "strategies" / "v5x" / "brief.py").read_text(
+        encoding="utf-8", errors="ignore")
+    for needle in ("def pnl_by_source(", "def format_cumulative_pnl(",
+                   "GROUP BY source", 'out = {"live"', 'out["replay"]'):
+        if needle not in snapshot_src:
+            bad.append(f"snapshot.py 缺 {needle}")
+    for fname, src in (("live.py", live_src), ("brief.py", brief_src)):
+        for needle in ("pnl_by_source", "format_cumulative_pnl"):
+            if needle not in src:
+                bad.append(f"{fname} 未接线 {needle}")
+    # 文案必须同时出现「已推送」与「回放补录」两个区分词
+    if "已推送交易盈亏" not in snapshot_src or "含回放补录" not in snapshot_src:
+        bad.append("文案缺「已推送交易盈亏」/「含回放补录」区分词")
+    obs.append("scope_split=wired")
+    # 行为级：format_cumulative_pnl 对两口径返回两行，且金额各自独立
+    try:
+        from app.strategies.v5x.snapshot import format_cumulative_pnl
+        lines = format_cumulative_pnl({"live": -100.0, "replay": -50.0, "total": -150.0})
+        if len(lines) != 2 or "+(-100)" in "".join(lines):
+            bad.append(f"format_cumulative_pnl 行为异常：{lines}")
+        if not any("-100" in x for x in lines) or not any("-150" in x for x in lines):
+            bad.append("format_cumulative_pnl 未分别显示 live 与 total")
+        obs.append("format_2lines=ok")
+    except Exception as exc:                                  # noqa: BLE001
+        bad.append(f"format_cumulative_pnl 对拍异常：{type(exc).__name__}: {exc}")
+    return not bad, label, " ".join(obs), (
+        "" if not bad else "；".join(bad)
+        + "。分口径失效 = 没推过的补录混进实盘观感（CL-20261211-03）")
+
+
+def _c_v5x_stop_kind_label_honest(c: Ctx) -> tuple[bool, str, str, str]:
+    """离场机制文案不得暗示盈利方向（CL-20261211-03）。
+
+    trail/be 只是「哪条止损线更紧」的机制名，不代表该笔盈利：实测 13 笔 trail
+    中 11 笔实亏。挡住「（锁盈）」后缀回流——那会让用户抽查时把机制名当成盈亏。
+    """
+    label = "V5X 离场文案中性（不含误导性「锁盈」后缀）"
+    bad: list[str] = []
+    live_src = _5m_src("app", "strategies", "v5x", "live.py")
+    # 只看 stop_kind_cn 字典的**渲染值**，不扫描注释（注释里解释历史是允许的）。
+    try:
+        import ast
+        tree = ast.parse(live_src)
+        mapping: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id == "stop_kind_cn" \
+                            and isinstance(node.value, ast.Dict):
+                        for k, v in zip(node.value.keys, node.value.values):
+                            if isinstance(k, ast.Constant) and isinstance(v, ast.Constant):
+                                mapping[str(k.value)] = str(v.value)
+        if not mapping:
+            bad.append("未找到 stop_kind_cn 字典字面量")
+        for kind, text in mapping.items():
+            if "锁盈" in text:
+                bad.append(f"离场文案 stop_kind_cn[{kind}]={text!r} 含误导性「锁盈」")
+        obs = f"labels={mapping}"
+    except Exception as exc:                                  # noqa: BLE001
+        bad.append(f"AST 解析 stop_kind_cn 异常：{type(exc).__name__}: {exc}")
+        obs = "ast=error"
+    # 本笔盈亏字段必须仍在（机制中性后，盈亏只能靠它表达）
+    if "本笔盈亏" not in live_src:
+        bad.append("live.py 缺「本笔盈亏」字段（机制中性后无盈亏表达）")
+    return not bad, label, obs, (
+        "" if not bad else "；".join(bad)
+        + "。机制名暗示盈利 = 用户抽查把 trail 当成锁盈单（CL-20261211-03）")
+
+
 def _c_v5x_close_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """V5X 收盘即时扫描链真实接线（CL-20261109-17）。
 
@@ -12308,6 +12434,15 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 列没加静默丢字段」三种失效——都表现为「照常推送但机制标错」。
     ("V5X-STOP-KIND", "V5X 离场原因细分（吊灯/初始/保本）真实接线", "block",
      _c_v5x_stop_kind),
+    # CL-20261211-03：漏扫补扫 / 分口径盈亏 / 中性文案三件套。
+    # 12-11 实证：应出 142 条仅落库 101（漏 65 条净 -7,325）；-8,797 混入
+    # 3 条从未推送的 replay；13 笔 trail 中 11 笔实亏却被标「锁盈」。
+    ("V5X-SIGNAL-COMPLETENESS", "V5X 漏扫补扫工具真实接线（只落库/不推送）",
+     "block", _c_v5x_signal_backfill_wired),
+    ("V5X-PNL-SCOPE-LABEL", "V5X 累计盈亏分 live/replay 两口径展示",
+     "block", _c_v5x_pnl_scope_label),
+    ("V5X-STOP-KIND-LABEL", "V5X 离场文案中性（无「锁盈」误导后缀）",
+     "block", _c_v5x_stop_kind_label_honest),
     # CL-20261109-17：用户要求「60m 收盘 +10s 扫描推送」。四个接缝都可静默断掉
     # （标签不同源 / 没注册 / 字典被写成 5 段 cron / 半截桶门失效），且表现都是
     # 「照常运行就是不推」。这条把它们钉在一处。
