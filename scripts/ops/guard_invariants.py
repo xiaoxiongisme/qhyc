@@ -1514,6 +1514,41 @@ def _c_exit_engine_nonzero_eval(c: Ctx) -> tuple[bool, str, str, str]:
         ("离场评估链路漂移：" + ",".join(bad) if bad else "")
 
 
+def _c_fee_whitelist_unique(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261213-02：白名单品种的同条件 active 费率必须唯一。
+
+    实证：dim_trading_cost 有 15 组同 (variety_code, action) 多条 active 费率，
+    LU/AG/PS/SC 的 OPEN 费率相差 5~10 倍（如 LU OPEN 0.1% vs 1.0%，同
+    effective_from 同源），cost.py 按 effective_from DESC,id DESC 取 id 最大者。
+    这些冲突品种当前都不在 S2 白名单，故不影响 S2；但一旦扩散到白名单，
+    成本会被静默放大/缩小。本守卫阻断扩散；非白名单冲突仅在 detail 展示。
+    """
+    try:
+        wl = list(c.whitelist)
+        if not wl:
+            return False, "白名单费率同条件唯一", "白名单为空", "无法判定：白名单为空"
+        rows = c.rows("""
+            SELECT variety_code, action, count(*) AS n
+            FROM l3_ref.dim_trading_cost
+            WHERE effective_to IS NULL AND instrument_kind='FUTURE'
+              AND upper(variety_code) = ANY(:wl)
+            GROUP BY 1,2 HAVING count(*) > 1
+        """, wl=wl)
+        wl_bad = [(r[0], r[1], int(r[2])) for r in rows]
+        all_bad = int(c.scalar("""
+            SELECT count(*) FROM (
+              SELECT variety_code, action FROM l3_ref.dim_trading_cost
+              WHERE effective_to IS NULL AND instrument_kind='FUTURE'
+              GROUP BY 1,2 HAVING count(*) > 1
+            ) t
+        """) or 0)
+        obs = f"白名单冲突={len(wl_bad)},全表冲突组={all_bad}"
+        detail = "" if not wl_bad else "白名单费率冲突：" + ",".join(f"{v}/{a}×{n}" for v, a, n in wl_bad)
+        return not wl_bad, "白名单品种同条件 active 费率唯一", obs, detail
+    except Exception as e:  # noqa: BLE001
+        return False, "白名单品种同条件 active 费率唯一", "查询失败", str(e)[:200]
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -12659,6 +12694,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("S2-MANUAL-REPLY-SAFE", "S2人工回执一次性限时且管理入口鉴权", "block", _c_s2_manual_reply_safe),
     # CL-20261213-01：离场作业 success 却零评估（ts/dt 列名不一致）防回归。
     ("EXIT-ENGINE-NONZERO-EVAL", "S2离场作业评估真实推进（success非零评估）", "block", _c_exit_engine_nonzero_eval),
+    # CL-20261213-02：费率同条件多条 active 歧义（白名单内阻断，非白名单展示）。
+    ("FEE-WHITELIST-UNIQUE", "白名单品种同条件 active 费率唯一", "block", _c_fee_whitelist_unique),
     ("S2-MANUAL-BACKTEST-REPRO", "人工回测在发布分支可复现且成交价口径显式声明", "block",
      _c_s2_manual_backtest_repro),
     ("OPS-SIGNAL-WRITER-UNIQUE", "融合信号单一写入方", "warn", _c_signal_writer_unique),
