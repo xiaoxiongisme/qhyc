@@ -6903,18 +6903,25 @@ def _c_roll_min5_no_fake_jump(c: Ctx) -> tuple[bool, str, str, str]:
     if "interval '3 days'" not in _fn_src:
         _regress.append("缺前收 3 天窗口（开放区间会 OOM）")
     if "seg_start >= now() - interval '1 year'" not in _fn_src:
-        _regress.append("缺近 1 年下界")
+        _regress.append("缺 bd 近 1 年下界")
+    # CL-20261214-01：ba_at/raw_at 也必须有独立的时间下界。只靠 bd 下界 +
+    # ANY(seg_start) 时，38 品种×95 段戳的 ANY 数组无法下推到压缩块 min/max，
+    # 规划器放弃剪枝 → DecompressChunk×1070/扫 1240 万行 → 偶发 signal 9 OOM。
+    # 2026-12-13 两次 OOM 即此因（其中一次由全量守卫自身触发）。
+    if _fn_src.count("bucket >= now() - interval '1 year'") < 2:
+        _regress.append("ba_at/raw_at 缺显式时间下界（chunk 剪枝失效会 OOM）")
     if _regress:
         return False, label, "静态防回退失败", "；".join(_regress)
     syms = sorted({w if w.endswith("888") else w + "888" for w in c.whitelist})
-    # CL-20261211-02：原写法两个 LATERAL 用开放区间 x.bucket < seg_start，
-    # TimescaleDB 无法剪枝 → PG 选 Hash/Merge Join 全量解压 3700 万行压缩块 →
-    # 109s 慢查询，2026-12-11 12:50 实测直接触发 signal 9（OOM killer）。
-    # 修复：① seg_start 经 CTE 物化后走 =ANY(:segs) 精确点查（ChunkAppend 只解压
-    # 命中的少数 chunk，cost 679381→1562）；② 加 1 年下界（老历史段漂移不该
-    # 每天扛 OOM，符合 skill「断言衡量当下」）；③ 前收 LATERAL 加 3 天窗口。
-    # A/B 实证：全白名单原版 109s / 新版 11.8s，bad=0、skipped=0 完全一致；
-    # 2 品种小样本原版 6.1s / 新版 3.1s，n/bad/skipped 逐项一致。
+    # CL-20261211-02 + CL-20261214-01：原写法两个 LATERAL 用开放区间
+    # x.bucket < seg_start，TimescaleDB 无法剪枝 → 全量解压 3700 万行压缩块 →
+    # 109s 慢查询 + signal 9。12-11 修复为 =ANY(seg_start) 点查 + 前收 3 天窗口，
+    # 但誊写时 ba_at/raw_at 漏加时间下界：38 品种×95 段戳的 ANY 数组无法下推，
+    # 12-13 两次全量守卫规划出 DecompressChunk×1070/扫 1240 万行，触发 signal 9
+    # （14:23/15:55 UTC，后者为跑守卫本身所致）。12-14 补 ba_at/raw_at 的
+    # bucket >= now()-1year 下界：纯 EXPLAIN cost 214534→16242(-92%)、
+    # Decompress 1070→23；实测 3.75s，n=101/bad=0/skipped=0 与守卫 PASS 逐项一致。
+    # 时间下界同时满足 skill「断言衡量当下」（老历史段漂移不该每天扛 OOM）。
     sql = """
         WITH bd AS (
             SELECT symbol, seg_start, roll_delta FROM l2_adj.roll_segment
@@ -6924,11 +6931,13 @@ def _c_roll_min5_no_fake_jump(c: Ctx) -> tuple[bool, str, str, str]:
         ba_at AS (
             SELECT b.symbol, b.bucket, b.close FROM l2_adj.bar_5m_ba b
             WHERE b.symbol = ANY(:syms)
+              AND b.bucket >= now() - interval '1 year'
               AND b.bucket = ANY(ARRAY(SELECT seg_start FROM bd))
         ),
         raw_at AS (
             SELECT r.symbol, r.bucket, r.close FROM l1_mkt.bar_5m r
             WHERE r.symbol = ANY(:syms)
+              AND r.bucket >= now() - interval '1 year'
               AND r.bucket = ANY(ARRAY(SELECT seg_start FROM bd))
         )
         SELECT bd.symbol,
@@ -12590,6 +12599,45 @@ def _c_kpi_archive_caliber(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
+def _c_ops_kpi_snapshot_timeout(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261214-01：KPI 快照脚本必须在 DB 会话内设置语句超时。
+
+    事故（2026-12-13 状态自检实证）：三次快照的 captured_at 全是人工补写时刻
+    （12-09 19:28 / 12-10 12:04 / 12-11 12:43），调度器 08:55 从未真正写入；
+    12-12 那条 success 的 finished_at=次日 08:55（卡死 24h 后误记），
+    12-11/13 被 reaper 2h 收尾。根因是 PG 重启/恢复窗口 psycopg 连接挂起
+    且无语句超时。手动跑仅 1.54s，排除脚本本身慢。
+
+    断言（读源码，此刻可判定）：脚本必须在 session_scope 内、collect 之前
+    执行 SET LOCAL statement_timeout，且调度器 subprocess 仍保留 timeout。
+    """
+    label = "KPI快照脚本带DB语句超时（防恢复窗口挂起误记success）"
+    root = Path(__file__).resolve().parents[2]
+    bad: list[str] = []
+    script = root / "scripts" / "ops" / "kpi_daily_snapshot.py"
+    sched = root / "app" / "scheduler.py"
+    if not script.is_file():
+        return False, label, "脚本缺失", "kpi_daily_snapshot.py 不存在"
+    src = script.read_text(encoding="utf-8", errors="ignore")
+    if "SET LOCAL statement_timeout" not in src:
+        bad.append("快照脚本缺 SET LOCAL statement_timeout（恢复窗口会无限挂起）")
+    # 顺序断言：超时设置必须出现在 collect 调用之前，否则无意义
+    p_to = src.find("SET LOCAL statement_timeout")
+    p_collect = src.find("collect(s, day)")
+    if p_to >= 0 and p_collect >= 0 and p_to > p_collect:
+        bad.append("statement_timeout 设在 collect 之后（防挂起无效）")
+    if sched.is_file():
+        ssrc = sched.read_text(encoding="utf-8", errors="ignore")
+        # 只检查 _kpi_daily_snapshot_job 函数体内有 timeout=
+        fn = ssrc.split("def _kpi_daily_snapshot_job", 1)[-1].split("\ndef ", 1)[0]
+        if "timeout=600" not in fn:
+            bad.append("调度器快照作业缺 subprocess timeout=600（双重保险丢失）")
+    observed = (f"statement_timeout={'有' if p_to >= 0 else '无'} "
+                f"before_collect={'是' if 0 <= p_to < p_collect else '否'} "
+                f"subprocess_timeout={'有' if sched.is_file() and 'timeout=600' in sched.read_text(encoding='utf-8', errors='ignore').split('def _kpi_daily_snapshot_job',1)[-1].split(chr(10)+'def ',1)[0] else '无'}")
+    return not bad, label, observed, "" if not bad else "；".join(bad)
+
+
 def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261209-09 第3件：护栏超限时必须有显式处置动作，且不得静默/自动交易。
 
@@ -13277,6 +13325,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-KPI-ARCHIVE-CALIBER", "归档基线入快照且未冒充实盘（caliber 钉死+实盘仍缺）",
      "block", _c_kpi_archive_caliber),
     # CL-20261209-09 第3件：护栏超限有显式处置动作，非静默/非自动交易。
+    ("OPS-KPI-SNAPSHOT-TIMEOUT", "KPI快照脚本带DB超时保护（防PG恢复期挂起误记success）",
+     "block", _c_ops_kpi_snapshot_timeout),
     ("OPS-KPI-BREACH-ACTION", "护栏超限有显式处置动作（非静默/非自动交易/口径不混）",
      "block", _c_kpi_breach_action),
     # CL-20261210-04：跨周期校验 timestamptz 显式写法防回退（516s 慢查询）。

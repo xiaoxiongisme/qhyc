@@ -353,6 +353,10 @@ def main() -> int:
     day = date.fromisoformat(args.date)
 
     with session_scope() as s:
+        # CL-20261214-01：PG 重启/恢复窗口期连接会挂起（psycopg 默认无语句超时），
+        # 08:55 作业曾卡死 24h 被 reaper 误记 success，调度器从未真正写入过快照
+        # （captured_at 全是人工补写时刻）。SET LOCAL 随事务结束失效，不污染其他作业。
+        s.execute(text("SET LOCAL statement_timeout = '120s'"))
         rows = collect(s, day)
         if args.apply:
             for r in rows:
