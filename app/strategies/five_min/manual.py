@@ -59,11 +59,16 @@ def reply_url_reachable(base_url: str, *, timeout: float = 6.0) -> bool:
     trycloudflare 临时隧道重启后域名会漂移；同步脚本虽每分钟回写新域名并验证可达，
     但两次同步之间仍可能出现隧道不可用。推送不可达链接毫无意义（用户点了打不开），
     故生产路径在发 PushPlus 前做一次轻量探测。网络异常一律视为不可达（fail-closed）。
+    CL-20261213-06: 切固定域名 qh6688.ccwu.cc 后，Cloudflare 会拦截 urllib 默认
+    User-Agent（Python-urllib/*）返回 403，必须用浏览器 UA 构造 Request，否则
+    全部信号被误判为不可达而拒绝推送（curl 实测 200 / urllib 默认 403）。
     """
     import urllib.request
     target = (base_url or "").rstrip("/") + "/health"
+    req = urllib.request.Request(
+        target, headers={"User-Agent": "Mozilla/5.0 (compatible; QHYC-HealthProbe/1.0)"})
     try:
-        with urllib.request.urlopen(target, timeout=timeout) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             return int(getattr(resp, "status", 0)) == 200
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"[manual] 回执域名探测失败 target={target} err={type(exc).__name__}")

@@ -1587,12 +1587,19 @@ def _c_s2_manual_reply_reachable(c: Ctx) -> tuple[bool, str, str, str]:
         pass
     if enabled and base.startswith("https://"):
         try:
-            with urllib.request.urlopen(base.rstrip("/") + "/health", timeout=8) as resp:
+            # CL-20261213-06: CF 拦截 urllib 默认 UA（403），必须用浏览器 UA。
+            req = urllib.request.Request(
+                base.rstrip("/") + "/health",
+                headers={"User-Agent": "Mozilla/5.0 (compatible; QHYC-HealthProbe/1.0)"})
+            with urllib.request.urlopen(req, timeout=8) as resp:
                 checks["live_reachable"] = int(getattr(resp, "status", 0)) == 200
         except Exception:  # noqa: BLE001
             checks["live_reachable"] = False
+        # 生产探测函数同样必须带 UA，否则信号被误判不可达而拒推（防回归）。
+        checks["prod_probe_ua"] = "urllib.request.Request(" in src and "User-Agent" in src
     else:
         checks["live_reachable"] = True  # 关闭态不要求公网可达
+        checks["prod_probe_ua"] = "urllib.request.Request(" in src and "User-Agent" in src
     bad = [k for k, v in checks.items() if not v]
     obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
     return not bad, "S2人工回执域名可达性加固接线且当前可达", obs, \
