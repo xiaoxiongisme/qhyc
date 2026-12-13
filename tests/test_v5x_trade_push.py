@@ -86,8 +86,10 @@ def test_push_pair_sends_two_messages(monkeypatch):
                         lambda _s, _l: ("[交易信息]", "trade body"))
     monkeypatch.setattr(brief, "build_brief",
                         lambda _s, _l, _sum: ("[系统状态]", "system body"))
+    # CL-20261213-05：send_notify 已加 category= 关键字参数（CL-20261207-02），
+    # mock 同步签名，否则 push_periodic_brief 传 category=CAT_SIGNAL/CAT_STATE 时 TypeError。
     monkeypatch.setattr("app.notify.send_notify",
-                        lambda t, c, f: (sent.append((t, c)) or (True, "pushplus")))
+                        lambda t, c, f, *a, **k: (sent.append((t, c)) or (True, "pushplus")))
     monkeypatch.setattr("app.core.config.get_settings",
                         lambda: SimpleNamespace(fusion=SimpleNamespace(fallback_webhook="")))
     monkeypatch.setattr("app.ingest.trading_window.is_hourly_collection_allowed",

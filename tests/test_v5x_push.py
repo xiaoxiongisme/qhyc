@@ -86,8 +86,12 @@ def wired(monkeypatch):
         lambda session, sigs, ok, via: state.update(marked=(len(sigs), ok, via)))
     monkeypatch.setattr("app.core.config.get_settings", lambda: _FakeSettings())
 
-    def _send(title, content, fallback=""):
-        state["sent"].append({"title": title, "content": content, "fallback": fallback})
+    # CL-20261213-05：send_notify 在 CL-20261207-02 增加 category= 关键字参数，
+    # mock 必须同步签名，否则生产调用 send_notify(..., category=CAT_SIGNAL) 直接
+    # TypeError（CI 自 12-07 起连续红灯的根因）。category 记录进 sent 便于断言分级。
+    def _send(title, content, fallback="", source="", category=""):
+        state["sent"].append({"title": title, "content": content,
+                              "fallback": fallback, "category": category})
         return state["ok"]
 
     monkeypatch.setattr("app.notify.send_notify", _send)

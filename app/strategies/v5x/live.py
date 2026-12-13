@@ -54,7 +54,7 @@ from app.core.logging import logger
 from app.data.tradable_scope import load_tradable_pool
 from app.ingest.synthesizer import _SESSION_DAY_BOUNDS
 from app.strategies.v5x.context import assign_td, build_ctx, build_cost, load_market_data
-from app.strategies.v5x.engine import SymbolEngine
+from app.strategies.v5x.engine import SymbolEngine, V5XConfig
 from app.strategies.v5x.params import config_from
 
 __all__ = [

@@ -250,11 +250,14 @@ def test_brief_and_eod_cron_fire_at_0845_and_1445_on_weekdays():
 
 
 def test_scheduler_declares_every5_and_index_gate():
+    # CL-20261213-05：CL-20261209-02 已把指数层从「minute%30==0 限频」改为
+    # 每轮补（脚本压到约 33s，限频前提消失）。断言随改造同步：仍必须有 5 分钟
+    # 节奏、指数层每轮补调用、watch_out=watch，只是不再要求旧的限频写法。
     import pathlib
 
     src = pathlib.Path("app/scheduler.py").read_text(encoding="utf-8")
     assert 'CronTrigger(minute="*/5"' in src
-    assert "minute % 30 == 0" in src
+    assert "_extend_index_8888()" in src
     assert "watch_out=watch" in src
 
 

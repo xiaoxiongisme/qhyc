@@ -239,7 +239,7 @@ def v5x_live_like_profile():
 
 
 @router.post("/v5x/live-like")
-def run_v5x_live_like(req: V5XBacktestRequest):
+def run_v5x_live_like(req: V5XBacktestRequest, bg: BackgroundTasks):
     """V5X live-like 回测：口径与生产唯一推送源 V5X **逐位一致**。
 
     ★ 与 ``/backtest``（预测模型评估）和 ``/backtest/fusion``（已停用的 V3.4）

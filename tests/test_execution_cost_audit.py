@@ -59,6 +59,10 @@ def test_fee_metadata_records_actual_effective_date_and_requested_date(monkeypat
             return Result([] if self.calls == 1 else [current])
 
     monkeypatch.setattr(cost, "session_scope", lambda: nullcontext(Session()))
+    # CL-20261213-05：fee_per_lot 先经 _variety → barstore.variety_of 解析品种，
+    # 后者走 DB（dim_symbol/dim_contract）。测试只验费率时效语义，须一并替掉
+    # 这个 DB 依赖点，否则无 DB 的 CI 会 OperationalError（getaddrinfo timescaledb）。
+    monkeypatch.setattr(cost, "_variety", lambda _s: "RB")
     monkeypatch.setattr(cost, "_FEE_CACHE", {})
     got = cost.fee_per_lot("RB888", "OPEN", contract="RB2701", on_date=date(2020, 1, 2))
     assert got.requested_date == date(2020, 1, 2)

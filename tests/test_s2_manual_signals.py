@@ -124,7 +124,21 @@ def test_scheduler_and_registry_wire_three_independent_jobs():
 
 def test_public_reply_route_is_registered_without_global_api_key():
     from app.api import api_router
-    paths = {r.path: r for r in api_router.routes}
+
+    # CL-20261213-05：fastapi 0.141+ 的 include_router 产生延迟展开的
+    # _IncludedRouter（无 .path），0.115.x 则直接展开为 APIRoute。递归收集
+    # 两种结构，断言才能跨版本成立（CI 锁 0.115.5，本地可能更新）。
+    def _collect(router):
+        out = {}
+        for r in router.routes:
+            sub = getattr(r, "original_router", None) or getattr(r, "router", None)
+            if sub is not None:
+                out.update(_collect(sub))
+            elif getattr(r, "path", None):
+                out[r.path] = r
+        return out
+
+    paths = _collect(api_router)
     assert "/manual/reply/{token}" in paths
     assert "/manual/setting" in paths
     assert "/manual/records/upload" in paths

@@ -765,7 +765,11 @@ def purge_recent_buckets(session: Session, days_back: int = 4,
     extra = scope_params(scope)
     out: dict[str, int] = {}
     for t, _ in _BARS:
-        c = cutoff_session if t in _SESSION_BARS else cutoff
+        # CL-20261213-05：原 `else cutoff` 引用未定义名（CL-20261125-04 把 cutoff
+        # 统一为 cutoff_session 时漏改）。两类桶共用同一会话起点下界：session 表
+        # 对齐会话起点，非 session 表用同一下界只更少删、不会多删，且保证
+        # 删除范围 ⊆ 重建范围（与 synthesize_bars_incremental 的 since_t 同构）。
+        c = cutoff_session
         r = session.execute(
             text(f"DELETE FROM {t} WHERE bucket >= :c{wc}"), {"c": c, **extra})
         # ★ 2026-11-10（CL-20261110-03）：指数层也按同一 scope 删。

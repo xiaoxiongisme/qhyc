@@ -103,14 +103,16 @@ def _close_sig(**kw):
 
 
 def test_message_trail_stop_label():
+    # CL-20261213-05：CL-20261211-03 有意去掉「（锁盈）」后缀——机制名只表示
+    # 哪条止损线更紧，不代表盈利（实测 13 笔 trail 中 11 笔实亏）。测试随实现同步。
     title, body = format_message([_close_sig(stop_kind="trail")])
-    assert "离场原因：吊灯移动止损（锁盈）" in body
+    assert "离场原因：吊灯移动止损" in body
     assert "离场原因：止损\n" not in body
 
 
 def test_message_be_stop_label():
     _, body = format_message([_close_sig(stop_kind="be")])
-    assert "离场原因：保本止损（锁盈）" in body
+    assert "离场原因：保本止损" in body
 
 
 def test_message_initial_stop_label():
