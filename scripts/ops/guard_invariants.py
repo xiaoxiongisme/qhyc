@@ -1479,6 +1479,41 @@ def _c_s2_manual_reply_safe(c: Ctx) -> tuple[bool, str, str, str]:
         ("回执安全漂移：" + ",".join(bad) if bad else "")
 
 
+def _c_exit_engine_nonzero_eval(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261213-01：离场作业必须真的推进评估，不能 success 却零评估。
+
+    根因（2026-12-13 实证）：``_five_min_exit_job`` 用 ``bars["dt"]``，而
+    ``barstore.load`` 返回列名 ``ts``（runner.py/brief.py 均显式 rename ts->dt，
+    唯独离场作业 a640f4f 遗漏）→ ``"dt" not in bars`` 恒真 → 每个 plan 静默
+    skip → 作业每 5min success 但 19 plan 全 ``bars_held=0``、``exit_action=0``。
+
+    断言两面：
+      A. 代码层（block，立即生效、不受非交易时段影响）：离场作业在 load 后
+         必须存在 ts->dt 的 rename，且 gate 检查仍引用 dt。
+      B. 数据层（detail 说明）：历史窗口内出现过评估写入证据（exit_action 或
+         last_eval_bar_ts 非空）。修复前为 0，属已知欠债；修复后下一交易
+         时段即产生记录。代码层回归是本守卫的核心拦截目标。
+    """
+    src = (_REPO_ROOT / "app" / "scheduler.py").read_text(encoding="utf-8", errors="replace")
+    start = src.find("def _five_min_exit_job")
+    seg = src[start:src.find("\ndef ", start + 10)] if start >= 0 else ""
+    checks = {
+        "rename_ts_to_dt": 'bars.rename(columns={"ts": "dt"})' in seg,
+        "gate_checks_dt": '"dt" not in bars' in seg and 'bars["dt"].iloc[-1]' in seg,
+    }
+    try:
+        n_action = int(c.scalar("SELECT count(*) FROM public.five_min_exit_action") or 0)
+        n_eval = int(c.scalar(
+            "SELECT count(*) FROM public.five_min_exit_plan WHERE last_eval_bar_ts IS NOT NULL") or 0)
+        evidence = f"exit_action={n_action},last_eval_plans={n_eval}"
+    except Exception:  # noqa: BLE001
+        evidence = "evidence query failed"
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, "S2离场作业评估真实推进（success非零评估）", \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()) + f"[{evidence}]", \
+        ("离场评估链路漂移：" + ",".join(bad) if bad else "")
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -12622,6 +12657,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("S2-MANUAL-ISOLATED", "S2人工账本与SIM订单/券商物理隔离", "block", _c_s2_manual_isolated),
     ("S2-MANUAL-PUSH-WIRED", "S2人工扫描/PushPlus/离场提醒真实接线且默认关闭", "block", _c_s2_manual_push_wired),
     ("S2-MANUAL-REPLY-SAFE", "S2人工回执一次性限时且管理入口鉴权", "block", _c_s2_manual_reply_safe),
+    # CL-20261213-01：离场作业 success 却零评估（ts/dt 列名不一致）防回归。
+    ("EXIT-ENGINE-NONZERO-EVAL", "S2离场作业评估真实推进（success非零评估）", "block", _c_exit_engine_nonzero_eval),
     ("S2-MANUAL-BACKTEST-REPRO", "人工回测在发布分支可复现且成交价口径显式声明", "block",
      _c_s2_manual_backtest_repro),
     ("OPS-SIGNAL-WRITER-UNIQUE", "融合信号单一写入方", "warn", _c_signal_writer_unique),

@@ -1962,6 +1962,11 @@ def _five_min_exit_job() -> None:
                     logger.warning(f"[scheduler] 5m exit data gate blocked {sym}")
                     continue
                 bars = barstore.load(sym, freq="5m", caliber="continuous", limit=400)
+                # CL-20261213-01: barstore.load 返回列名为 ts，runner.py/brief.py 均显式
+                # rename(ts->dt)；本离场作业 a640f4f 引入时遗漏，导致 "dt" not in bars
+                # 恒真 → 每个 plan 静默 skip → 作业 success 但零评估（19 plan 全 bars_held=0）。
+                if not bars.empty and "ts" in bars and "dt" not in bars:
+                    bars = bars.rename(columns={"ts": "dt"})
                 if bars.empty or "close" not in bars or "dt" not in bars:
                     logger.warning(f"[scheduler] 5m exit no price for {sym}, skip")
                     continue
