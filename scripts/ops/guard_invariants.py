@@ -1652,6 +1652,32 @@ def _c_s2_manual_fixed_domain(c: Ctx) -> tuple[bool, str, str, str]:
         ("固定域名漂移：" + ",".join(bad) if bad else f"base={base}")
 
 
+def _c_ops_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261213-07：作业被 OOM kill（exit_code=137）必须可见，不许当排除项忽略。
+
+    四轮盲区扫描 P1：cron_fetch_1min 等作业 exit_code=137（内核 OOM 杀进程）
+    长期被当"排除项"忽略，无独立告警。实测近 30 天 1 次（12-12）、
+    全历史 3 次。本守卫在 7 天窗口内发现任一 137 即告警（warn 级，不 block），
+    使偶发 OOM 进入日报；根治（work_mem/cgroup）仍由 CL-20261208-03 挂账。
+    窗口化查询，避免全表扫 scheduled_task_run。
+    """
+    label = "近7天无作业被OOM kill（exit_code=137）"
+    try:
+        rows = c.rows("""
+            SELECT task_id, count(*) AS n, max(started_at) AS last_at
+            FROM ops.scheduled_task_run
+            WHERE exit_code = 137 AND started_at > now() - interval '7 days'
+            GROUP BY task_id ORDER BY n DESC
+        """)
+        if not rows:
+            return True, label, "oom_kills_0", "近7天无137"
+        detail = "; ".join(f"{r[0]}×{int(r[1])}@{r[2]}" for r in rows[:5])
+        total = sum(int(r[1]) for r in rows)
+        return False, label, f"oom_kills_{total}", f"近7天OOM kill: {detail}"
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -12808,6 +12834,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("S2-MANUAL-BACKTEST-REPRO", "人工回测在发布分支可复现且成交价口径显式声明", "block",
      _c_s2_manual_backtest_repro),
     ("OPS-SIGNAL-WRITER-UNIQUE", "融合信号单一写入方", "warn", _c_signal_writer_unique),
+    # CL-20261213-07：OOM kill（exit=137）独立可见，不再当排除项忽略（warn 级进日报）。
+    ("OPS-OOM-KILL-WATCH", "近7天无作业被OOM kill", "warn", _c_ops_oom_kill_watch),
     # CL-20261109-21：从「三个周度作业 != 6」扩展到全部带星期位的 apscheduler
     # 作业真实触发星期比对；`1-5` 这类范围错位此前完全没被覆盖，直接让 inventory
     # 每个周一停跑。升级 block：这类错误必然静默断供，不能只当告警。
