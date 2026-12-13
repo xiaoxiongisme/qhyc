@@ -1599,6 +1599,52 @@ def _c_s2_manual_reply_reachable(c: Ctx) -> tuple[bool, str, str, str]:
         ("回执可达性漂移：" + ",".join(bad) if bad else f"base={base}")
 
 
+def _c_s2_manual_fixed_domain(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261213-06：S2回执固定域名钉住——防止被同步脚本回写临时域名。
+
+    实证：2026-12-13 用户提供固定域名 qh6688.ccwu.cc + Named Tunnel Token，
+    回执域名从 trycloudflare 临时域名切换为固定域名。旧同步脚本每分钟从隧道
+    日志抓 trycloudflare 域名写库，会把固定域名覆盖掉，必须改造为只读探测。
+    断言三件事：
+      A. setting.public_base_url 是钉住的固定域名（非 trycloudflare）；
+      B. 同步脚本不再从隧道日志抓取/覆盖 DB（无 docker logs grep / UPDATE）；
+      C. 同步脚本保留 /health 可达探测（fail-closed 告警链仍在）。
+    """
+    EXPECTED = "https://qh6688.ccwu.cc"
+    sync = (_REPO_ROOT / "scripts" / "ops" / "manual_tunnel_url_sync.sh").read_text(
+        encoding="utf-8", errors="replace")
+    checks = {
+        # A. DB 钉住固定域名
+        "base_pinned": False,
+        "not_ephemeral": False,
+        # B. 同步脚本不再抓日志、不再写库覆盖
+        "no_log_scrape": "docker logs" not in sync and "grep -oE" not in sync,
+        "no_db_overwrite": "UPDATE manual_trading.setting" not in sync,
+        # C. 保留 /health 探测
+        "health_probe": "curl -sS -o /dev/null -w '%{http_code}'" in sync
+                        and '"${url}/health"' in sync,
+    }
+    base = ""
+    enabled = False
+    try:
+        rows = c.rows("SELECT enabled, public_base_url FROM manual_trading.setting WHERE id=true")
+        if rows:
+            enabled = bool(rows[0][0])
+            base = str(rows[0][1] or "").rstrip("/")
+            checks["base_pinned"] = base == EXPECTED
+            checks["not_ephemeral"] = "trycloudflare.com" not in base
+    except Exception:  # noqa: BLE001
+        pass
+    # 关闭态不强制钉域名（避免历史脏 setting 误伤）；当前生产 enabled=t。
+    if not enabled:
+        checks["base_pinned"] = True
+        checks["not_ephemeral"] = True
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return not bad, "S2回执固定域名钉住且同步脚本不覆盖", obs, \
+        ("固定域名漂移：" + ",".join(bad) if bad else f"base={base}")
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -12749,6 +12795,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261213-04：trycloudflare 临时域名漂移会推出点不开的回执链接。
     ("S2-MANUAL-REPLY-REACHABLE", "S2人工回执域名可达性加固接线且当前可达", "block",
      _c_s2_manual_reply_reachable),
+    # CL-20261213-06：固定域名钉住，防同步脚本回写 trycloudflare 临时域名。
+    ("S2-MANUAL-FIXED-DOMAIN", "S2回执固定域名钉住且同步脚本不覆盖", "block",
+     _c_s2_manual_fixed_domain),
     ("S2-MANUAL-BACKTEST-REPRO", "人工回测在发布分支可复现且成交价口径显式声明", "block",
      _c_s2_manual_backtest_repro),
     ("OPS-SIGNAL-WRITER-UNIQUE", "融合信号单一写入方", "warn", _c_signal_writer_unique),
