@@ -31,6 +31,24 @@ if [[ "$current" == "$url" ]]; then
     exit 0
 fi
 
+# CL-20261213-04: 写库前先验证新域名真实可达（/health 返回 200）。
+# 隧道刚重启时域名虽出现在日志中，隧道可能尚未就绪；不可达则本轮不写库，
+# 下一分钟重试，避免把失效链接写进 setting 并被推送到手机。
+code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "${url}/health" 2>/dev/null || echo 000)"
+if [[ "$code" != "200" ]]; then
+    echo "$LOG_PREFIX: new url not reachable (http=$code): $url" >&2
+    exit 1
+fi
+
 printf "UPDATE manual_trading.setting SET public_base_url='%s', updated_at=now() WHERE id;\n" "$url" \
     | docker exec -i "$PG" psql -U futures -d futures -v ON_ERROR_STOP=1 >/dev/null
 echo "$LOG_PREFIX: public_base_url updated -> $url"
+
+# CL-20261213-04: 域名漂移告警。仅当旧域名非空且确实发生变化时推送，
+# 提示用户以最新推送里的回执链接为准，避免旧消息里的失效链接造成误解。
+# 告警失败不影响主流程（|| true）。
+api="${QHYC_API_CONTAINER:-qhyc-api}"
+docker exec -w /app -e PYTHONPATH=/app "$api" python -c "
+from app.notify.pushplus import send_pushplus
+send_pushplus('S2回执域名已变更', '人工交易回执域名已更新，请以最新一条推送中的回执链接为准；旧消息里的链接将失效。', retries=0)
+" >/dev/null 2>&1 || echo "$LOG_PREFIX: drift alert push failed (non-fatal)" >&2

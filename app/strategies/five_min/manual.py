@@ -53,6 +53,23 @@ def valid_base_url(value: str) -> bool:
         return False
 
 
+def reply_url_reachable(base_url: str, *, timeout: float = 6.0) -> bool:
+    """CL-20261213-04: 推送前探测回执域名 /health 是否真实可达。
+
+    trycloudflare 临时隧道重启后域名会漂移；同步脚本虽每分钟回写新域名并验证可达，
+    但两次同步之间仍可能出现隧道不可用。推送不可达链接毫无意义（用户点了打不开），
+    故生产路径在发 PushPlus 前做一次轻量探测。网络异常一律视为不可达（fail-closed）。
+    """
+    import urllib.request
+    target = (base_url or "").rstrip("/") + "/health"
+    try:
+        with urllib.request.urlopen(target, timeout=timeout) as resp:
+            return int(getattr(resp, "status", 0)) == 200
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[manual] 回执域名探测失败 target={target} err={type(exc).__name__}")
+        return False
+
+
 def active_session(now: datetime) -> bool:
     """完整日盘；午休/小节休市/收盘后一律 false，不跨时段执行。"""
     n = cst_now(now)
@@ -290,10 +307,21 @@ def _send_pushplus(title: str, body: str) -> tuple[bool, str]:
         return False, "none"
 
 
-def push_pending(session, *, now: datetime | None = None, send=None) -> int:
-    """发送待推信号；成功才PUSHED，spool/失败仍PENDING，有效期由expire_stale截断。"""
+def push_pending(session, *, now: datetime | None = None, send=None, probe=None) -> int:
+    """发送待推信号；成功才PUSHED，spool/失败仍PENDING，有效期由expire_stale截断。
+
+    CL-20261213-04: send 被注入时为测试态，跳过真实网络探测以保留既有测试语义；
+    生产路径用 probe（默认 reply_url_reachable）探测回执域名可达后才推送。
+    探测放在 serialized 锁外，避免网络等待阻塞回执/上传并发。
+    """
     n = cst_now(now)
     sent = 0
+    if send is None:
+        cfg_probe = _setting(session)
+        base = str(cfg_probe["public_base_url"] or "")
+        if valid_base_url(base) and not (probe or reply_url_reachable)(base):
+            logger.warning("[manual] 回执域名不可达，跳过本轮推送（信号保持PENDING待下轮重试）")
+            return 0
     with serialized(session):
         cfg = _setting(session, lock=True)
         if not cfg["enabled"] or not valid_base_url(cfg["public_base_url"]):

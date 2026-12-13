@@ -1549,6 +1549,56 @@ def _c_fee_whitelist_unique(c: Ctx) -> tuple[bool, str, str, str]:
         return False, "白名单品种同条件 active 费率唯一", "查询失败", str(e)[:200]
 
 
+def _c_s2_manual_reply_reachable(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261213-04：S2人工回执域名可达性加固真实接线且当前可达。
+
+    实证：enabled=t 以来 5 条信号全 EXPIRED/NOT_SEEN；trycloudflare 临时域名
+    漂移 + 隧道重启窗口会推送点不开的回执链接。加固三件套：
+      A. 同步脚本写库前 curl /health=200 探测 + 漂移 PushPlus 告警；
+      B. push_pending 生产路径（send 未注入）锁外探测回执域名可达后才推送；
+      C. 当前 setting 里的回执域名此刻真实可达（/health=200）。
+    网络探测不可达一律 FAIL（fail-closed），确保推出去的链接能点开。
+    """
+    src = _5m_src("app", "strategies", "five_min", "manual.py")
+    sync = (_REPO_ROOT / "scripts" / "ops" / "manual_tunnel_url_sync.sh").read_text(
+        encoding="utf-8", errors="replace")
+    checks = {
+        # A. 同步脚本：写库前 curl 探测 + 漂移告警
+        "sync_health_probe": "curl -sS -o /dev/null -w '%{http_code}'" in sync
+                             and '"${url}/health"' in sync,
+        "sync_drift_alert": "S2回执域名已变更" in sync and "send_pushplus" in sync,
+        # B. push_pending：探测函数存在 + 生产路径调用 + 探测在锁外
+        "probe_fn": "def reply_url_reachable(" in src and '"/health"' in src,
+        "push_probe_wired": "send=None, probe=None" in src
+                            and "(probe or reply_url_reachable)(base)" in src,
+        "probe_outside_lock": src.find("cfg_probe = _setting(session)") < src.find(
+            "with serialized(session):", src.find("def push_pending")),
+    }
+    # C. 当前回执域名实测可达（仅在 enabled 且 URL 合法时要求；关闭态不强求）
+    import urllib.request
+    base = ""
+    enabled = False
+    try:
+        rows = c.rows("SELECT enabled, public_base_url FROM manual_trading.setting WHERE id=true")
+        if rows:
+            enabled = bool(rows[0][0])
+            base = str(rows[0][1] or "")
+    except Exception:  # noqa: BLE001
+        pass
+    if enabled and base.startswith("https://"):
+        try:
+            with urllib.request.urlopen(base.rstrip("/") + "/health", timeout=8) as resp:
+                checks["live_reachable"] = int(getattr(resp, "status", 0)) == 200
+        except Exception:  # noqa: BLE001
+            checks["live_reachable"] = False
+    else:
+        checks["live_reachable"] = True  # 关闭态不要求公网可达
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return not bad, "S2人工回执域名可达性加固接线且当前可达", obs, \
+        ("回执可达性漂移：" + ",".join(bad) if bad else f"base={base}")
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -12696,6 +12746,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("EXIT-ENGINE-NONZERO-EVAL", "S2离场作业评估真实推进（success非零评估）", "block", _c_exit_engine_nonzero_eval),
     # CL-20261213-02：费率同条件多条 active 歧义（白名单内阻断，非白名单展示）。
     ("FEE-WHITELIST-UNIQUE", "白名单品种同条件 active 费率唯一", "block", _c_fee_whitelist_unique),
+    # CL-20261213-04：trycloudflare 临时域名漂移会推出点不开的回执链接。
+    ("S2-MANUAL-REPLY-REACHABLE", "S2人工回执域名可达性加固接线且当前可达", "block",
+     _c_s2_manual_reply_reachable),
     ("S2-MANUAL-BACKTEST-REPRO", "人工回测在发布分支可复现且成交价口径显式声明", "block",
      _c_s2_manual_backtest_repro),
     ("OPS-SIGNAL-WRITER-UNIQUE", "融合信号单一写入方", "warn", _c_signal_writer_unique),
