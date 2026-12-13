@@ -457,6 +457,39 @@ def record_execution(session, *, signal_id: int, request_id: str, kind: str,
                 raise ValueError("该信号未报已挂单/已成交，不能补开仓记录")
             if lots != int(sig["lots"]):
                 raise ValueError("开仓手数与信号不一致；部分成交请先修改信号再继续")
+            # CL-20261213-09：上报价偏离校验（用户拍板口径，2026-12-13）。
+            #   拒绝线 = 0.5 × r_unit（半个止损距离 = 0.5R）；告警线 = 信号价 1%。
+            #   r_unit 是多倍 ATR 的风险距离（实测 8.75~175×ATR），不是 ATR 本身；
+            #   选 R 口径而非 ATR/百分比，是为了让「1% 告警 → 0.5R 拒绝」形成
+            #   真正分级：若用 0.5ATR（≈价格0.08%）或 0.5%，拒绝会先于 1% 告警
+            #   触发，告警级形同虚设（实测 ATR≈价格0.17%）。
+            #   拒绝 = 硬失败不落库；告警 = 留痕 + 推送，但允许上报（可纠正真实成本）。
+            entry_px = float(sig["entry_px"])
+            r_unit = float(sig["r_unit"])
+            deviation = abs(float(price) - entry_px)
+            reject_limit = 0.5 * r_unit
+            warn_limit = 0.01 * entry_px
+            if deviation > reject_limit:
+                raise ValueError(
+                    f"上报价 {price:.4g} 偏离信号价 {entry_px:.4g} 达 {deviation:.4g}，"
+                    f"超过 0.5R({reject_limit:.4g})，拒绝上报；请核对成交回报"
+                )
+            if deviation > warn_limit:
+                # 告警不阻断：真实成交价本就可能偏离信号价，允许修正成本，但必须留痕可追。
+                _event(session, signal_id, "PRICE_DEVIATION_WARN", {
+                    "signal_px": entry_px, "reported_px": float(price),
+                    "deviation": deviation, "deviation_pct": round(deviation / entry_px, 6),
+                    "warn_limit_1pct": round(warn_limit, 6),
+                    "reject_limit_0p5r": round(reject_limit, 6),
+                })
+                try:
+                    _send_pushplus(
+                        f"⚠ 上报价偏离告警 {sig['symbol']}",
+                        f"信号价 {entry_px:.4g}，上报价 {float(price):.4g}，"
+                        f"偏离 {deviation/entry_px*100:.2f}%（>1% 告警线，<0.5R 拒绝线）。"
+                        f"已按上报价建仓，请复核成交回报。")
+                except Exception:  # noqa: BLE001 —— 告警推送失败不影响落库
+                    logger.warning("[manual] 上报价偏离告警推送失败")
             pos = session.execute(text("SELECT * FROM manual_trading.position WHERE signal_id=:i"),
                                   {"i": signal_id}).mappings().first()
             if not pos:

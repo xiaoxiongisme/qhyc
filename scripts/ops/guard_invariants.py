@@ -1678,6 +1678,87 @@ def _c_ops_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
 
+def _c_v5x_scan_off(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261213-09：v5x_scan 作业必须停用（用户拍板"不跑了"）。
+
+    实证 2026-12-13：v5x_live_enabled=f 已让它不推送，v5x_signal_log 停在 12-11，
+    但字典 ops.scheduled_task.v5x_scan.enabled 仍=t 且每 5,35 分记空转 success。
+    双重条件：字典 disabled（block 级）——防止代码里无条件 add_job 复活后空转。
+    """
+    label = "v5x_scan 作业字典已禁用"
+    try:
+        rows = c.rows("SELECT enabled FROM ops.scheduled_task WHERE task_id='v5x_scan'")
+        if not rows:
+            return False, label, "missing", "字典缺 v5x_scan 行（不可判定，fail-closed）"
+        enabled = bool(rows[0][0])
+        if enabled:
+            return False, label, "enabled=t", "v5x_scan 字典仍启用，会每5,35分空转"
+        return True, label, "enabled=f", "v5x_scan 已停用"
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+
+
+def _c_s2_report_price_guard(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261213-09：上报价偏离校验接线（0.5R 拒绝 + 1% 告警，用户拍板口径）。
+
+    静态断言 manual.py record_execution 内含三件：
+      A. reject_limit = 0.5 * r_unit（拒绝线按 0.5R，非 ATR/百分比）；
+      B. warn_limit = 0.01 * entry_px（告警线 = 信号价 1%）；
+      C. 拒绝抛 ValueError（硬失败）、告警写 PRICE_DEVIATION_WARN 事件（留痕）。
+    口径理由：ATR≈价格0.17%，0.5ATR≈0.08% 会比 1% 更早拒绝，告警级失效；
+    r_unit 是 8.75~175×ATR 的风险距离，0.5R 才能让 1%→0.5R 形成真分级。
+    """
+    label = "上报价偏离校验接线完整（0.5R拒绝+1%告警）"
+    try:
+        src = (_REPO_ROOT / "app" / "strategies" / "five_min" / "manual.py").read_text(
+            encoding="utf-8", errors="replace")
+        # 只取 record_execution 段，防止别处同名字符串误判
+        start = src.find("def record_execution(")
+        seg = src[start:src.find("\ndef ", start + 10)] if start >= 0 else ""
+        checks = {
+            "reject_0p5r": "reject_limit = 0.5 * r_unit" in seg,
+            "warn_1pct": "warn_limit = 0.01 * entry_px" in seg,
+            "reject_raises": "if deviation > reject_limit:" in seg
+                             and "raise ValueError(" in seg,
+            "warn_logged": "PRICE_DEVIATION_WARN" in seg,
+        }
+        bad = [k for k, v in checks.items() if not v]
+        obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+        return (not bad), label, obs, \
+            ("上报价校验缺：" + ",".join(bad) if bad else "0.5R拒绝/1%告警已接线")
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "读取失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+
+
+def _c_s2_flat_start(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261213-09：明早按空仓开始——历史 SIM 幽灵 plan 必须清场。
+
+    实证 2026-12-13：9 个 S2 SIM plan 仍 OPEN（12-07~12-11，FG/OI/I/EB/SS/SM/RM/M/SF），
+    对应 execution_order FILLED 但无真实成交（全 channel=SIM）。用户拍板历史信号不再推送、
+    明早按空仓开始。断言此刻：five_min_exit_plan 无 OPEN/EXIT_PENDING 的 S2 计划，
+    且 manual_trading.position 无在场人工持仓（本就为空）。窗口=当前态，不靠时间衰减。
+    """
+    label = "空仓重启：无在场SIM plan与人工持仓"
+    try:
+        plans = c.rows("""
+            SELECT count(*) FROM five_min_exit_plan
+            WHERE status IN ('OPEN','EXIT_PENDING')
+        """)
+        positions = c.rows("""
+            SELECT count(*) FROM manual_trading.position
+            WHERE status IN ('OPEN','EXIT_PENDING')
+        """)
+        n_plan = int(plans[0][0]) if plans else -1
+        n_pos = int(positions[0][0]) if positions else -1
+        ok = n_plan == 0 and n_pos == 0
+        obs = f"open_plan={n_plan}/open_pos={n_pos}"
+        detail = "空仓确认" if ok else (
+            f"仍有 {n_plan} 个在场SIM plan、{n_pos} 个在场人工持仓（应清场）")
+        return ok, label, obs, detail
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -12836,6 +12917,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-SIGNAL-WRITER-UNIQUE", "融合信号单一写入方", "warn", _c_signal_writer_unique),
     # CL-20261213-07：OOM kill（exit=137）独立可见，不再当排除项忽略（warn 级进日报）。
     ("OPS-OOM-KILL-WATCH", "近7天无作业被OOM kill", "warn", _c_ops_oom_kill_watch),
+    # CL-20261213-09：明早空仓重启三件套——v5x_scan 停用 + 上报价校验接线 + 幽灵plan清场。
+    ("V5X-SCAN-OFF", "v5x_scan 作业字典已禁用", "block", _c_v5x_scan_off),
+    ("S2-REPORT-PRICE-GUARD", "上报价偏离校验接线（0.5R拒绝+1%告警）", "block",
+     _c_s2_report_price_guard),
+    ("S2-FLAT-START", "空仓重启：无在场SIM plan与人工持仓", "block", _c_s2_flat_start),
     # CL-20261109-21：从「三个周度作业 != 6」扩展到全部带星期位的 apscheduler
     # 作业真实触发星期比对；`1-5` 这类范围错位此前完全没被覆盖，直接让 inventory
     # 每个周一停跑。升级 block：这类错误必然静默断供，不能只当告警。
