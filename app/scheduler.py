@@ -1916,6 +1916,7 @@ def _five_min_exit_job() -> None:
     from app.data.cost import fee_yuan_per_lot
     from app.ingest.trading_window import is_hourly_collection_allowed
     from app.strategies.five_min import exit_executor
+    from app.strategies.five_min.indicators import beijing_naive
 
     now = datetime.now(_SH_TZ)
     if not is_hourly_collection_allowed(now):
@@ -1967,6 +1968,14 @@ def _five_min_exit_job() -> None:
                 # 恒真 → 每个 plan 静默 skip → 作业 success 但零评估（19 plan 全 bars_held=0）。
                 if not bars.empty and "ts" in bars and "dt" not in bars:
                     bars = bars.rename(columns={"ts": "dt"})
+                # CL-20261214-09: barstore ts 是 aware UTC（indicators.py 头注释实证：
+                # DB 21:30+08 → barstore 13:30Z），不归一就与 load_bar5m_max 的 +08
+                # 墙钟桶标签比较恒差 8h → 「loaded bar != expected」永久 skip →
+                # 止损/吊灯/保本/TIME 全部失灵。实证 12-14 plan_id=87（SH888 空
+                # @1478，初损 1484.46）：自建仓起 evaluated=0，夜盘 21:20/21:25
+                # 收盘 1486/1489 连续越过初损未触发 HARD_STOP。与入场链同源归一。
+                if not bars.empty:
+                    bars["dt"] = beijing_naive(bars["dt"])
                 if bars.empty or "close" not in bars or "dt" not in bars:
                     logger.warning(f"[scheduler] 5m exit no price for {sym}, skip")
                     continue
