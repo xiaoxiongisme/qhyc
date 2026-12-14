@@ -2012,9 +2012,29 @@ def _five_min_exit_job() -> None:
                 close_kind = {"HARD_STOP": "HARD_STOP", "TP": "TP", "TRAIL": "TRAIL", "TIME": "TIME"}.get(kind, kind)
 
                 # 策略触发用连续价；真实合约订单价格只取 contract 层完整 5m 桶。
-                with session_scope() as s:
-                    order_price = load_contract_5m_close(
-                        s, plan["real_symbol"], bar_ts=latest_dt)
+                # CL-20261214-09: 实测合约层分钟落库滞后 ≈2-7 分钟（21:47 时
+                # l0_raw.minute_bar layer=contract 才到 21:47:00），而 bar_5m 最新桶
+                # 收盘即触发评估 → 最新桶的合约数据在扫描时刻必然不完整（0-2/5），
+                # 单点取价=结构性死锁，该作业上线以来从未成功平仓。改为自最新桶
+                # 回看至多 2 桶（10 分钟）取最近一个完整合约桶收盘作参考价；
+                # 三桶皆缺仍 fail-loud 拒绝盲价平仓（完整性门不放松）。
+                order_price = None
+                for back in range(3):
+                    try:
+                        with session_scope() as s:
+                            order_price = load_contract_5m_close(
+                                s, plan["real_symbol"],
+                                bar_ts=latest_dt - timedelta(minutes=5 * back))
+                        if back:
+                            logger.warning(
+                                f"[scheduler] 5m exit {sym} 最新合约桶不完整，"
+                                f"回看 {back * 5} 分钟取完整桶参考价 {order_price:g}")
+                        break
+                    except ValueError:
+                        continue
+                if order_price is None:
+                    raise RuntimeError(
+                        f"[fail-loud] {plan['real_symbol']} 近 3 个合约 5m 桶均不完整，拒绝盲价平仓")
                 spec = barstore.variety_spec(plan["real_symbol"])
                 tick = float(spec["tick_size"])
                 entry_date = entry_ts.date() if hasattr(entry_ts, "date") else date.today()
