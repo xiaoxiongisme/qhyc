@@ -1759,6 +1759,60 @@ def _c_s2_flat_start(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
 
+def _c_s2_boundary_bar_window(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261214-04：时段末根bar的信号不得被静默丢弃。
+
+    实证 2026-12-14：修复前 signal_window(10:10,10:15)/(11:25,11:30)/(14:55,15:00)
+    全为 False——active_session(now) 在时段上界已 false，末根bar永久丢弃且无事件留痕。
+    l0_raw.minute_bar 这三根各 600+ 条证实为真实完整bar；13:25 仅 22 条属午休零星数据。
+    运行时实测 + 静态接线双断言，防「函数改了但没接到扫描路径」或后续漂移。
+    """
+    label = "S2时段末根bar信号窗口（3末根放行+午休反例+三道门接线）"
+    checks: dict[str, bool] = {}
+    try:
+        from app.strategies.five_min.manual import (
+            CST as _CST, session_scan_ok as _gate, signal_window as _win)
+
+        def _d(h: int, m: int):
+            return datetime(2026, 12, 14, h, m, tzinfo=_CST)
+
+        for name, bar, now, expect in (
+            ("bar1010", _d(10, 10), _d(10, 15), True),
+            ("bar1125", _d(11, 25), _d(11, 30), True),
+            ("bar1455", _d(14, 55), _d(15, 0), True),
+            ("noon1325", _d(13, 25), _d(13, 30), False),
+            ("late1010", _d(10, 10), _d(10, 20), False),
+        ):
+            try:
+                checks[name] = (_win(bar, now) == expect)
+            except Exception:  # noqa: BLE001
+                checks[name] = False
+        for hm, expect in (("1015", True), ("1130", True), ("1500", True), ("1325", False)):
+            try:
+                checks["gate" + hm] = (_gate(_d(int(hm[:2]), int(hm[2:]))) == expect)
+            except Exception:  # noqa: BLE001
+                checks["gate" + hm] = False
+    except Exception:  # noqa: BLE001
+        checks["import"] = False
+    try:
+        src = (_REPO_ROOT / "app" / "strategies" / "five_min" / "manual.py").read_text(
+            encoding="utf-8", errors="replace")
+        sw = src.find("def signal_window(")
+        sw_seg = src[sw:src.find("\ndef ", sw + 10)] if sw >= 0 else ""
+        sn = src.find("def scan_and_notify(")
+        sn_seg = src[sn:src.find("\ndef ", sn + 10)] if sn >= 0 else ""
+        checks["bar_session"] = "active_session(b)" in sw_seg
+        checks["scan_gate"] = "if not session_scan_ok(n):" in sn_seg
+        checks["scan_cfg"] = '"session": (9, 16)' in sn_seg
+    except Exception:  # noqa: BLE001
+        checks["src"] = False
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return (not bad), label, obs, (
+        "末根窗口缺：" + ",".join(bad) if bad
+        else "3末根放行/午休与超时效拒绝/三道门接线完整")
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -12972,6 +13026,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("S2-REPORT-PRICE-GUARD", "上报价偏离校验接线（0.5R拒绝+1%告警）", "block",
      _c_s2_report_price_guard),
     ("S2-FLAT-START", "空仓重启：无在场SIM plan与人工持仓", "block", _c_s2_flat_start),
+    # CL-20261214-04：末根bar信号静默丢失防回归（运行时行为 + 源码接线）。
+    ("S2-BOUNDARY-BAR-WINDOW", "S2时段末根bar信号窗口覆盖（防静默丢失）", "block",
+     _c_s2_boundary_bar_window),
     # CL-20261109-21：从「三个周度作业 != 6」扩展到全部带星期位的 apscheduler
     # 作业真实触发星期比对；`1-5` 这类范围错位此前完全没被覆盖，直接让 inventory
     # 每个周一停跑。升级 block：这类错误必然静默断供，不能只当告警。

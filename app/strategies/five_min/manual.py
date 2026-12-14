@@ -81,10 +81,37 @@ def active_session(now: datetime) -> bool:
     return any(lo <= n.time() < hi for lo, hi in DAY_SLOTS)
 
 
+def _bar_close_grace(now: datetime, minutes: int = 5) -> bool:
+    """CL-20261214-04：时段末根bar收盘后的扫描宽限窗。
+
+    末根bar的收盘时刻恰等于时段上界（10:15/11:30/15:00），此时
+    active_session(now) 已 false，但 floor_5m(now)==bar+5min 仍成立。
+    若按 now 判时段会把这根bar永久丢弃且不留事件痕迹。
+    纯整数分钟比较，避开 aware/naive datetime 混比。
+    """
+    t = cst_now(now).time()
+    tm = t.hour * 60 + t.minute
+    for _, hi in DAY_SLOTS:
+        hm = hi.hour * 60 + hi.minute
+        if hm <= tm < hm + minutes:
+            return True
+    return False
+
+
+def session_scan_ok(now: datetime) -> bool:
+    """CL-20261214-04：新信号扫描时段门 = 连续时段内 或 末根收盘宽限窗内。"""
+    return active_session(now) or _bar_close_grace(now)
+
+
 def signal_window(bar_ts: datetime, now: datetime, validity_minutes: int = 10) -> bool:
-    """只接受刚收盘的完整5m桶，且在当前连续交易时段内、未过有效期。"""
+    """只接受刚收盘的完整5m桶，且bar本身属于有效交易时段、未过有效期。
+
+    CL-20261214-04：时段归属改由 bar 决定（active_session(b)），不再要求
+    「扫描当下」仍在时段内——否则时段末根bar（10:10/11:25/14:55）在收盘
+    时刻扫描时会被静默拒绝。时效与时效上限仍按 now 判定，不放宽。
+    """
     b, n = cst_now(bar_ts), cst_now(now)
-    if b != floor_5m(b) or not active_session(n):
+    if b != floor_5m(b) or not active_session(b):
         return False
     if not any(lo <= b.time() < hi for lo, hi in DAY_SLOTS):
         return False
@@ -705,9 +732,14 @@ def scan_and_notify(session, *, now: datetime | None = None) -> dict[str, Any]:
     # 离场监控覆盖夜盘/午休；只有新信号扫描受连续日盘时段门限制。
     alerts = monitor_positions(session, now=n)
     exits = push_exit_alerts(session, alerts, now=n)
-    if not active_session(n):
+    # CL-20261214-04：末根bar收盘时刻（10:15/11:30/15:00）active_session 已 false，
+    # 但那正是处理该bar的唯一窗口，用 session_scan_ok 放行宽限窗。
+    if not session_scan_ok(n):
         return {"created": 0, "sent": 0, "exits": exits}
-    intents = scan_once(session, S2_SYMBOLS, now=n, cfg=MANUAL_CFG, pool_id=None,
+    # runner.session_now_ok 以 hour<15 判白盘，15:00 收盘末根会被拦；
+    # 仅在宽限窗内放宽该门的 session 上界，signal_window 的bar时段判定仍严格。
+    scan_cfg = MANUAL_CFG if active_session(n) else {**MANUAL_CFG, "session": (9, 16)}
+    intents = scan_once(session, S2_SYMBOLS, now=n, cfg=scan_cfg, pool_id=None,
                         max_signal_age_bars=1)
     ids = create_from_intents(session, intents, now=n)
     sent = push_pending(session, now=n)
