@@ -129,7 +129,7 @@ def _record_run(task_id: str, status: str, started_at: datetime, duration_s: flo
         "INSERT INTO ops.scheduled_task_run "
         "(task_id, status, trigger, started_at, finished_at, duration_s, exit_code, message, payload) "
         "VALUES (:'task_id', :'status', 'auto', :'started_at', now(), :duration_s, "
-        "        :exit_code, :'message', CAST(:payload AS jsonb))",
+        "        :exit_code, :'message', CAST(:'payload' AS jsonb))",
         {
             "task_id": task_id,
             "status": status,

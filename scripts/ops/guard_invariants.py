@@ -1568,7 +1568,7 @@ def _c_ops_schedule_source_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     static_ok = (
         "def _host_cron_spec(" in runner
         and 'payload["host_cron"]' in runner
-        and "CAST(:payload AS jsonb)" in runner
+        and "CAST(:'payload' AS jsonb)" in runner
     )
     try:
         rows = c.rows("""
