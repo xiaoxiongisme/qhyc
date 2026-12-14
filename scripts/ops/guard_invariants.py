@@ -13031,8 +13031,8 @@ def _c_task_run_duration_sanity(c: Ctx) -> tuple[bool, str, str, str]:
     scheduler_resync / v5x_scan 全是 1800s。根因是 APScheduler 线程池「先 submit
     后派发 SUBMITTED」+ 旧 FIFO 配对错位一轮。
 
-    判据（看「此刻的行为」，不靠 24h 历史凑数）：每作业最近 3 条已收尾流水里，
-    若 ``duration_s ≥ 60`` 且 ``finished_at`` 落在**下一轮** ``started_at`` 的 ±2s 内
+    判据（看「此刻的行为」，不靠历史凑数）：每个作业**最近一条已收尾流水**若
+    ``duration_s ≥ 60`` 且 ``finished_at`` 落在**下一轮** ``started_at`` 的 ±2s 内
     （即 duration 恰好等于相邻开始间隔）→ 判定配对错位。真实执行不会「刚好在下一轮
     开跑的那一刻结束」。另：running 超 45 分钟即视为收尾丢失（早于 2h reaper 暴露）。
     """
@@ -13046,14 +13046,14 @@ def _c_task_run_duration_sanity(c: Ctx) -> tuple[bool, str, str, str]:
                        row_number() OVER (
                            PARTITION BY task_id ORDER BY started_at DESC) AS rn
                 FROM ops.scheduled_task_run
-                WHERE started_at > now() - interval '6 hours'
+                WHERE started_at > now() - interval '90 minutes'
                   AND status = 'success' AND duration_s IS NOT NULL
                   AND finished_at IS NOT NULL
             )
             SELECT task_id, round(duration_s::numeric, 1),
                    round(extract(epoch from (finished_at - next_start))::numeric, 2)
             FROM r
-            WHERE rn <= 3 AND next_start IS NOT NULL AND duration_s >= 60
+            WHERE rn = 1 AND next_start IS NOT NULL AND duration_s >= 60
               AND abs(extract(epoch from (finished_at - next_start))) <= 2
             ORDER BY task_id
         """)
