@@ -227,13 +227,36 @@ def record_start(
     payload: dict | None = None,
     host: str | None = None,
 ) -> int | None:
-    """插入一条 running 流水，返回 run id（供 :func:`record_finish` 更新）。"""
+    """插入一条 running 流水，返回 run id（供 :func:`record_finish` 更新）。
+
+    CL-20261214-12：按 ``payload.scheduled_run_time`` **幂等**。APScheduler 线程池
+    先 ``submit`` 到池、后派发 ``EVENT_JOB_SUBMITTED``，极快作业的 EXECUTED 可能先到
+    → 监听器会先补一条终态行；此处若再插一条 running，就会出现「同一次调度两行、
+    其中一行永挂 running」。故同一 (task_id, scheduled_run_time) 已有行时直接返回
+    None（调用方不再入队），让那次调度只留一条流水。
+    """
     from app.core.db import get_session_factory
 
+    srt = (payload or {}).get("scheduled_run_time")
     try:
         factory = get_session_factory()
         with factory() as s:
             _ensure_task_row(s, task_id)
+            if srt:
+                dup = s.execute(
+                    text(
+                        "SELECT id FROM ops.scheduled_task_run "
+                        "WHERE task_id = :t "
+                        "  AND payload->>'scheduled_run_time' = :srt "
+                        "ORDER BY id DESC LIMIT 1"
+                    ),
+                    {"t": task_id, "srt": str(srt)},
+                ).scalar()
+                if dup is not None:
+                    logger.info(
+                        f"[task_registry] 同一次调度已有流水，跳过重复 insert "
+                        f"task={task_id} srt={srt} run={dup}")
+                    return None
             run_id = s.execute(
                 text(
                     "INSERT INTO ops.scheduled_task_run "
@@ -560,19 +583,56 @@ def apply_registry_to_scheduler(sched: Any) -> None:
     install_run_recorder(sched)
 
 
-def _find_open_run(task_id: str) -> int | None:
-    """EVENT 配对丢失时的 DB 兜底：取该作业最近一条仍在 running 的流水。
+def _srt_key(dt: Any) -> str | None:
+    """``scheduled_run_time`` → 秒级 UTC 键。
+
+    CL-20261214-12：SUBMITTED 事件给的是 ``scheduled_run_times``（列表）、
+    EXECUTED/ERROR 给的是 ``scheduled_run_time``（单个）。两侧可能带不同 tzinfo
+    或触发微秒差异，故统一折算到 UTC 秒级再作键，保证同一轮调度两侧算出同一个键。
+    """
+    if dt is None:
+        return None
+    try:
+        if getattr(dt, "tzinfo", None) is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _find_open_run(task_id: str, scheduled_run_time: Any = None) -> int | None:
+    """EVENT 配对丢失时的 DB 兜底：按 task_id（优先按 srt）反查仍在 running 的流水。
 
     CL-20261115-03：install_run_recorder 用进程内字典把 SUBMITTED 与 EXECUTED
     配对，字典条目一旦丢失（进程重启 / 同名覆盖 / 线程竞态），_on_done 拿到
     None，record_finish 直接 return，那条 running 就永久不收尾。这里按 task_id
     反查，只认近 6 小时，避免把几天前的老僵尸误配给刚结束的这次执行；
     查不到返回 None，交由周期 reaper 按超时语义收尾。
+
+    CL-20261214-12：**优先按 scheduled_run_time 精确匹配**。按「最近一条 running」
+    兜底会在「某轮 EXECUTED 先于 SUBMITTED 到达」时收尾错行——上一轮的行被当成
+    这一轮收掉，此后每次完成都错位一轮，duration 恒等于调度间隔（实测
+    five_min_exit_scan 0.9s 的作业全部记 300.0s）。
     """
     from app.core.db import get_session_factory
 
+    srt = None
+    if scheduled_run_time is not None:
+        try:
+            srt = scheduled_run_time.isoformat()
+        except Exception:  # noqa: BLE001
+            srt = None
     try:
         with get_session_factory()() as s:
+            if srt:
+                rid = s.execute(text(
+                    "SELECT id FROM ops.scheduled_task_run "
+                    "WHERE task_id = :t AND status = 'running' "
+                    "  AND payload->>'scheduled_run_time' = :srt "
+                    "ORDER BY id DESC LIMIT 1"
+                ), {"t": task_id, "srt": srt}).scalar()
+                if rid is not None:
+                    return int(rid)
             rid = s.execute(text(
                 "SELECT id FROM ops.scheduled_task_run "
                 "WHERE task_id = :t AND status = 'running' "
@@ -595,6 +655,14 @@ def install_run_recorder(sched: Any) -> bool:
     ★ 2026-11-15（CL-20261115-03）：配对字典由 dict[str,int] 改为带锁的
     FIFO 队列，并在配对丢失时走 :func:`_find_open_run` 的 DB 兜底；
     周期 reaper 另加超时收尾，形成不依赖事件的两层保险。
+
+    ★ 2026-12-14（CL-20261214-12）：FIFO 改为按 ``(job_id, scheduled_run_time)``
+    精确配对。原因是 APScheduler 线程池**先 submit 到池、后派发 SUBMITTED**，
+    极快作业（实测 five_min_exit_scan 单轮 0.9s）的 EXECUTED 会先到；旧 FIFO 在
+    run_id=None 时静默 return，那个 run_id 永久滞留在队首，此后每次完成都收尾
+    上一轮的行 → duration 恒等于调度间隔（0.9s 的作业全记 300.0s），且每作业常驻
+    一条 running 僵尸。现在：srt 命中即精确收尾；未命中先按 srt 查 DB；
+    仍无行（EXECUTED 先到）则直接补一条终态流水（record_start 按 srt 幂等，不重复）。
     """
     try:
         from apscheduler.events import (
@@ -607,12 +675,17 @@ def install_run_recorder(sched: Any) -> bool:
         logger.warning(f"[task_registry] apscheduler 事件导入失败，运行流水监听未安装: {exc}")
         return False
 
-    # job_id -> 该作业待收尾的 run_id 队列（FIFO，带锁）。
-    # CL-20261115-03：原 dict[str,int] 会被同名作业的下一次 SUBMITTED 覆盖，
-    # 且事件回调在 executor 线程并发到达、字典无锁有竞态。配对一丢，
-    # record_finish(None) 静默 return → 永久 running 僵尸。
-    pending: dict[str, list[int]] = {}
+    # (job_id, scheduled_run_time) -> run_id（带锁）。
+    # CL-20261214-12：原先按 job_id 的 FIFO 队列 + 「最近一条 running」兜底，
+    # 在「某轮 EXECUTED 先于 SUBMITTED 到达」时会错位：那个 run_id 永久滞留在队首，
+    # 此后每次完成都收尾上一轮的行 → duration 恒等于调度间隔（实测 five_min_exit_scan
+    # 实耗 0.9s 却记 300.0s），且每作业常驻一条 running 僵尸。改按 srt 精确配对。
+    pending: dict[str, int] = {}
     pending_lock = threading.Lock()
+
+    def _key(job_id: str, sched_time: Any) -> str | None:
+        k = _srt_key(sched_time)
+        return f"{job_id}|{k}" if k else None
 
     def _on_submitted(event: Any) -> None:
         job_id = str(getattr(event, "job_id", ""))
@@ -620,27 +693,30 @@ def install_run_recorder(sched: Any) -> bool:
             return
         sched_times = getattr(event, "scheduled_run_times", None) or []
         payload: dict[str, Any] = {}
+        key = None
         if sched_times:
             try:
                 payload["scheduled_run_time"] = sched_times[0].isoformat()
             except Exception as exc:  # noqa: BLE001
                 logger.opt(exception=True).warning(f"[silent-swallow] 异常被静默忽略（此处原本为 pass）: {exc}")
+            key = _key(job_id, sched_times[0])
         run_id = record_start(job_id, trigger="auto", payload=payload)
-        if run_id is not None:
+        if run_id is not None and key:
             with pending_lock:
-                pending.setdefault(job_id, []).append(run_id)
+                pending[key] = run_id
 
     def _on_done(event: Any, status: str) -> None:
         job_id = str(getattr(event, "job_id", ""))
-        with pending_lock:
-            q = pending.get(job_id)
-            run_id = q.pop(0) if q else None
-            if q is not None and not q:
-                pending.pop(job_id, None)
+        srt = getattr(event, "scheduled_run_time", None)
+        key = _key(job_id, srt)
+        run_id = None
+        if key:
+            with pending_lock:
+                run_id = pending.pop(key, None)
         if run_id is None:
-            # 事件配对丢失 → 按 task_id 反查最近一条 running 收尾，
-            # 不让记账缺口变成永久僵尸；查不到则由周期 reaper 超时兜底。
-            run_id = _find_open_run(job_id)
+            # 事件配对丢失（进程重启/字典丢失）→ 先按 srt 精确反查，再退化为
+            # 「最近一条 running」；查不到则由周期 reaper 超时兜底。
+            run_id = _find_open_run(job_id, srt)
             if run_id is not None:
                 logger.warning(
                     f"[task_registry] EVENT 配对丢失，DB 兜底收尾 job={job_id} run={run_id}")
@@ -651,6 +727,24 @@ def install_run_recorder(sched: Any) -> bool:
             exc = getattr(event, "exception", None)
             tb = getattr(event, "traceback", None)
             message = _truncate(f"{type(exc).__name__}: {exc}" if exc else str(tb or ""))
+        if run_id is None:
+            # 极快作业的 EXECUTED 可能先于 SUBMITTED：直接补一条终态流水，
+            # 绝不因「行还没插」而丢掉这次记账（随后到的 SUBMITTED 会被
+            # record_start 的 srt 幂等挡住，不会产生第二行）。
+            payload: dict[str, Any] = {}
+            if srt is not None:
+                payload["scheduled_run_time"] = _iso(srt)
+            payload["event_first"] = True
+            record_run(
+                job_id,
+                status,
+                trigger="auto",
+                started_at=_as_utc(srt) if srt is not None else None,
+                duration_s=0.0,
+                message=message,
+                payload=payload,
+            )
+            return
         record_finish(run_id, status, message=message)
 
     def _on_error(event: Any) -> None:

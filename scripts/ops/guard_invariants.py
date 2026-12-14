@@ -10313,6 +10313,12 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     CL-20261121-04：合成作业的聚合 max 追平校验会被一个活跃品种"代表"过去，
     CU888/SC888 停更 14 天照样全绿。这里按策略池逐 symbol 比对，且拒绝
     bar 标签跑到已收完桶之后（在途半截桶）。
+
+    ★ 2026-12-14（CL-20261214-13）：期望桶改 ``LEAST(floor5(minute_bar.max),
+    floor5(now)-5min)``。旧式把 ``max(minute_bar.ts)`` 所在桶当「已收完桶」，但
+    09:10:0x 写的是 09:10 分钟的**在途**分钟行，其所属 5m 桶要到 09:15:00 才收盘
+    → 每个 5 分钟边界后必有 4 分钟结构性假红（实测 2026-12-11 09:10 对 UR888
+    期望 09:10、实际 09:05，同日 22:02 全量 PASS）。
     """
     try:
         rows = c.rows("""
@@ -10324,12 +10330,20 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
                   LEFT JOIN l1_mkt.bar_5m b ON b.symbol = p.symbol
                       AND b.bucket >= now() - interval '3 days' GROUP BY 1)
             SELECT p.symbol, m.ts, k.bk,
-                   date_trunc('hour', m.ts)
-                     + floor(extract(minute from m.ts)::int / 5) * interval '5 minutes' AS exp
+                   LEAST(
+                       date_trunc('hour', m.ts)
+                         + floor(extract(minute from m.ts)::int / 5) * interval '5 minutes',
+                       date_trunc('hour', now())
+                         + floor(extract(minute from now())::int / 5) * interval '5 minutes'
+                         - interval '5 minutes') AS exp
             FROM p JOIN m USING(symbol) JOIN k USING(symbol)
             WHERE m.ts IS NULL OR k.bk IS NULL
-               OR k.bk <> date_trunc('hour', m.ts)
-                          + floor(extract(minute from m.ts)::int / 5) * interval '5 minutes'
+               OR k.bk <> LEAST(
+                       date_trunc('hour', m.ts)
+                         + floor(extract(minute from m.ts)::int / 5) * interval '5 minutes',
+                       date_trunc('hour', now())
+                         + floor(extract(minute from now())::int / 5) * interval '5 minutes'
+                         - interval '5 minutes')
             ORDER BY 1
         """)
     except Exception as exc:  # noqa: BLE001
@@ -12916,6 +12930,209 @@ def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
+def _c_calendar_coverage_horizon(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261214-11：交易日历确认边界必须领先今天 ≥ 30 天，且跨年锚点判定正确。
+
+    为什么必须锁：`futures_rule` 对未来日期恒无表（实测 2026-12-16 起一律
+    ValueError: No tables found），`seeded_through` 永远停在「今天+1」；旧三分判定
+    对任何未来日期都落到「周一~周五」兜底，实测 is_trading_day(2027-01-01)=True
+    （元旦·周五·休市）——节假日会继续跑盘前计划/复盘/扫描并推送无行情计划。
+
+    四个子判据：① calendar_through horizon ≥ 30 天；② 派生日历与法定节假日不重叠；
+    ③ 真跑 app 判定函数对 11 个 2027 锚点给出官方结果；④ 静态接线（模块真的读
+    节假日表与边界键，防「表建了没人读」）。
+    """
+    bad: list[str] = []
+    horizon = None
+    ct = None
+    try:
+        ct = c.scalar(
+            "SELECT value FROM cfg_calendar_seed_meta WHERE key='calendar_through'")
+        if ct:
+            from datetime import date as _d
+            horizon = (_d.fromisoformat(str(ct)[:10]) - _d.today()).days
+        if horizon is None:
+            bad.append("calendar_through 缺失（无法判断日历确认边界）")
+        elif horizon < 30:
+            bad.append(
+                f"日历仅确认到 {str(ct)[:10]}（距今 {horizon} 天 < 30 天，"
+                "跨年/节假日必失守）")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"读取 calendar_through 失败 {type(exc).__name__}")
+
+    try:
+        overlap = c.scalar("""
+            SELECT count(*) FROM l3_ref.trade_date_calendar t
+            JOIN l3_ref.calendar_holiday h ON h.holiday_date = t.trade_date
+            WHERE t.trade_date >= date '2027-01-01'
+        """)
+        if int(overlap or 0):
+            bad.append(f"{overlap} 个日期同时登记为交易日与法定节假日（口径自相矛盾）")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"节假日/派生日历重叠核查失败 {type(exc).__name__}")
+
+    anchors = [
+        ("2027-01-01", False, "元旦·周五·休市"),
+        ("2027-01-04", True, "元旦后首个交易日"),
+        ("2027-02-05", False, "春节除夕·周五·休市"),
+        ("2027-02-12", False, "春节初七·周五·休市"),
+        ("2027-02-15", True, "春节后首个交易日"),
+        ("2027-04-05", False, "清明·周一·休市"),
+        ("2027-05-03", False, "劳动节·周一·休市"),
+        ("2027-06-09", False, "端午·周三·休市"),
+        ("2027-09-15", False, "中秋·周三·休市"),
+        ("2027-10-01", False, "国庆·周五·休市"),
+        ("2027-10-08", True, "国庆后首个交易日"),
+    ]
+    got: list[str] = []
+    try:
+        from app.data.trade_calendar import is_futures_trading_day
+
+        for iso, want, why in anchors:
+            v = bool(is_futures_trading_day(iso))
+            got.append(f"{iso}={'T' if v else 'F'}")
+            if v != want:
+                bad.append(f"{iso} 判定 {v} ≠ 期望 {want}（{why}）")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"交易日判定真跑失败 {type(exc).__name__}: {str(exc)[:80]}")
+
+    try:
+        src = _repo_src("app", "data", "trade_calendar.py")
+        for needle, msg in (
+            ("l3_ref.calendar_holiday", "trade_calendar 未真实读取法定节假日表"),
+            ("calendar_through", "trade_calendar 未使用 calendar_through 边界"),
+            ("l3_ref.trade_date_calendar", "trade_calendar 未并集独立交易日历"),
+        ):
+            if needle not in src:
+                bad.append(msg)
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"静态接线核查失败 {type(exc).__name__}")
+
+    return (not bad), "交易日历确认边界≥30天且2027节假日判定正确", (
+        f"calendar_through={str(ct)[:10] if ct else 'MISSING'} horizon={horizon}天 "
+        f"锚点{len(anchors)}处={','.join(got[:3])}…"), (
+        "" if not bad else "日历覆盖失守：" + "；".join(bad))
+
+
+def _c_task_run_duration_sanity(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261214-12：运行流水不得「时长恒等于调度间隔」，且不得长期挂着 running。
+
+    实测错位形态（2026-12-14 22:2x）：five_min_exit_scan 单轮实耗 0.9s，但 22:10 起
+    每轮 duration_s=300.0、finished_at(N)=started_at(N+1)+30ms；s2_manual_tick /
+    five_min_s2_scan / minute_and_bars 的 p50 全是 300s，fusion_scan /
+    scheduler_resync / v5x_scan 全是 1800s。根因是 APScheduler 线程池「先 submit
+    后派发 SUBMITTED」+ 旧 FIFO 配对错位一轮。
+
+    判据（看「此刻的行为」，不靠 24h 历史凑数）：每作业最近 3 条已收尾流水里，
+    若 ``duration_s ≥ 60`` 且 ``finished_at`` 落在**下一轮** ``started_at`` 的 ±2s 内
+    （即 duration 恰好等于相邻开始间隔）→ 判定配对错位。真实执行不会「刚好在下一轮
+    开跑的那一刻结束」。另：running 超 45 分钟即视为收尾丢失（早于 2h reaper 暴露）。
+    """
+    bad: list[str] = []
+    try:
+        rows = c.rows("""
+            WITH r AS (
+                SELECT task_id, started_at, finished_at, duration_s,
+                       lead(started_at) OVER (
+                           PARTITION BY task_id ORDER BY started_at) AS next_start,
+                       row_number() OVER (
+                           PARTITION BY task_id ORDER BY started_at DESC) AS rn
+                FROM ops.scheduled_task_run
+                WHERE started_at > now() - interval '6 hours'
+                  AND status = 'success' AND duration_s IS NOT NULL
+                  AND finished_at IS NOT NULL
+            )
+            SELECT task_id, round(duration_s::numeric, 1),
+                   round(extract(epoch from (finished_at - next_start))::numeric, 2)
+            FROM r
+            WHERE rn <= 3 AND next_start IS NOT NULL AND duration_s >= 60
+              AND abs(extract(epoch from (finished_at - next_start))) <= 2
+            ORDER BY task_id
+        """)
+    except Exception as exc:  # noqa: BLE001
+        return False, "运行流水时长与调度间隔不混淆", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+    shifted = [f"{t}(dur={d}s, finished≈next_start {gap:+.2f}s)" for t, d, gap in rows]
+    if shifted:
+        bad.append("时长恰好等于相邻开始间隔（SUBMITTED/EXECUTED 配对错位）："
+                   + ", ".join(shifted[:6]))
+    stale: list = []
+    try:
+        stale = c.rows("""
+            SELECT task_id, round(extract(epoch from now() - started_at) / 60)::int
+            FROM ops.scheduled_task_run
+            WHERE status = 'running' AND started_at < now() - interval '45 minutes'
+            ORDER BY started_at LIMIT 6
+        """)
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"running 超时核查失败 {type(exc).__name__}")
+    if stale:
+        bad.append("running 超 45 分钟未收尾："
+                   + ", ".join(f"{t}({m}min)" for t, m in stale))
+    return (not bad), "运行流水时长不混淆且无超45分钟running", (
+        f"错位task={len(shifted)} 超时running={len(stale)}"), (
+        "" if not bad else "；".join(bad))
+
+
+def _c_s2_manual_tunnel_single(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261214-14：S2 回执只允许一个固定域名入口，遗留 quick tunnel 不得复活。
+
+    实测（2026-12-14）：旧容器 qhyc-manual-tunnel（12-06 创建，unless-stopped）
+    仍在公网服务 https://much-paradise-syntax-garbage.trycloudflare.com，
+    / 与 /health 均 200（受保护接口 403）。固定域名 qh6688.ccwu.cc 本身正常。
+    固定域名之外多一个未纳入守卫的公网入口，重启会自动复活 → 攻击面 + 排障混淆。
+
+    三条判据：① setting.public_base_url 是固定域名且不含 trycloudflare；
+    ② 仓库代码不得把 trycloudflare 当默认/兜底地址；③ 外部探测旧 quick URL
+    必须不可达或非 200（可达 200 即视为遗留入口复活，block）。
+    """
+    bad: list[str] = []
+    base = None
+    try:
+        base = c.scalar("SELECT public_base_url FROM manual_trading.setting LIMIT 1")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"读取 public_base_url 失败 {type(exc).__name__}")
+    base = (base or "").strip()
+    if not base.startswith("https://"):
+        bad.append(f"public_base_url 非 https 固定域名：{base!r}")
+    if "trycloudflare.com" in base:
+        bad.append("public_base_url 指向临时 quick tunnel（重启即失效）")
+    try:
+        import subprocess as _sp
+
+        src = _sp.run(
+            ["grep", "-rlE",
+             r"https?://[A-Za-z0-9._-]*trycloudflare\.com",
+             "/app/app", "/app/scripts",
+             "--exclude-dir=__pycache__", "--exclude-dir=.git"],
+            capture_output=True, text=True, timeout=20,
+        ).stdout.strip().splitlines()
+        # 允许出现在本守卫自身（负向探测串）；注释里提到 trycloudflare 不算违规，
+        # 只有真实 URL 字面量才算「还在用临时隧道」。
+        offenders = [p for p in src if "guard_invariants.py" not in p]
+        if offenders:
+            bad.append("仓库仍引用 trycloudflare：" + ", ".join(offenders[:4]))
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"静态 trycloudflare 扫描失败 {type(exc).__name__}")
+
+    probe = "https://much-paradise-syntax-garbage.trycloudflare.com/health"
+    code = None
+    try:
+        import urllib.request
+
+        req = urllib.request.Request(
+            probe, headers={"User-Agent": "Mozilla/5.0 (compatible; qhyc-guard)"})
+        with urllib.request.urlopen(req, timeout=6) as resp:  # noqa: S310
+            code = int(getattr(resp, "status", 200))
+    except Exception as exc:  # noqa: BLE001 —— 不可达即预期（已下线）
+        code = type(exc).__name__
+    if code == 200:
+        bad.append(f"遗留 quick tunnel 仍可达 200（{probe}）——公网入口复活")
+    return (not bad), "S2回执仅固定域名入口且遗留quick tunnel不可达", (
+        f"base={base[:48]} legacy_probe={code}"), (
+        "" if not bad else "；".join(bad))
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -13159,6 +13376,18 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261214-10：方案①正名后必须钉住「bar 起点起算 / 用户窗口=配置-5min」。
     ("S2-MANUAL-VALIDITY-CALIBER", "S2有效期口径bar起点起算且盘前文案不误导", "block",
      _c_s2_manual_validity_caliber),
+    # CL-20261214-11：跨年日历覆盖。futures_rule 对未来日期恒无表（No tables found），
+    # 旧三分判定对任何未来日期都退化为「周一~周五」→ 2027-01-01 元旦被判交易日。
+    # 锁三件事：覆盖 horizon ≥30 天、节假与交易日不重叠、11 个 2027 锚点真跑正确。
+    ("CALENDAR-COVERAGE-HORIZON", "交易日历确认边界≥30天且2027节假日判定正确", "block",
+     _c_calendar_coverage_horizon),
+    # CL-20261214-12：运行流水配对错位。实测 0.9s 的作业全记 300.0s（=调度间隔），
+    # 台账因此无法判断卡死、真实失败会被下一轮 success 掩盖。block 级钉死。
+    ("OPS-TASK-RUN-DURATION-SANITY", "运行流水时长不混淆且无超45分钟running", "block",
+     _c_task_run_duration_sanity),
+    # CL-20261214-14：固定域名之外不得再有遗留 quick tunnel 公网入口（unless-stopped 会复活）。
+    ("S2-MANUAL-TUNNEL-SINGLE", "S2回执仅固定域名入口且遗留quick tunnel不可达", "warn",
+     _c_s2_manual_tunnel_single),
     # CL-20261109-21：从「三个周度作业 != 6」扩展到全部带星期位的 apscheduler
     # 作业真实触发星期比对；`1-5` 这类范围错位此前完全没被覆盖，直接让 inventory
     # 每个周一停跑。升级 block：这类错误必然静默断供，不能只当告警。

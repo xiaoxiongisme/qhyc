@@ -213,12 +213,31 @@ def main():
     # ~24 次/天）。次日窗口 end=today+3 前移后自然恢复同步。
     cur.execute("SELECT max(trade_date) FROM l3_ref.trade_date_calendar")
     _cal_max = cur.fetchone()[0]
-    if _cal_max is not None and _cal_max >= end:
-        print(f"[seed] 交易日历已覆盖到 {_cal_max}（≥ 请求终点 {end}），"
-              f"跳过 sina 同步（CL-20261208-12）", flush=True)
+    # CL-20261214-11：2027 起日历由年度节假日派生（source=gov_holiday_2027），
+    # `max(trade_date)` 会长期停在 2027-12-31。若仍用「cal_max ≥ end 就跳过」，
+    # sina 源将**永不**再同步（2026 修正、新年度发布都拿不到）。改为「每天最多一次」
+    # 的日期戳判据：只有今天已经同步过才跳过。
+    try:
+        cur.execute(
+            "SELECT value FROM cfg_calendar_seed_meta WHERE key='sina_synced_on'")
+        _row = cur.fetchone()
+        _sina_synced_on = (str(_row[0])[:10] if _row and _row[0] else None)
+    except Exception:  # noqa: BLE001 —— 迁移 110 未应用时退化为每次都同步
+        c.rollback()
+        _sina_synced_on = None
+    _today_iso = date.today().isoformat()
+    if (_cal_max is not None and _cal_max >= end
+            and _sina_synced_on == _today_iso):
+        print(f"[seed] 交易日历已覆盖到 {_cal_max}（≥ 请求终点 {end}）"
+              f"且今日({_today_iso})已同步 sina，跳过（CL-20261208-12/CL-20261214-11）",
+              flush=True)
     else:
         try:
             n_cal = upsert_stock_calendar(cur, date(2015, 1, 1))
+            cur.execute(
+                "INSERT INTO cfg_calendar_seed_meta(key, value) VALUES "
+                "('sina_synced_on', %s) ON CONFLICT (key) DO UPDATE SET "
+                "value = EXCLUDED.value, updated_at = now()", (_today_iso,))
             c.commit()
             print(f"[seed] 交易日历 l3_ref.trade_date_calendar 已同步 {n_cal} 日"
                   f"（sina 源，CL-20261208-09）", flush=True)
