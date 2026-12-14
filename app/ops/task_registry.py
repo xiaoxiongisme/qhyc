@@ -735,12 +735,21 @@ def install_run_recorder(sched: Any) -> bool:
             if srt is not None:
                 payload["scheduled_run_time"] = _iso(srt)
             payload["event_first"] = True
+            started = _as_utc(srt) if srt is not None else None
+            dur = None
+            if started is not None:
+                try:
+                    ref = started if started.tzinfo else started.replace(
+                        tzinfo=timezone.utc)
+                    dur = max(0.0, (datetime.now(timezone.utc) - ref).total_seconds())
+                except Exception:  # noqa: BLE001
+                    dur = 0.0
             record_run(
                 job_id,
                 status,
                 trigger="auto",
-                started_at=_as_utc(srt) if srt is not None else None,
-                duration_s=0.0,
+                started_at=started,
+                duration_s=dur,
                 message=message,
                 payload=payload,
             )
