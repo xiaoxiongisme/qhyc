@@ -1824,6 +1824,54 @@ def _c_s2_boundary_bar_window(c: Ctx) -> tuple[bool, str, str, str]:
         else "3末根放行/午休与超时效拒绝/三道门接线完整")
 
 
+def _c_s2_placed_no_deadlock(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261214-08：PLACED 回执状态不得永久占用唯一额度（死锁）。
+
+    实证（第六轮盲区深扫）：用户回执 PLACED 后 reply() 清空 reply_token_hash，
+    _proxy_position 对 PLACED 不建 position，expire_stale 不清理 PLACED，
+    _has_active 把 PLACED 算在场 → 整轮跳过全部 38 品种且无告警。
+    修复为 A+B：PLACED 按 reply_at 独立超时强制释放 + 保留 token 支持二次回执撤单。
+    """
+    label = "S2 PLACED回执无死锁（超时释放+二次回执接线）"
+    checks: dict[str, bool] = {}
+    try:
+        # 数据断言：不存在「已超时但仍是 PLACED」的信号（死锁的直接证据）
+        stuck = int(c.scalar("""
+            SELECT count(*) FROM manual_trading.signal
+             WHERE status='PLACED' AND reply_at IS NOT NULL
+               AND reply_at < now() - interval '70 minutes'
+        """) or 0)
+        checks["no_stuck_placed"] = (stuck == 0)
+        # 数据断言：PLACED 信号必须带 token 与有效回执窗口（否则二次回执不可达）
+        no_token = int(c.scalar("""
+            SELECT count(*) FROM manual_trading.signal
+             WHERE status='PLACED' AND reply_token_hash IS NULL
+               AND reply_at >= now() - interval '70 minutes'
+        """) or 0)
+        checks["placed_token_kept"] = (no_token == 0)
+    except Exception:  # noqa: BLE001
+        checks["data"] = False
+    try:
+        src = (_REPO_ROOT / "app" / "strategies" / "five_min" / "manual.py").read_text(
+            encoding="utf-8", errors="replace")
+        ex = src.find("def expire_stale(")
+        ex_seg = src[ex:src.find("\ndef ", ex + 10)] if ex >= 0 else ""
+        rp = src.find("def reply(")
+        rp_seg = src[rp:src.find("\ndef ", rp + 10)] if rp >= 0 else ""
+        checks["hold_const"] = "PLACED_HOLD_MINUTES = 60" in src
+        checks["expire_placed"] = "status='PLACED'" in ex_seg and "reply_at <= :cutoff" in ex_seg
+        checks["expire_event"] = "PLACED_TIMEOUT" in ex_seg
+        checks["reply_where"] = "status IN ('PUSHED','PLACED')" in rp_seg
+        checks["reply_token_keep"] = "reply_expires_at=:e" in rp_seg and "was_placed" in rp_seg
+    except Exception:  # noqa: BLE001
+        checks["src"] = False
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return (not bad), label, obs, (
+        "PLACED死锁防护缺：" + ",".join(bad) if bad
+        else "无超时未清PLACED/token保留/超时释放与二次回执接线完整")
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -13040,6 +13088,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261214-04：末根bar信号静默丢失防回归（运行时行为 + 源码接线）。
     ("S2-BOUNDARY-BAR-WINDOW", "S2时段末根bar信号窗口覆盖（防静默丢失）", "block",
      _c_s2_boundary_bar_window),
+    # CL-20261214-08：PLACED 回执永久死锁防回归（超时释放 + 二次回执接线）。
+    ("S2-PLACED-NO-DEADLOCK", "S2 PLACED回执无死锁（超时释放+二次回执）", "block",
+     _c_s2_placed_no_deadlock),
     # CL-20261109-21：从「三个周度作业 != 6」扩展到全部带星期位的 apscheduler
     # 作业真实触发星期比对；`1-5` 这类范围错位此前完全没被覆盖，直接让 inventory
     # 每个周一停跑。升级 block：这类错误必然静默断供，不能只当告警。

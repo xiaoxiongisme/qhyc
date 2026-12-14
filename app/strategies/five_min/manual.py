@@ -24,6 +24,9 @@ from app.strategies.five_min.indicators import S2_PRESET, S2_SYMBOLS
 
 CST = timezone(timedelta(hours=8))
 REPLIES = {"PLACED", "FILLED", "SKIPPED", "NOT_SEEN"}
+# PLACED（已挂单）状态的额度占用上限：超时后由 expire_stale 强制释放，避免单笔未回执永久阻塞全部品种。
+# 同时用作二次回执窗口（PLACED 后允许在此时限内改为 FILLED/SKIPPED）。
+PLACED_HOLD_MINUTES = 60
 MANUAL_CFG = {**S2_PRESET, "risk_r": 1000.0, "max_open": 1,
               "max_signal_age_bars": 1}
 DAY_SLOTS = ((time(9), time(10, 15)), (time(10, 30), time(11, 30)),
@@ -299,7 +302,19 @@ def expire_stale(session, *, now: datetime | None = None) -> int:
     """), {"n": n}).all()
     for (sid,) in rows:
         _event(session, int(sid), "EXPIRED", {"at": str(n)})
-    return len(rows)
+    # PLACED 独立超时：以 reply_at 为基准，超过 PLACED_HOLD_MINUTES 强制释放额度。
+    # 不改写 reply（用户确实挂过单，保留审计语义），仅清空 token 防止迟到的二次回执。
+    cutoff = n - timedelta(minutes=PLACED_HOLD_MINUTES)
+    placed = session.execute(text("""
+        UPDATE manual_trading.signal
+           SET status='EXPIRED', reply_token_hash=NULL, reply_expires_at=NULL, updated_at=now()
+         WHERE status='PLACED' AND reply_at IS NOT NULL AND reply_at <= :cutoff
+        RETURNING id
+    """), {"cutoff": cutoff}).all()
+    for (sid,) in placed:
+        _event(session, int(sid), "PLACED_TIMEOUT",
+               {"at": str(n), "hold_min": PLACED_HOLD_MINUTES})
+    return len(rows) + len(placed)
 
 
 def render_signal(row: dict[str, Any], *, base_url: str, token: str,
@@ -415,19 +430,42 @@ def _proxy_position(session, row: dict[str, Any], reply: str) -> None:
 
 
 def reply(session, token: str, choice: str, *, now: datetime | None = None) -> str:
-    """一次性capability回执。PLACED/FILLED占额度；SKIPPED/NOT_SEEN释放。"""
+    """capability回执。PLACED/FILLED占额度；SKIPPED/NOT_SEEN释放。
+    PLACED 为非终结态：保留 token 并给 PLACED_HOLD_MINUTES 窗口，允许二次回执改为
+    FILLED/SKIPPED（撤单）；终结态清空 token。超时由 expire_stale 兜底释放额度，
+    防止 PLACED 无出口导致 _has_active 永久阻塞全部品种。"""
     if choice not in REPLIES:
         raise ValueError("回执选项非法")
     n = cst_now(now)
     with serialized(session):
         _setting(session, lock=True)  # 持设置行锁，串行化并发回执
         sig = lookup_reply(session, token, now=n)
-        session.execute(text("""
-            UPDATE manual_trading.signal SET status=:st,reply=:rp,reply_at=:n,
-              reply_token_hash=NULL,updated_at=now() WHERE id=:i AND status='PUSHED'
-        """), {"st": choice, "rp": choice, "n": n, "i": sig["id"]})
+        was_placed = sig["status"] == "PLACED"
+        terminal = choice in ("FILLED", "SKIPPED", "NOT_SEEN")
+        if terminal:
+            # 终结态：清空 token，回执一次性失效
+            session.execute(text("""
+                UPDATE manual_trading.signal SET status=:st,reply=:rp,reply_at=:n,
+                  reply_token_hash=NULL,reply_expires_at=NULL,updated_at=now()
+                 WHERE id=:i AND status IN ('PUSHED','PLACED')
+            """), {"st": choice, "rp": choice, "n": n, "i": sig["id"]})
+        else:
+            # PLACED 非终结：首次（PUSHED→PLACED）刷新 reply_at 并给宽限窗；
+            # 二次（PLACED→PLACED）幂等，不刷新 reply_at 防无限续期。
+            if was_placed:
+                session.execute(text("""
+                    UPDATE manual_trading.signal SET reply=:rp,updated_at=now()
+                     WHERE id=:i AND status='PLACED'
+                """), {"rp": choice, "i": sig["id"]})
+            else:
+                session.execute(text("""
+                    UPDATE manual_trading.signal SET status='PLACED',reply=:rp,reply_at=:n,
+                      reply_expires_at=:e,updated_at=now()
+                     WHERE id=:i AND status='PUSHED'
+                """), {"rp": choice, "n": n,
+                       "e": n + timedelta(minutes=PLACED_HOLD_MINUTES), "i": sig["id"]})
         _proxy_position(session, sig, choice)
-        _event(session, int(sig["id"]), "REPLY", {"reply": choice})
+        _event(session, int(sig["id"]), "REPLY", {"reply": choice, "was_placed": was_placed})
     return choice
 
 
@@ -453,7 +491,7 @@ def reply_page(session, token: str) -> tuple[str, dict[str, Any]]:
 <button name="reply" value="FILLED" form="r">已成交</button>
 <button name="reply" value="SKIPPED" form="r">不执行</button>
 <button name="reply" value="NOT_SEEN" form="r">未看到</button></form>
-<p>回执提交后立即失效，不能重复修改。已成交先按参考限价代理，记录上传后修正。</p>
+<p>「已成交/不执行/未看到」提交后立即失效，不可修改；「已挂单」保留 {PLACED_HOLD_MINUTES} 分钟内可再次回执改为「已成交/不执行」，超时自动失效并释放额度。已成交先按参考限价代理，记录上传后修正。</p>
 </body></html>"""
     return body, row
 
