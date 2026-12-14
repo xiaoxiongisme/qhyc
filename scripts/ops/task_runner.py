@@ -33,6 +33,7 @@ DB 访问走 ``docker exec qhyc-timescaledb psql``（与 ops_monitor.py 同方�
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import subprocess
 import sys
@@ -91,15 +92,44 @@ def _dict_enabled(task_id: str) -> tuple[bool, str]:
     return False, "disabled"
 
 
+def _host_cron_spec(task_id: str) -> str | None:
+    """镜像宿主 crontab 真相：返回本 task_id 对应行的 cron 五字段。
+
+    CL-20261214-15：ops.scheduled_task.schedule 只是元数据，真正触发时刻在宿主
+    crontab。过去两处曾不一致（cron_invariant_guard 只改 DB 未改 crontab），
+    且没有机器断言。这里在每次真实触发时把宿主行读回来写进流水 payload，
+    守卫即可在容器内直接比对「字典声称」与「宿主实际」，不再靠人肉双写记忆。
+    读不到 crontab（手工调用 / 权限不足）返回 None，只降级不阻断任务。
+    """
+    try:
+        out = subprocess.run(["crontab", "-l"], capture_output=True, text=True,
+                             timeout=10).stdout
+    except Exception:  # noqa: BLE001 —— 镜像失败绝不阻断生产任务
+        return None
+    pat = re.compile(r"(?:--task-id[ =]+)" + re.escape(task_id) + r"(?=\s|$)")
+    for line in out.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or not pat.search(s):
+            continue
+        parts = s.split()
+        if len(parts) >= 5:
+            return " ".join(parts[:5])
+    return None
+
+
 def _record_run(task_id: str, status: str, started_at: datetime, duration_s: float,
                 exit_code: int | None, message: str) -> None:
     """写流水。失败只 WARNING——记账不得反过来搞挂任务。"""
     msg = (message or "").replace("'", "''")[:500]
+    payload: dict[str, str] = {}
+    spec = _host_cron_spec(task_id)
+    if spec:
+        payload["host_cron"] = spec
     ok, err = _psql_query(
         "INSERT INTO ops.scheduled_task_run "
-        "(task_id, status, trigger, started_at, finished_at, duration_s, exit_code, message) "
+        "(task_id, status, trigger, started_at, finished_at, duration_s, exit_code, message, payload) "
         "VALUES (:'task_id', :'status', 'auto', :'started_at', now(), :duration_s, "
-        "        :exit_code, :'message')",
+        "        :exit_code, :'message', CAST(:payload AS jsonb))",
         {
             "task_id": task_id,
             "status": status,
@@ -107,6 +137,7 @@ def _record_run(task_id: str, status: str, started_at: datetime, duration_s: flo
             "duration_s": f"{duration_s:.3f}",
             "exit_code": "" if exit_code is None else str(exit_code),
             "message": msg,
+            "payload": json.dumps(payload, ensure_ascii=False),
         },
     )
     if not ok:

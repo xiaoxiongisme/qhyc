@@ -1556,6 +1556,54 @@ def _c_fee_whitelist_unique(c: Ctx) -> tuple[bool, str, str, str]:
         return False, "白名单品种同条件 active 费率唯一", "查询失败", str(e)[:200]
 
 
+def _c_ops_schedule_source_aligned(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261214-15：DB 字典 schedule 必须与宿主 crontab 实际触发行一致。
+
+    ops.scheduled_task.schedule 只是元数据；cron_* 任务的真实触发在宿主 crontab，
+    由 task_runner.py 包装执行。过去改 09:10→09:20 时只改 DB 会误判已修复。
+    task_runner.py 现在把宿主行镜像到流水的 payload.host_cron，守卫直接在容器内
+    比对两处真相；无镜像流水的任务跳过（不误伤从未触发过的低频任务）。
+    """
+    runner = _5m_src("scripts", "ops", "task_runner.py")
+    static_ok = (
+        "def _host_cron_spec(" in runner
+        and 'payload["host_cron"]' in runner
+        and "CAST(:payload AS jsonb)" in runner
+    )
+    try:
+        rows = c.rows("""
+            WITH latest AS (
+                SELECT DISTINCT ON (task_id) task_id,
+                       payload->>'host_cron' AS host_cron, started_at
+                FROM ops.scheduled_task_run
+                WHERE payload ? 'host_cron'
+                ORDER BY task_id, started_at DESC
+            )
+            SELECT d.task_id, d.schedule, l.host_cron, l.started_at
+            FROM ops.scheduled_task d JOIN latest l USING (task_id)
+            WHERE d.enabled AND l.host_cron IS NOT NULL
+              AND regexp_replace(btrim(d.schedule), '\\s+', ' ', 'g')
+                  <> regexp_replace(btrim(l.host_cron), '\\s+', ' ', 'g')
+            ORDER BY d.task_id
+        """)
+    except Exception as exc:  # noqa: BLE001
+        return False, "DB调度与宿主crontab一致", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:180]}"
+    bad = [f"{r[0]}(DB={r[1]!r}, 宿主={r[2]!r})" for r in rows]
+    if not static_ok:
+        bad.append("task_runner.py 未镜像 host_cron（守卫静态断言失败）")
+    if bad:
+        return False, "DB调度与宿主crontab一致", f"不一致 {len(rows)} 项", \
+            "；".join(bad[:8])
+    try:
+        mirrored = int(c.scalar(
+            "SELECT count(DISTINCT task_id) FROM ops.scheduled_task_run "
+            "WHERE payload ? 'host_cron'") or 0)
+    except Exception:  # noqa: BLE001
+        mirrored = -1
+    return True, "DB调度与宿主crontab一致", f"镜像任务={mirrored}, 不一致=0", ""
+
+
 def _c_s2_manual_reply_reachable(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261213-04：S2人工回执域名可达性加固真实接线且当前可达。
 
@@ -13396,6 +13444,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261214-14：固定域名之外不得再有遗留 quick tunnel 公网入口（unless-stopped 会复活）。
     ("S2-MANUAL-TUNNEL-SINGLE", "S2回执仅固定域名入口且遗留quick tunnel不可达", "warn",
      _c_s2_manual_tunnel_single),
+    # CL-20261214-15：DB schedule 是元数据，cron_* 真实触发在宿主 crontab。
+    # task_runner 把宿主行镜像到流水 payload.host_cron，比对两处防「只改 DB 假修复」。
+    ("OPS-SCHEDULE-SOURCE-ALIGNED", "DB调度字典与宿主crontab实际触发行一致", "block",
+     _c_ops_schedule_source_aligned),
     # CL-20261109-21：从「三个周度作业 != 6」扩展到全部带星期位的 apscheduler
     # 作业真实触发星期比对；`1-5` 这类范围错位此前完全没被覆盖，直接让 inventory
     # 每个周一停跑。升级 block：这类错误必然静默断供，不能只当告警。
