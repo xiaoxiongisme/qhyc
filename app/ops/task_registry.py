@@ -262,7 +262,8 @@ def record_start(
                     "INSERT INTO ops.scheduled_task_run "
                     "(task_id, status, trigger, started_at, payload, host) "
                     "VALUES (:task_id, 'running', :trigger, now(), "
-                    "        CAST(:payload AS jsonb), :host) RETURNING id"
+                    "        CAST(:payload AS jsonb), :host) "
+                    "ON CONFLICT DO NOTHING RETURNING id"
                 ),
                 {
                     "task_id": task_id,
@@ -272,6 +273,11 @@ def record_start(
                 },
             ).scalar()
             s.commit()
+        if run_id is None and srt:
+            # 唯一索引兜住并发（SUBMITTED/EXECUTED 两个线程同时到达）
+            logger.info(
+                f"[task_registry] 同一次调度已有流水（唯一索引拦截重复） "
+                f"task={task_id} srt={srt}")
         return int(run_id) if run_id is not None else None
     except Exception as exc:  # noqa: BLE001
         logger.exception(f"[task_registry] record_start 失败 task_id={task_id}: {exc}")
@@ -646,6 +652,23 @@ def _find_open_run(task_id: str, scheduled_run_time: Any = None) -> int | None:
         return None
 
 
+_REC_LOCK = threading.Lock()
+
+
+def _serialized(fn: Any) -> Any:
+    """把运行流水事件回调串行化（CL-20261214-12 补）。
+
+    SUBMITTED（调度线程）与 EXECUTED/ERROR（worker 线程）可能同一瞬间到达：
+    「先查后插」在并发下不是原子的。实测 2026-12-14 22:50 five_min_exit_scan 一次
+    调度留下两行（event_first 0.06s + 300.03s，srt 完全相同）。本锁把三个回调串成
+    单线程，配合 ops_scheduled_task_run_srt_uniq 唯一索引做双层保险。
+    """
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        with _REC_LOCK:
+            return fn(*args, **kwargs)
+    return wrapper
+
+
 def install_run_recorder(sched: Any) -> bool:
     """挂 APScheduler 事件监听：全部作业的成败落 ops.scheduled_task_run。
 
@@ -687,6 +710,7 @@ def install_run_recorder(sched: Any) -> bool:
         k = _srt_key(sched_time)
         return f"{job_id}|{k}" if k else None
 
+    @_serialized
     def _on_submitted(event: Any) -> None:
         job_id = str(getattr(event, "job_id", ""))
         if not job_id:
@@ -705,6 +729,7 @@ def install_run_recorder(sched: Any) -> bool:
             with pending_lock:
                 pending[key] = run_id
 
+    @_serialized
     def _on_done(event: Any, status: str) -> None:
         job_id = str(getattr(event, "job_id", ""))
         srt = getattr(event, "scheduled_run_time", None)
