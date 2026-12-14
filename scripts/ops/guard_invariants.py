@@ -1398,7 +1398,14 @@ def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
     sched = _5m_src("app", "scheduler.py")
     jobs = _5m_src("app", "scheduler_jobs.py")
     checks = {
-        "scan_real": "scan_once(session, S2_SYMBOLS" in src and "cfg=MANUAL_CFG" in src,
+        # CL-20261214-04：末根bar宽限窗内 scan_cfg 由 MANUAL_CFG 派生（仅放宽
+        # session 上界过 15:00 门）。守卫同时接受原始形态与派生形态，但必须
+        # 钉住「MANUAL_CFG 是源头 + 派生处只放宽 session」，防止扫码被架空。
+        "scan_real": "scan_once(session, S2_SYMBOLS" in src
+                     and ("cfg=MANUAL_CFG" in src
+                          or ("cfg=scan_cfg" in src
+                              and "scan_cfg = MANUAL_CFG if" in src
+                              and '"session": (9, 16)' in src)),
         "create_real": "create_from_intents(session, intents" in src,
         # CL-20261206-13：retries=0 避免锁内重试放大阻塞；失败由下轮扫描在有效期内重试。
         "pushplus_real": "send_pushplus(title, body, retries=0)" in src and "禁止进入通用spool" in src,
