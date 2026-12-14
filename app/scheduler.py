@@ -2042,8 +2042,14 @@ def _five_min_exit_job() -> None:
                     close_action = "CLOSE"
                 else:
                     close_action = "CLOSE_TODAY" if entry_date == now.date() else "CLOSE_YEST"
+                # CL-20261214-09: 费率引擎 fee_per_lot 只认 OPEN/CLOSE_YEST/
+                # CLOSE_TODAY（cost.py:263 白名单）；CZCE 的 CLOSE（无平今指令，
+                # position_manager.py:80 收敛语义）费率按 CLOSE_YEST 档计，
+                # 订单动作本身保持 CLOSE 不变。
+                fee_action = "CLOSE_YEST" if close_action == "CLOSE" else close_action
                 close_fee = float(fee_yuan_per_lot(
-                    sym, close_action, order_price, contract=plan["real_symbol"], on_date=now.date()))
+                    sym, fee_action, order_price,
+                    contract=plan["real_symbol"], on_date=now.date()))
 
                 direction = "SELL" if plan["direction"] == "LONG" else "BUY"
                 exit_prefix = "5M-S2-EXIT:" if plan.get("pool_id") == "5m-s2-sim" else "5M:EXIT:"
