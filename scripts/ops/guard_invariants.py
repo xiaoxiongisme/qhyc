@@ -6716,7 +6716,8 @@ def _c_strategy_primary_push_s2(c: Ctx) -> tuple[bool, str, str, str]:
 
     故判据分三层，全部衡量「此刻」：
       1. 开关层：v5x_live_enabled=off 且 fusion_v34_live_enabled=off；
-         five_min_s2_push_enabled / sim_enabled / near_enabled = on。
+         five_min_s2_push_enabled / sim_enabled = on；near_enabled = off
+         （CL-20261214-02：模拟盘阶段接近预警停推，用户拍板只留开仓/离场回执）。
       2. 字典层：v5x 自动推送任务（v5x_hourly_brief）enabled=f，
          S2 四段任务（brief/eod/scan）enabled=t —— 防「关开关没关字典」。
       3. 接线层：scheduler 源码里 S2 四段 job 注册 + 主开关门控 +
@@ -6736,7 +6737,8 @@ def _c_strategy_primary_push_s2(c: Ctx) -> tuple[bool, str, str, str]:
         sw = {str(r[0]): bool(r[1]) for r in rows}
         want = {"v5x_live_enabled": False, "fusion_v34_live_enabled": False,
                 "five_min_s2_push_enabled": True, "five_min_s2_sim_enabled": True,
-                "five_min_s2_near_enabled": True}
+                # CL-20261214-02：模拟盘接近预警停推（只留开仓/离场回执），期望=off
+                "five_min_s2_near_enabled": False}
         for k, v in want.items():
             if k not in sw:
                 bad.append(f"缺开关 {k}")
