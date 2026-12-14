@@ -10314,11 +10314,12 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     CU888/SC888 停更 14 天照样全绿。这里按策略池逐 symbol 比对，且拒绝
     bar 标签跑到已收完桶之后（在途半截桶）。
 
-    ★ 2026-12-14（CL-20261214-13）：期望桶改 ``LEAST(floor5(minute_bar.max),
-    floor5(now)-5min)``。旧式把 ``max(minute_bar.ts)`` 所在桶当「已收完桶」，但
-    09:10:0x 写的是 09:10 分钟的**在途**分钟行，其所属 5m 桶要到 09:15:00 才收盘
-    → 每个 5 分钟边界后必有 4 分钟结构性假红（实测 2026-12-11 09:10 对 UR888
-    期望 09:10、实际 09:05，同日 22:02 全量 PASS）。
+    ★ 2026-12-14（CL-20261214-13）：期望桶改为「**已收盘且留足合成宽限**的最后一根」。
+    旧式把 ``max(minute_bar.ts)`` 所在桶当「已收完桶」，但 09:10:0x 写的是 09:10 分钟的
+    **在途**分钟行，其所属 5m 桶要到 09:15:00 才收盘 → 每个 5 分钟边界后必有 4 分钟
+    结构性假红（实测 2026-12-11 09:10 对 UR888 期望 09:10、实际 09:05，同日 22:02
+    全量 PASS）。现口径：``exp = min(floor5(minute_bar.max), floor5(now-180s)-5min)``
+    —— 只要求「收盘满 180s 且分钟层已支撑」的桶，跨边界不再必然红，同时保留真落后检测。
     """
     try:
         rows = c.rows("""
@@ -10329,40 +10330,47 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
             k AS (SELECT p.symbol, max(b.bucket) AS bk FROM p
                   LEFT JOIN l1_mkt.bar_5m b ON b.symbol = p.symbol
                       AND b.bucket >= now() - interval '3 days' GROUP BY 1)
-            SELECT p.symbol, m.ts, k.bk,
-                   LEAST(
-                       date_trunc('hour', m.ts)
-                         + floor(extract(minute from m.ts)::int / 5) * interval '5 minutes',
-                       date_trunc('hour', now())
-                         + floor(extract(minute from now())::int / 5) * interval '5 minutes'
-                         - interval '5 minutes') AS exp
+            SELECT p.symbol, m.ts, k.bk
             FROM p JOIN m USING(symbol) JOIN k USING(symbol)
             WHERE m.ts IS NULL OR k.bk IS NULL
-               OR k.bk <> LEAST(
-                       date_trunc('hour', m.ts)
-                         + floor(extract(minute from m.ts)::int / 5) * interval '5 minutes',
-                       date_trunc('hour', now())
-                         + floor(extract(minute from now())::int / 5) * interval '5 minutes'
-                         - interval '5 minutes')
+               OR k.bk <> date_trunc('hour', m.ts)
+                    + floor(extract(minute from m.ts)::int / 5) * interval '5 minutes'
             ORDER BY 1
         """)
     except Exception as exc:  # noqa: BLE001
         return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
             "查询失败", f"{type(exc).__name__}: {str(exc)[:180]}"
+
+    from datetime import datetime as _dtm, timedelta as _td, timezone as _tz
+
+    def _floor5(dt):
+        return dt.replace(minute=(dt.minute // 5) * 5, second=0, microsecond=0)
+
+    try:
+        now = _dtm.now(_tz.utc)
+        # 最后一根「已收盘且过合成宽限」的桶
+        ref = _floor5(now - _td(seconds=180)) - _td(minutes=5)
+    except Exception:  # noqa: BLE001
+        ref = None
     # CL-20261124-02：合成器 DO UPDATE 写在途桶（bar 恰领先已收完桶一个 5m
     # 网格），交易时段属正常中间态：不可出信号，但不算 block 故障。
     # 扫描器已由 require_fresh_safe 跳过这类品种；守卫同样降级，仅对
     # 真落后 / 领先>=2根 / 停更保持 block。
-    from datetime import timedelta as _td
     in_progress = []
     hard_bad = []
     for r in rows:
-        bk, exp = r[2], r[3]
-        if bk is not None and exp is not None \
-                and abs((bk - exp).total_seconds() - 300) < 1:
-            in_progress.append(r)
+        sym, mts, bk = r[0], r[1], r[2]
+        if mts is None or bk is None or ref is None:
+            hard_bad.append((sym, mts, bk, ref))
+            continue
+        m_rows = mts if mts.tzinfo else mts.replace(tzinfo=_tz.utc)
+        exp = min(_floor5(m_rows), ref)
+        if _floor5(bk) == exp:
+            continue
+        if _floor5(bk) == exp + _td(minutes=5):
+            in_progress.append((sym, mts, bk, exp))
         else:
-            hard_bad.append(r)
+            hard_bad.append((sym, mts, bk, exp))
     # CL-20261124-04：不再单独 logger.info —— 本文件无 logger 定义，
     # 盘中 in_progress 非空时会 NameError；在途数量已在下方返回值 observed 中。
     if hard_bad:
@@ -10370,7 +10378,7 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
             f"异常 {len(hard_bad)} 个", bad + " → 5m 策略必须跳过（CL-20261121-04）"
     return True, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
-        f"{len(FIVE_MIN_POOL)}/{len(FIVE_MIN_POOL)} 追平(在途{len(in_progress)})", ""
+        f"{len(FIVE_MIN_POOL)}/{len(FIVE_MIN_POOL)} 追平(在途{len(in_progress)}, 基准桶={ref:%H:%M})", ""
 
 
 def _c_5m_bar_grid(c: Ctx) -> tuple[bool, str, str, str]:
