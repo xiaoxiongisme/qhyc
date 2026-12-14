@@ -1637,6 +1637,10 @@ def _c_s2_manual_fixed_domain(c: Ctx) -> tuple[bool, str, str, str]:
         # C. 保留 /health 探测
         "health_probe": "curl -sS -o /dev/null -w '%{http_code}'" in sync
                         and '"${url}/health"' in sync,
+        # D. CL-20261214-07: 探测须有瞬态容错（连续失败才告警），防误报回归。
+        #    实证: 单次 502/000（API 重启/网络抖动）曾误报域名不可达。
+        "transient_retry": "PROBE_MAX=" in sync and "for ((i=1; i<=PROBE_MAX" in sync
+                           and "after ${PROBE_MAX} tries" in sync,
     }
     base = ""
     enabled = False

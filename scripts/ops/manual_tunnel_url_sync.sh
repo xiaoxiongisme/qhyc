@@ -22,9 +22,25 @@ fi
 
 # CL-20261213-04/06: 探测当前回执域名真实可达（/health 返回 200）。
 # 不可达不写库（固定域名由人工在 CF 后台维护，脚本无权也无需改写），仅告警。
-code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "${url}/health" 2>/dev/null || echo 000)"
+# CL-20261214-07: 单次探测零容忍会把正常运维瞬态误判为域名故障——
+#   实证 2026-12-14 18:09 http=000(curl超时)、20:53 http=502(与 qhyc-api 重启
+#   12:53:02Z 重合)，而当前域名 10 连探全 200、隧道与 CF 路由均正常，属误报。
+#   改为有限重试：连续 PROBE_MAX 次均不可达才告警；任一成功即视为可达（fail-open
+#   仅限瞬态恢复，持久故障仍会在重试耗尽后告警）。
+PROBE_MAX="${QHYC_HEALTH_RETRIES:-3}"
+PROBE_GAP="${QHYC_HEALTH_GAP_SEC:-2}"
+code="000"
+for ((i=1; i<=PROBE_MAX; i++)); do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 8 "${url}/health" 2>/dev/null || echo 000)"
+    if [[ "$code" == "200" ]]; then
+        break
+    fi
+    if (( i < PROBE_MAX )); then
+        sleep "$PROBE_GAP"
+    fi
+done
 if [[ "$code" != "200" ]]; then
-    echo "$LOG_PREFIX: reply url not reachable (http=$code): $url" >&2
+    echo "$LOG_PREFIX: reply url not reachable after ${PROBE_MAX} tries (last http=$code): $url" >&2
     # CL-20261213-04: 域名不可达告警。告警失败不影响主流程（|| true）。
     api="${QHYC_API_CONTAINER:-qhyc-api}"
     docker exec -w /app -e PYTHONPATH=/app "$api" python -c "
