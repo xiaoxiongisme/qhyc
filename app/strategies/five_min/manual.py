@@ -112,6 +112,10 @@ def signal_window(bar_ts: datetime, now: datetime, validity_minutes: int = 10) -
     CL-20261214-04：时段归属改由 bar 决定（active_session(b)），不再要求
     「扫描当下」仍在时段内——否则时段末根bar（10:10/11:25/14:55）在收盘
     时刻扫描时会被静默拒绝。时效与时效上限仍按 now 判定，不放宽。
+
+    CL-20261214-10 口径正名：validity_minutes 是「从 bar 起点起算的信号总有效期」，
+    不是用户看到信号后的可回执时长。信号在 bar 收盘（bar+5min）才落库，
+    用户实际回执窗口 = validity_minutes - 5 分钟；expires_at 恒为 bar+validity。
     """
     b, n = cst_now(bar_ts), cst_now(now)
     if b != floor_5m(b) or not active_session(b):
@@ -258,6 +262,8 @@ def create_from_intents(session, intents: list[dict[str, Any]], *, now: datetime
                 _event(session, None, "SIZE_BLOCKED", {"symbol": sym, **sized})
                 continue
             key = f"MANUAL-S2:{sym}:{bar.isoformat()}"
+            # CL-20261214-10：有效期从 bar 起点起算（非用户回执窗口）；本轮
+            # 在 bar+5min 收盘落库，故用户实际回执窗口 = validity_minutes - 5 分钟。
             expires = bar + timedelta(minutes=int(cfg["validity_minutes"]))
             ep = dict(it["exit_plan"])
             plan = {"exit_mode": "evx", "direction": "LONG" if side > 0 else "SHORT",
@@ -725,7 +731,7 @@ def _render_plan(rows: list[dict[str, Any]], now: datetime) -> tuple[str, str]:
     if not rows:
         lines.append("今日无方向候选。不交易也是一种仓位。")
     lines += ["", "正式信号须盘中完整5m收盘上穿EMA21且hist/ATR>0.10；下一根开盘代理人工成交。",
-              "有效期10分钟；午休、10:15小节休市、15:00收盘后不跨时段执行。",
+              "信号自bar起点起10分钟有效（用户回执窗口约5分钟）；午休、10:15小节休市、15:00收盘后不跨时段执行。",
               "> 初损1.75ATR，1ATR保本，2ATR吊灯，240根TIME。跳空可能超过1000元计划风险。"]
     return title, "\n".join(lines)
 

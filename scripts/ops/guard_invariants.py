@@ -1872,6 +1872,71 @@ def _c_s2_placed_no_deadlock(c: Ctx) -> tuple[bool, str, str, str]:
         else "无超时未清PLACED/token保留/超时释放与二次回执接线完整")
 
 
+def _c_s2_manual_validity_caliber(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261214-10：validity_minutes 必须钉住「bar 起点起算」语义。
+
+    第七轮盲区深扫实测：5 条历史信号全部 bar_ts+10min 过期、bar_ts+5min
+    落库，用户实际回执窗口只有 5 分钟。系统行为正确，但配置名/文档会误导。
+    方案①保持行为不变，仅补 DB 字段注释、代码注释/文案与机器守卫：
+      · expires_at - bar_ts = validity_minutes × 1min（不是 now + validity）
+      · created_at - bar_ts ≈ 5min（整桶收盘落库）
+    任何一侧漂移都必须 block，防止「正名」被后续改回歧义口径。
+    """
+    label = "S2人工信号有效期口径（bar起点起算，用户窗口=配置-5min）"
+    checks: dict[str, bool] = {}
+    obs_sig = "无信号(静态已钉)"
+    try:
+        comment = str(c.scalar("""
+            SELECT coalesce(col_description(
+                'manual_trading.setting'::regclass,
+                (SELECT attnum FROM pg_attribute
+                  WHERE attrelid='manual_trading.setting'::regclass
+                    AND attname='validity_minutes')), '')
+        """) or "")
+        checks["db_comment_bar_origin"] = "bar起点起算" in comment
+        checks["db_comment_user_window"] = "用户实际回执窗口" in comment
+    except Exception:  # noqa: BLE001
+        checks["db"] = False
+    try:
+        rows = c.rows("""
+            SELECT s.bar_ts, s.created_at, s.expires_at, t.validity_minutes
+              FROM manual_trading.signal s
+              CROSS JOIN manual_trading.setting t
+             WHERE t.id = true
+             ORDER BY s.created_at DESC
+             LIMIT 1
+        """)
+        if rows:
+            bar, created, expires, vm = rows[0]
+            exp_min = (expires - bar).total_seconds() / 60.0
+            lag_sec = (created - bar).total_seconds()
+            checks["exp_bar_origin"] = abs(exp_min - float(vm)) < 0.01
+            checks["create_bar_close"] = 299 <= lag_sec <= 310
+            obs_sig = f"v={vm},exp-bar={exp_min:.2f}m,create-bar={lag_sec:.2f}s"
+    except Exception:  # noqa: BLE001
+        checks["runtime"] = False
+        obs_sig = "query-error"
+    try:
+        src = (_REPO_ROOT / "app" / "strategies" / "five_min" / "manual.py").read_text(
+            encoding="utf-8", errors="replace")
+        sw = src.find("def signal_window(")
+        sw_seg = src[sw:src.find("\ndef ", sw + 10)] if sw >= 0 else ""
+        checks["src_bar_origin"] = (
+            "从 bar 起点起算" in src and "用户实际回执窗口 = validity_minutes - 5 分钟" in src)
+        checks["src_expires"] = (
+            'expires = bar + timedelta(minutes=int(cfg["validity_minutes"]))' in src)
+        checks["src_window"] = "n < b + timedelta(minutes=validity_minutes)" in sw_seg
+        checks["src_plan_text"] = (
+            "信号自bar起点起10分钟有效（用户回执窗口约5分钟）" in src)
+    except Exception:  # noqa: BLE001
+        checks["src"] = False
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()) + f"|{obs_sig}"
+    return (not bad), label, obs, (
+        "有效期口径缺：" + ",".join(bad) if bad
+        else "字段注释/代码文案/bar起算过期/收盘落库四项口径一致")
+
+
 def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-13：任务字典必须如实描述真实运行态。
 
@@ -13091,6 +13156,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261214-08：PLACED 回执永久死锁防回归（超时释放 + 二次回执接线）。
     ("S2-PLACED-NO-DEADLOCK", "S2 PLACED回执无死锁（超时释放+二次回执）", "block",
      _c_s2_placed_no_deadlock),
+    # CL-20261214-10：方案①正名后必须钉住「bar 起点起算 / 用户窗口=配置-5min」。
+    ("S2-MANUAL-VALIDITY-CALIBER", "S2有效期口径bar起点起算且盘前文案不误导", "block",
+     _c_s2_manual_validity_caliber),
     # CL-20261109-21：从「三个周度作业 != 6」扩展到全部带星期位的 apscheduler
     # 作业真实触发星期比对；`1-5` 这类范围错位此前完全没被覆盖，直接让 inventory
     # 每个周一停跑。升级 block：这类错误必然静默断供，不能只当告警。
