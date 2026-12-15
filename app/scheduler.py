@@ -1678,6 +1678,24 @@ def _five_min_scan_job() -> None:
     if not is_hourly_collection_allowed(now):
         logger.info(f"[scheduler] 5m sim scan {now:%m-%d %H:%M} 非交易时段，跳过")
         return
+    # CL-20261215-11：白盘作业当前开关=off，但与其他 5m 入口保持同一闭合桶时序，
+    # 防止日后重新启用时绕过水位等待、重演整池读旧桶/在途桶的故障。
+    from app.data.bar5m_gate import floor_5m, wait_closed_bucket_ready
+    from app.ingest.trading_window import is_bucket_close_boundary
+    if not is_bucket_close_boundary(now):
+        logger.debug(f"[scheduler] 5m sim scan {now:%m-%d %H:%M} 非 5m 闭合桶时点，跳过")
+        return
+    target_bucket = floor_5m(now)
+    wait_state, covered = wait_closed_bucket_ready(target_bucket, timeout_sec=75.0)
+    if wait_state == "round_done":
+        logger.info(
+            f"[scheduler] 5m sim scan {target_bucket:%m-%d %H:%M} 本轮无新闭合桶"
+            f"（水位 {covered}，数据源缺分钟）→ 跳过本轮")
+        return
+    if wait_state != "ready":
+        raise RuntimeError(
+            f"[fail-loud] 5m sim scan 等待闭合桶 {target_bucket:%m-%d %H:%M} 水位就绪超时"
+            f"（covered={covered}）")
 
     n_ready = n_ordered = n_blocked = 0
     try:
@@ -4408,20 +4426,38 @@ def _minute_and_bars_job() -> None:
                 mc = MinuteCollector(s)
                 m_stats: list[dict] = []
                 attempts = 0
+                known_latest: dict[str, datetime] = {}
+                pending_syms: list[str] | None = None
                 while True:
                     attempts += 1
-                    m_stats = mc.collect_all(workers=6)
+                    m_stats = mc.collect_all(workers=6, symbols=pending_syms)
+                    # CL-20261215-11：全局 max_ts 只证明「至少一个品种到了目标分钟」，
+                    # 单品种源延迟/空返回会被其它品种掩盖 → 闭合桶缺最后一分钟。改为
+                    # 逐品种校验：本轮活跃（15 分钟内仍有分钟）且未到目标分钟的品种
+                    # 2s 后定向重抓（最多 3 轮）；已收盘品种不拖累重试。
+                    for _sym, _ts in (mc.collected_symbol_latest() or {}).items():
+                        if _ts is not None and (
+                                known_latest.get(_sym) is None or _ts > known_latest[_sym]):
+                            known_latest[_sym] = _ts
+                    active_floor = target_min - timedelta(minutes=15)
+                    active_syms = [k for k, v in known_latest.items()
+                                   if v is not None and v >= active_floor]
+                    lagging = sorted(k for k in active_syms
+                                     if known_latest[k] < target_min)
                     got = mc.collected_max_ts()
-                    if got is not None and got >= target_min:
+                    if got is not None and got >= target_min and not lagging:
                         break
                     if attempts >= 3:
                         logger.warning(
                             f"[scheduler] minute_and_bars 目标分钟 {target_min:%m-%d %H:%M} "
-                            f"未在源到达（max_ts={got}，已重试 {attempts} 次）→ 按现有数据合成")
+                            f"未在源到达（max_ts={got}，滞后品种 {len(lagging)}/{len(active_syms)}："
+                            f"{lagging[:6]}，已重试 {attempts} 次）→ 按现有数据合成")
                         break
                     logger.info(
                         f"[scheduler] minute_and_bars 等待目标分钟 {target_min:%H:%M} "
-                        f"（当前 max_ts={got}，第 {attempts} 次采集）")
+                        f"（当前 max_ts={got}，滞后品种 {len(lagging)}/{len(active_syms)}，"
+                        f"第 {attempts} 次采集）")
+                    pending_syms = lagging or None
                     time.sleep(2.0)
                 m_ok = sum(1 for r in m_stats if "error" not in r)
                 # 2026-10-09 起改用健壮的块化 procedure 兜底 L1 聚合：

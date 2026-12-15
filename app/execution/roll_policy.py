@@ -61,12 +61,21 @@ def _resolve_underlying(session, product, trade_date):
     return row.underlying, row.exchange, bool(row.change_flag), row.main_symbol
 
 
+def _resolve_inferred_with_date(session, product, trade_date):
+    """返回 (inferred_symbol, trade_date)（≤ trade_date 最近一条）。"""
+    row = session.execute(text(
+        "SELECT inferred_symbol, trade_date FROM dim_main_contract_inferred "
+        "WHERE variety_code=:p AND trade_date <= :d ORDER BY trade_date DESC LIMIT 1"),
+        {"p": product, "d": trade_date}).first()
+    if row is None:
+        return None, None
+    return row[0], row[1]
+
+
 def _resolve_inferred(session, product, trade_date):
     """丙/丁真源：888 当日实际所跟合约（价格匹配反推）。回退到 ≤trade_date 最近一条。"""
-    return session.execute(text(
-        "SELECT inferred_symbol FROM dim_main_contract_inferred "
-        "WHERE variety_code=:p AND trade_date <= :d ORDER BY trade_date DESC LIMIT 1"),
-        {"p": product, "d": trade_date}).scalar()
+    sym, _d = _resolve_inferred_with_date(session, product, trade_date)
+    return sym
 
 
 def _follow_rule(session, product):
@@ -129,7 +138,34 @@ def select_real_contract(session: Session, symbol: str, trade_date: date):
             f"[caliber G1] {product} continuous_follow_rule 未标注（NULL），"
             f"执行层必须显式报错（fail-loud）；临时回退 underlying 仅避免崩溃，须补齐标注")
 
-    inferred = _resolve_inferred(session, product, trade_date)
+    inferred, inferred_date = _resolve_inferred_with_date(session, product, trade_date)
+    # CL-20261215-11：反推表对个别已扩容白名单品种（AO/AP/PK）停更数月，
+    # _resolve_inferred 的 `<= trade_date` 静默回退会把真实合约反解到旧月/已交割
+    # 合约（PK2611 直接被交割护栏阻断，AO/AP 错落到非主力合约且热抓取不覆盖）。
+    # 仅当「在近期实盘日期（今日±2天）且反推行距 trade_date >15 天」时，改用与热
+    # 合约抓取同源的 resolve_hot_contracts（活跃合约最新持仓量最大者），历史回测
+    # 日期保持原语义不变。
+    if inferred is not None and inferred_date is not None:
+        stale_days = (trade_date - inferred_date).days
+        if stale_days > 15 and abs((date.today() - trade_date).days) <= 2:
+            try:
+                from app.ingest.contract_hot import resolve_hot_contracts
+                cts, _diag = resolve_hot_contracts(
+                    session, on_date=trade_date, varieties=(product,))
+            except Exception as exc:  # noqa: BLE001 —— 解析失败回退旧链路，须留痕
+                logger.warning(
+                    f"[caliber] {symbol} 反推陈旧 {inferred}@{inferred_date}，"
+                    f"活跃合约解析失败（{type(exc).__name__}: {exc}），回退旧口径")
+                cts = []
+            pick = next((c for c in cts
+                         if str(c.get("variety_code") or "").upper() == product
+                         and str(c.get("symbol") or "").strip()), None)
+            if pick is not None:
+                logger.warning(
+                    f"[caliber] {symbol}@{trade_date} 反推 {inferred}@{inferred_date} "
+                    f"陈旧 {stale_days} 天 → 按活跃合约最新持仓量改用 {pick['symbol']}")
+                ex = pick.get("exchange") or _product_exchange(session, product)
+                return str(pick["symbol"]).strip().upper(), ex, False, f"{product}888"
     underlying, exchange, change_flag, main_symbol = _resolve_underlying(session, product, trade_date)
 
     if inferred is not None:

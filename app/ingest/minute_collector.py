@@ -117,6 +117,9 @@ class MinuteCollector:
             "n_skipped_cross_src": 0, "max_lookback_bars": 0,
             "min_ts": None, "max_ts": None, "guard_failed": False,
         }
+        # CL-20261215-11：逐品种最新分钟（本轮实际抓取到的最大 ts），用于判定
+        # 「所有仍在交易的品种」是否都拿到了闭合桶最后一分钟，而不是只看全局 max。
+        self._symbol_latest: dict[str, datetime] = {}
 
     def close(self) -> None:
         """释放资源（C9 后无外部连接需关闭，保留接口以兼容调用方）。"""
@@ -129,6 +132,10 @@ class MinuteCollector:
         已从源到达」——未到达则短重试，避免把 4/5 分钟的残桶当闭合桶合成。
         """
         return self._guard.get("max_ts")
+
+    def collected_symbol_latest(self) -> dict:
+        """本轮逐品种最新分钟 ts（CL-20261215-11；供全活跃品种到达校验）。"""
+        return dict(self._symbol_latest)
 
     # ---------- 公开 API ----------
     def collect_symbol(
@@ -162,6 +169,7 @@ class MinuteCollector:
         （实测 14:07:00→14:07:37），并发 6 路约 7 秒。抓取是纯 HTTP（akshare 新浪
         接口），落库才需要单线程：``Session`` 非线程安全，并发 upsert 还会互相等锁。
         """
+        self._symbol_latest = {}
         specs = get_settings().main_contracts
         if only_products:
             specs = [s for s in specs if s.product in set(only_products)]
@@ -364,6 +372,11 @@ class MinuteCollector:
         g["max_lookback_bars"] = max(int(g["max_lookback_bars"]), bars_span(rows))
         ts_all = [r["ts"] for r in rows]
         lo, hi = min(ts_all), max(ts_all)
+        sym = str(rows[0].get("symbol") or "") if rows else ""
+        if sym:
+            prev = self._symbol_latest.get(sym)
+            if prev is None or hi > prev:
+                self._symbol_latest[sym] = hi
         if g["min_ts"] is None or lo < g["min_ts"]:
             g["min_ts"] = lo
         if g["max_ts"] is None or hi > g["max_ts"]:
