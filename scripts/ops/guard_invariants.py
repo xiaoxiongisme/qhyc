@@ -10457,10 +10457,19 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
             "合成水位缺失", "ops.bar_synth_watermark 无 l1_bar_synth 行 → 合成作业异常"
     w_rows = _aware(water)
-    if now - w_rows > _td(minutes=45):
+    # 合成水位停滞只在**交易时段**判定：午间休市（11:30-13:30）与非交易时段
+    # 本来就不产 bar，水位不前进是正常的（2026-12-15 12:46 实测误判「停滞 73 分钟」）。
+    # 交易时段内合成作业每 30 分钟一轮（:07/:37），故容忍 2.5 轮＝75 分钟。
+    try:
+        _SH = _tz(_td(hours=8))
+        from app.ingest.trading_window import is_hourly_collection_allowed
+        _in_session = bool(is_hourly_collection_allowed(now.astimezone(_SH)))
+    except Exception:  # noqa: BLE001
+        _in_session = False
+    if _in_session and now - w_rows > _td(minutes=75):
         return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
             f"合成水位停滞 {(now - w_rows).total_seconds() / 60:.0f} 分钟", \
-            f"covered_until={w_rows:%Y-%m-%d %H:%M} 落后 >45min → 合成作业(minute_and_bars)异常"
+            f"covered_until={w_rows:%Y-%m-%d %H:%M} 落后 >75min → 合成作业(minute_and_bars)异常"
     # CL-20261124-02：合成器 DO UPDATE 写在途桶（bar 领先已收完桶）属正常中间态：
     # 不可出信号，但不算 block 故障。扫描器已由 require_fresh_safe 跳过这类品种。
     in_progress = []
