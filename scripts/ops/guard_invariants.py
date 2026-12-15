@@ -2614,19 +2614,28 @@ def _c_mpr_dce_contract_continuity(c: Ctx) -> tuple[bool, str, str, str]:
                 AND (trade_date >= CURRENT_DATE - INTERVAL '10 days'
                      OR trade_date BETWEEN DATE '2026-11-05' AND DATE '2026-11-09')
               GROUP BY 1,2
-            ), lagd AS (
+            ),         lagd AS (
               SELECT trade_date, symbol, sl,
                      lag(sl) OVER (PARTITION BY symbol ORDER BY trade_date) prev_sl,
+                     lag(trade_date) OVER (PARTITION BY symbol ORDER BY trade_date) prev_dt,
                      max(sl) OVER (
                        PARTITION BY symbol ORDER BY trade_date
                        ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING
                      ) AS future_max
               FROM daily
             )
-            SELECT trade_date, symbol, sl, prev_sl, future_max,
+            SELECT trade_date, symbol, sl, prev_sl, prev_dt, future_max,
                    round(sl::numeric / nullif(prev_sl, 0), 3) ratio
             FROM lagd
-            WHERE prev_sl > 10000 AND (sl < prev_sl * 0.3 OR sl > prev_sl * 3.0)
+            -- CL-20261215-03：lag 前后两行必须时间上真正接近。窗口由
+            -- 「近10天」与「11-05~11-09 锚点」拼接而成，两段之间有 28 天
+            -- 缝隙：2026-12-15 起窗口滑过 12-04 后，锚点末日 11-09（EG2702
+            -- sum=78749）被当成 12-07（243672）的"上一交易日" → ratio=3.09
+            -- 假阳性（EG 持仓一个月涨 3 倍是真实行情）。允许 ≤12 天断档
+            -- （覆盖春节 9 天休市），28 天缝隙不再参与对比。
+            WHERE prev_sl > 10000
+              AND (trade_date - prev_dt) <= INTERVAL '12 days'
+              AND (sl < prev_sl * 0.3 OR sl > prev_sl * 3.0)
             ORDER BY 1,2 LIMIT 40
         """)
     except Exception as exc:  # noqa: BLE001
@@ -2634,7 +2643,8 @@ def _c_mpr_dce_contract_continuity(c: Ctx) -> tuple[bool, str, str, str]:
     bad: list[str] = []
     exempt: list[str] = []
     for r in rows:
-        d, sym, sl, prev, future, ratio = r[0], r[1], r[2], r[3], r[4], r[5]
+        d, sym, sl, prev, prev_dt, future, ratio = (
+            r[0], r[1], r[2], r[3], r[4], r[5], r[6])
         if _is_mpr_delivery_exit(sym, d, sl, prev, future):
             exempt.append(f"{d} {sym} long={sl} prev={prev} ratio={ratio}(交割退场豁免)")
         else:
@@ -8833,10 +8843,22 @@ def _c_l2_fresh(c: Ctx) -> tuple[bool, str, str, str]:
           SELECT symbol FROM l3_ref.v_tradable_scope
           WHERE symbol ~ '^[A-Za-z]+888$'
         ),
+        -- CL-20261215-03：L1 基准截到「最近一次 BA 重建作业成功完成时刻」。
+        -- BA 由 back_adjusted_rebuild（每日 02:55/11:55/15:55）从 L1 同轮重建，
+        -- 两次重建之间 L1 盘中继续推进而 BA 原地不动是**设计内滞后**；旧口径拿
+        -- 实时 L1 当基准，日盘 11:15 起 38 品种全部假红。截到重建完成时刻后：
+        -- BA 落后于上次重建点 = 重建真的卡死（保留原判据语义），盘中推进不算。
         l1 AS (
           SELECT b.symbol, max(b.bucket) AS mx
           FROM l1_mkt.bar_60m b JOIN sc ON sc.symbol = b.symbol
           WHERE b.bucket >= now() - interval '14 days'
+            AND b.bucket <= COALESCE(
+                  (SELECT max(coalesce(finished_at, started_at))
+                   FROM ops.scheduled_task_run
+                   WHERE task_id = 'back_adjusted_rebuild'
+                     AND status = 'success'
+                     AND started_at > now() - interval '2 days'),
+                  now())   -- 重建流水缺失时退化为实时口径
             AND b.bucket <= now()   -- CL-20261125-03: 排除未收盘在途桶
           GROUP BY 1
         ),
