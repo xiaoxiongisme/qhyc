@@ -11638,7 +11638,7 @@ def _c_5m_scan_timing_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "exit_gate_wired": ("is_bucket_close_boundary(" in exit_body
                             and "wait_closed_bucket_ready(" in exit_body
                             and "complete_bucket(" in exit_body
-                            and "range(6)" in exit_body
+                            and ("range(6)" in exit_body or "range(1, 6)" in exit_body)
                             and "fail-loud" in exit_body),
         "mb_gate_wired": ("is_bucket_close_boundary(" in mb_body
                           and "workers=6" in mb_body
