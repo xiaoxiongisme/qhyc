@@ -2306,6 +2306,9 @@ SUBPROCESS_SCRIPTS = (
     # CL-20261107-01 S5：月度归档（子目录，路径相对 scripts/）。
     # 缺了不会报错、只会每月静默少一份归档，所以同样纳入启动自检。
     "ops/archive_nontradable.py",
+    # CL-20261215-03：每日 KPI 快照（08:55）。曾因作业内路径漏 ops/ 子目录
+    # 从未自动成功过；纳入启动自检，路径错在启动时即暴露而非到点才报一行。
+    "ops/kpi_daily_snapshot.py",
 )
 
 
@@ -2427,10 +2430,14 @@ def _kpi_daily_snapshot_job() -> None:
     """
     import sys as _sys
 
-    script = _scripts_dir() / "kpi_daily_snapshot.py"
+    # CL-20261215-03：路径必须含 ops/ 子目录。原 `scripts/kpi_daily_snapshot.py`
+    # 从上线起就不存在（脚本实际在 scripts/ops/ 下），作业每天 08:55 走到
+    # is_file()=False 分支 logger.error 后静默 return，无异常 → 流水记 success
+    # 假绿（0.06s），快照一直靠人工手跑，守卫 OPS-KPI-SNAPSHOT-FRESH 反复告警。
+    script = _scripts_dir() / "ops" / "kpi_daily_snapshot.py"
     if not script.is_file():
         logger.error(f"[scheduler][KPI] 找不到快照脚本 {script}")
-        return
+        raise RuntimeError(f"[fail-loud] KPI 快照脚本缺失: {script}")
     cmd = [_sys.executable, str(script), "--apply"]
     logger.info(f"[scheduler] kpi_daily_snapshot start: {' '.join(cmd)}")
     try:
