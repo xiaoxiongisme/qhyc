@@ -1888,6 +1888,82 @@ def _c_db_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
 
+def _c_tsdb_compression_healthy(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261216-07：TimescaleDB 压缩策略健康（作业启动失败可见 + 压缩真推进）。
+
+    实证 2026-12-16：job 1009（bar_30m Compression Policy）在 2026-11-12
+    19:38:24–34 连续 13 次 ``failed to start job``（10 秒内 worker 启动失败，
+    当时 max_worker_processes=8 低于 timescaledb.max_background_workers=16），
+    之后 67 次成功、最近 12-15 19:39 Success；bar_30m 91 chunk 已压 89
+    （剩 2 个为 30 天内新块）；14 个作业当前全部 Success。旧守卫对
+    timescaledb_information.job_errors 零监控、也不校验逾期未压块。
+    判据（此刻判定）：
+      1) 近 7 天 job_errors = 0（历史错误只进观测不阻断）；
+      2) 全部 policy_compression 作业 last_run_status='Success' 且 36h 内成功；
+      3) 超过 compress_after+1 天仍未压缩的 chunk = 0。
+    """
+    label = "TimescaleDB 压缩策略健康（近7天无作业错误/压缩作业成功/无逾期未压块）"
+    try:
+        err_rows = c.rows("""
+            SELECT count(*) FILTER (WHERE finish_time > now() - interval '7 days'),
+                   count(*) AS hist_total,
+                   max(finish_time) AS last_fail
+            FROM timescaledb_information.job_errors
+        """)
+        err7 = int(err_rows[0][0] or 0) if err_rows else 0
+        hist = int(err_rows[0][1] or 0) if err_rows else 0
+        jobs = c.rows("""
+            SELECT j.job_id, j.hypertable_name, s.last_run_status,
+                   s.last_successful_finish,
+                   EXTRACT(EPOCH FROM now() - s.last_successful_finish) / 3600.0
+            FROM timescaledb_information.jobs j
+            LEFT JOIN timescaledb_information.job_stats s ON s.job_id = j.job_id
+            WHERE j.proc_schema = '_timescaledb_functions'
+              AND j.proc_name = 'policy_compression'
+            ORDER BY j.job_id
+        """)
+        stale = c.rows("""
+            SELECT j.job_id, j.hypertable_name, count(*) AS n
+            FROM timescaledb_information.jobs j
+            JOIN timescaledb_information.chunks c
+              ON c.hypertable_schema = j.hypertable_schema
+             AND c.hypertable_name = j.hypertable_name
+            WHERE j.proc_schema = '_timescaledb_functions'
+              AND j.proc_name = 'policy_compression'
+              AND NOT c.is_compressed
+              AND c.range_end < now()
+                    - (j.config->>'compress_after')::interval
+                    - interval '1 day'
+            GROUP BY 1, 2 ORDER BY 1
+        """)
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+
+    bad: list[str] = []
+    if err7 > 0:
+        bad.append(f"近7天 TimescaleDB 作业错误 {err7} 次")
+    if not jobs:
+        bad.append("未找到 policy_compression 作业（压缩策略缺失）")
+    bad_jobs = []
+    for row in jobs:
+        jid = row[0]
+        status = str(row[2] or "")
+        age_h = row[4]
+        if status != "Success":
+            bad_jobs.append(f"job {jid} status={status or 'null'}")
+        elif age_h is None or float(age_h) > 36.0:
+            bad_jobs.append(f"job {jid} 上次成功超36h")
+    if bad_jobs:
+        bad.append("压缩作业异常: " + "; ".join(bad_jobs[:5]))
+    stale_n = sum(int(r[2]) for r in stale)
+    if stale_n > 0:
+        bad.append("逾期未压缩 chunk: " + ", ".join(
+            f"job {r[0]}/{r[1]}×{int(r[2])}" for r in stale[:5]))
+    obs = (f"errors_7d={err7} (hist={hist}), compression_jobs={len(jobs)}, "
+           f"stale_uncompressed={stale_n}")
+    return (not bad), label, obs, "；".join(bad)
+
+
 def _c_v5x_scan_off(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261213-09：v5x_scan 作业必须停用（用户拍板"不跑了"）。
 
@@ -14273,6 +14349,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261216-01：DB 后端被内核 cgroup OOM kill 独立观测（宿主 journalctl 采集）。
     ("OPS-DB-OOM-KILL-WATCH", "近24h无postgres被cgroup OOM kill且采集心跳新鲜", "block",
      _c_db_oom_kill_watch),
+    # CL-20261216-07：TimescaleDB 压缩策略失败可见（job 1009 曾连续 13 次启动失败）
+    # + 逾期未压缩 chunk 必须为 0（防压缩静默停滞）。
+    ("OPS-TSDB-COMPRESSION-HEALTHY", "TimescaleDB压缩策略健康(无近期错误/作业成功/无逾期未压)",
+     "block", _c_tsdb_compression_healthy),
     # CL-20261213-09：明早空仓重启三件套——v5x_scan 停用 + 上报价校验接线 + 幽灵plan清场。
     ("V5X-SCAN-OFF", "v5x_scan 作业字典已禁用", "block", _c_v5x_scan_off),
     # CL-20261216-02：多空策略简报管线已下线（CL-20261215-04），字典必须同步 disabled。

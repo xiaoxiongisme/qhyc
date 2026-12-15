@@ -36,6 +36,12 @@ services:
       # 换来 4 倍内存余量。⚠ 若确有超大排序需求，按查询级 SET LOCAL 而非全局调高。
       - "-cwork_mem=${PG_WORK_MEM:-16MB}"
       - "-cmaintenance_work_mem=256MB"
+      # CL-20261216-07：2026-11-12 19:38 job 1009（bar_30m 压缩策略）10 秒内连 13 次
+      # `failed to start job`（worker 启动失败）；timescaledb.max_background_workers=16
+      # 高于 PG 默认 max_worker_processes=8。提到 24 需重启 PG 生效——本行随下一次
+      # 容器重建/维护窗口生效（未在盘中重启；当前运行态仍为 8，守卫 OPS-TSDB-
+      # COMPRESSION-HEALTHY 持续监控 job_errors 与逾期未压 chunk）。
+      - "-cmax_worker_processes=24"
       - "-cmax_connections=100"
       - "-cwal_compression=on"
       # 2026-09-29 实测：chunk 数远超默认 64，跨全表查询必报
