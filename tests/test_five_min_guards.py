@@ -122,7 +122,8 @@ def test_s2_scan_wired_guard_catches_polluted_white_job():
 
 
 def test_bar_fresh_guard_catches_one_stale_symbol():
-    ok, _label, _obs, detail = gi._c_5m_bar_fresh(FakeCtx(rows=[]))
+    now_utc = datetime.now(timezone.utc)
+    ok, _label, _obs, detail = gi._c_5m_bar_fresh(FakeCtx(rows=[], scalar=now_utc))
     assert ok and "追平" in _obs
     # CL-20261214-13：守卫 rows 由 4 列(sym,mts,bk,exp)改为 3 列(sym,mts,bk)，
     # exp 由实现用 min(floor5(mts), ref) 在 Python 侧计算；fixture 必须给 datetime
