@@ -4,7 +4,7 @@
 检查项：
   1. 系统：负载(5min) / 内存 / 根分区磁盘
   2. 容器：2 个 qhyc 容器是否 running（qhyc-api / qhyc-timescaledb）
-  2b. 系统服务：scheduler / pipeline 等 systemd 单元是否 active（迁云后存活直监控）
+  2b. 系统服务：scheduler systemd 单元是否 active（迁云后存活直监控；pipeline 已于 CL-20261215-04 下线）
   3. 服务：API /health 是否 200；TimescaleDB 是否可查询
   4. 数据：daily_bar 最新交易日距今滞后天数（回迁期可放宽）
   5. 推送：v5x_signal_log 最近一次**送达成功**的时刻（交易时段内静默 > 2h 告警）
@@ -52,7 +52,9 @@ FALLBACK_STATE_FILE = os.path.join(tempfile.gettempdir(), "qhyc_ops_alert_state.
 ENV_FILE = os.environ.get("QHYC_ENV_FILE", "/Docker/qhyc/.env")
 CONTAINERS = ["qhyc-timescaledb", "qhyc-api"]   # 2026-10-08 P3: scheduler/pipeline 已迁 systemd
 # 迁云后生产调度不再是容器，改为检查 systemd 服务，否则会持续误报「容器未运行」
-SYSTEMD_UNITS = ["qhyc-scheduler.service", "qhyc-pipeline.service"]
+# CL-20261215-04：多空策略简报链路下线，qhyc-pipeline.service 已 stop+disable，
+# 移出存活监控防每 10 分钟误报；回滚时恢复本条目并 systemctl enable --now。
+SYSTEMD_UNITS = ["qhyc-scheduler.service"]
 
 # 阈值（4 核 / 8G 机型标定；改机型请同步调 LOAD_WARN）
 LOAD_WARN_RATIO = 1.5      # load5 > cores × 1.5
