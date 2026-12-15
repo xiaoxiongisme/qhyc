@@ -10427,16 +10427,17 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     def _aware(dt):
         return dt if getattr(dt, "tzinfo", None) else dt.replace(tzinfo=_tz.utc)
 
-    # ★ 2026-12-15（CL-20261215-07）：期望基准改锚**合成水位**。
-    # 旧口径用 now-180s-5min 的"理论实时"当基准，但合成作业 minute_and_bars
-    # 按 :07/:37 节奏跑 → 守卫在 :20 跑时 :10 桶必然尚未合成（结构性假红；
-    # 2026-12-15 09:20 实测 FG888/MA888 bar=09:05 vs 期望 09:10，12:07 手跑同项 PASS）。
-    # 且"在途桶只容忍领先 1 根"：分钟层领先 2 根时（EB888 bar=09:20 vs 基准 09:10）
-    # 被判硬红。现口径：
-    #   exp = min(分钟层最新桶, 合成水位 covered_until)
-    #   bar ≥ exp → 追平或在途，不红；bar = exp-1 桶 → 合成节奏内，降级；
-    #   bar < exp-1 桶 → 真落后，红。
-    # 合成水位本身停滞 > 45min → 指向合成作业，另判红（避免"水位停摆→全绿"）。
+    # ★ 2026-12-15（CL-20261215-07）：期望基准与容差口径三次修正后定稿。
+    # 旧口径 now-180s-5min（"理论实时"）：合成作业按 :07/:37 跑 → 守卫 :20 跑时
+    # :10 桶必然未合成（结构性假红；09:20 实测 FG888/MA888 bar=09:05 vs 期望 09:10）。
+    # 改锚合成水位后仍假红：合成器**写在途桶**，水位领先已收完桶一根
+    # （14:23 实测 MA888 bar=14:05 vs 水位 14:15）。
+    # 定稿口径（与在途状态、时段、与日历都无关）：
+    #   exp = 该品种分钟层已支撑的最后一根桶；
+    #   bar 滞后 ≤ 30 分钟（= 合成作业一轮节奏，6 格）→ 不红（正常中间态）；
+    #   bar 滞后 > 30 分钟 → 真落后，红；
+    #   合成停摆（分钟层领先水位 > 75 分钟）→ 独立判红（避免"水位停摆→全绿"）；
+    #   水位落后于已产出 bar > 10 分钟 → 水位记账滞后，红。
     try:
         now = _dtm.now(_tz.utc)
     except Exception:  # noqa: BLE001
@@ -10483,19 +10484,25 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
             hard_bad.append((sym, mts, bk, ref))
             continue
         m_rows = _aware(mts)
-        exp = min(_floor5(m_rows), _floor5(w_rows))
+        # 期望桶 = 该品种**分钟层已支撑**的最后一根（与在途状态无关）。
+        # 容差 6 格 = 30 分钟 = 合成作业 minute_and_bars 的一轮节奏（:07/:37）：
+        # 合成只在 :07/:37 跑两轮，期间分钟层会继续走（:40/:45/:50/:55…），
+        # 而 bar_5m 停在上一轮写到的桶 → 固有滞后最大可达 5~6 格，属正常中间态。
+        # 合成器还会在 :37 写入**在途桶**（水位领先已收完桶一根），所以水位不能直接
+        # 当期望桶用（2026-12-15 14:23 实测 MA888 bar=14:05 vs 水位 14:15 假红）。
+        # 真落后 = 滞后超过一整轮合成节奏；停摆 = 由下面的双锚 B 单独判定。
+        exp = _floor5(m_rows)
         bk_f = _floor5(bk)
         # 合成停摆双锚 B：分钟层已领先水位 75 分钟以上 → 水位根本没跟着分钟走
         # （必须在"追平判定"之前独立评估，否则会被 continue 跳过）
         if _floor5(m_rows) - w_rows > _td(minutes=75):
             hard_bad.append((sym, mts, bk, f"分钟层 {_floor5(m_rows):%m-%d %H:%M} 领先水位 75min+"))
             continue
-        if bk_f >= exp:
+        if bk_f >= exp - _td(minutes=30):
+            if bk_f < exp:
+                in_progress.append((sym, mts, bk, exp))
             continue
-        if bk_f == exp - _td(minutes=5):
-            in_progress.append((sym, mts, bk, exp))
-        else:
-            hard_bad.append((sym, mts, bk, exp))
+        hard_bad.append((sym, mts, bk, exp))
     # CL-20261124-04：不再单独 logger.info —— 本文件无 logger 定义，
     # 盘中 in_progress 非空时会 NameError；在途数量已在下方返回值 observed 中。
     if hard_bad:
