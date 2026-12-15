@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 _REPO = Path(__file__).resolve().parents[1]
 
 
@@ -26,6 +28,10 @@ def test_tsdb_compression_guard_checks_stale_chunks_and_status():
     assert "> 36.0" in fn
 
 
+@pytest.mark.skipif(
+    not (_REPO / "docker-compose.cloud.yml").exists(),
+    reason="compose 文件仅在本地/宿主仓库存在（容器内只挂载 app/scripts/tests/migrations）",
+)
 def test_compose_raises_max_worker_processes_for_timescale():
     yml = (_REPO / "docker-compose.cloud.yml").read_text(encoding="utf-8")
     assert "-cmax_worker_processes=24" in yml
