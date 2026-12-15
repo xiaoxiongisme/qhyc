@@ -240,12 +240,29 @@ def require_fresh_safe(
 
 def load_minute_max(session, symbols: list[str],
                     lookback_days: int = _LOOKBACK_DAYS) -> dict[str, datetime]:
-    """从 ``public.minute_bar``（continuous 口径）逐品种取最新分钟标签。"""
+    """逐品种取最新分钟标签（分层）。
+
+    CL-20261216-02：XXXX8888 指数层的分钟不在 ``public.minute_bar``（该视图只含
+    ``layer='continuous'``）。旧实现把 scope 里的 8888 一并查公共视图 → 恒
+    ``NO_MINUTE``，导致合成器逐品种诊断每天盘中 / 每夜盘每轮误报 ERROR
+    （12-15 日盘 75 条 69/76、夜间 27/76 全是 ``XXXX8888:NO_MINUTE``）。
+    现在：``*8888`` 查 ``l0_raw.minute_bar WHERE layer='index'``，其余仍查
+    ``public.minute_bar``；两路各自取 max(ts) 后合并返回。
+    """
     if not symbols:
         return {}
-    rows = session.execute(
-        text(_MINUTE_SQL), {"syms": list(symbols), "days": lookback_days}).all()
-    return {str(s): _norm_ts(ts, datetime.now()) for s, ts in rows if ts is not None}
+    idx = [s for s in symbols if str(s).endswith("8888")]
+    cont = [s for s in symbols if not str(s).endswith("8888")]
+    out: dict[str, datetime] = {}
+    if cont:
+        rows = session.execute(
+            text(_MINUTE_SQL), {"syms": cont, "days": lookback_days}).all()
+        out.update({str(s): _norm_ts(ts, datetime.now()) for s, ts in rows if ts is not None})
+    if idx:
+        rows = session.execute(
+            text(_INDEX_MINUTE_SQL), {"syms": idx, "days": lookback_days}).all()
+        out.update({str(s): _norm_ts(ts, datetime.now()) for s, ts in rows if ts is not None})
+    return out
 
 
 def load_bar5m_max(session, symbols: list[str],
@@ -261,6 +278,13 @@ def load_bar5m_max(session, symbols: list[str],
 _MINUTE_SQL = """
 SELECT symbol, max(ts) FROM public.minute_bar
 WHERE symbol = ANY(:syms) AND ts >= now() - make_interval(days => :days)
+GROUP BY symbol
+"""
+# CL-20261216-02：指数层（XXXX8888）分钟在 l0_raw.minute_bar(layer='index')。
+_INDEX_MINUTE_SQL = """
+SELECT symbol, max(ts) FROM l0_raw.minute_bar
+WHERE layer = 'index' AND symbol = ANY(:syms)
+  AND ts >= now() - make_interval(days => :days)
 GROUP BY symbol
 """
 _BAR_SQL = """

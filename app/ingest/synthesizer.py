@@ -932,8 +932,14 @@ def synthesize_bars_incremental(session: Session, days_back: int = 3,
                         else:
                             break
                     _slots = _sess.get(_v, [])
-                    _in = any((st <= _now < et) or (nd and (_now >= st or _now < et))
-                              for st, et, nd in _slots)
+                    # CL-20261216-02：只有真正跨零点的时段（et <= st，如 21:00-02:30）
+                    # 才用 "now>=st or now<et"；旧写法对 next_day_flag=t 但非跨零点
+                    # 时段（如 21:00-23:00）判 now>=st 恒真 → 把已收盘品种误判成
+                    # 盘中（夜间 27/76 假 ERROR 的直接原因之一）。
+                    _in = any(
+                        (st <= _now < et) if et > st
+                        else (nd and (_now >= st or _now < et))
+                        for st, et, nd in _slots)
                     (_unexpected if (_in or not _slots) else _expected).append(r)
                 if _unexpected:
                     logger.error(

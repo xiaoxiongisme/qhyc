@@ -10038,10 +10038,16 @@ def _l0_session_day(c: Ctx) -> tuple[date | None, str]:
     """
     from zoneinfo import ZoneInfo
 
-    today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+    now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+    today = now_sh.date()
+    # CL-20261216-03：_L0_SESSION_DAY_SQL 将 00:00-02:59 的审计行归属前一日历日
+    # （夜盘跨零点口径），旧实现凌晨仍取 futures_rule max(trade_date<=today)=当日
+    # → 凌晨手跑守卫必然「零审计」假 FAIL（OPS-L0-CROSS-SRC-QUIET / OPS-L0-REPLAY-BOUNDED）。
+    # 与 SQL 同口径：凌晨 3 点前锚定前一日。
+    anchor = today - timedelta(days=1) if now_sh.hour < 3 else today
     rows = c.rows(
         "SELECT max(trade_date) FROM futures_rule "
-        "WHERE trade_date <= (now() AT TIME ZONE 'Asia/Shanghai')::date"
+        "WHERE trade_date <= :d", d=anchor
     )
     d = rows[0][0] if rows else None
     if d is None:
@@ -10765,6 +10771,64 @@ def _c_5m_freshness_isolated(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, "5m 扫描新鲜度门逐品种隔离且严格门保留", \
         "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \
         ("缺失：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_gate_index_layer(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261216-02：新鲜度门按层取分钟 + 盘中时段跨零点判据正确。
+
+    实证 2026-12-15：日盘 09:00-16:00 共 75 条 ERROR、夜间每 5 分钟 27/76
+    「XXXX8888:NO_MINUTE」刷屏。根因：load_minute_max 只查 public.minute_bar
+    （仅 continuous 层），scope 里指数符号恒无分钟；且 in-session 判据
+    `(st<=now<et) or (nd and (now>=st or now<et))` 对 next_day_flag=t 但
+    非跨零点时段（21:00-23:00）恒真。本断言锁住两处修复 + 指数层有近期数据。
+    """
+    label = "5m 新鲜度门指数层分层取值且跨零点时段判据正确"
+    gate = _5m_src("app", "data", "bar5m_gate.py")
+    synth = _5m_src("app", "ingest", "synthesizer.py")
+    checks = {
+        "gate.index_sql": "_INDEX_MINUTE_SQL" in gate
+                          and "layer = 'index' AND symbol = ANY(:syms)" in gate,
+        "gate.splits_8888": 'str(s).endswith("8888")' in gate,
+        "synth.wrap_window": "(st <= _now < et) if et > st" in synth,
+        "synth.next_day_guard": "nd and (_now >= st or _now < et)" in synth,
+    }
+    try:
+        n = int(c.scalar(
+            "SELECT count(DISTINCT symbol) FROM l0_raw.minute_bar "
+            "WHERE layer='index' AND ts > now() - interval '3 days'") or 0)
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+    checks["index_layer_recent_symbols"] = n > 0
+    bad = [k for k, v in checks.items() if not v]
+    return not bad, label, \
+        "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()) + f", idx_syms={n}", \
+        ("缺失：" + ",".join(bad) if bad else "")
+
+
+def _c_ops_qhyc_pipeline_off(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261216-02：已下线的简报管线任务字典保持 disabled（防监控假绿）。
+
+    qhyc-pipeline.service 12-03 stop+disable（CL-20261215-04 多空策略简报下线），
+    但 11 个 pipeline_* 作业字典曾仍 enabled=t，v_scheduled_task_status 不标 stale
+    → 13:30/14:00 等未触发也看不出。字典与服务状态必须同向。
+    """
+    label = "已下线简报管线(pipeline_* ×11 + 服务行)字典保持 disabled"
+    try:
+        rows = c.rows("""
+            SELECT task_id, enabled FROM ops.scheduled_task
+            WHERE task_id = 'qhyc-pipeline.service'
+               OR task_id ~ '^pipeline_signal_'
+               OR task_id IN ('pipeline_daily', 'pipeline_check')
+            ORDER BY task_id
+        """)
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+    on = [str(r[0]) for r in rows if r[1]]
+    if not rows:
+        return False, label, "字典缺失", "未找到 pipeline_* 字典行（不可判定，fail-closed）"
+    if on:
+        return False, label, f"仍启用 {len(on)} 项", "已下线服务对应任务仍 enabled=true: " + ",".join(on[:8])
+    return True, label, f"全部 disabled({len(rows)}行)", "与 qhyc-pipeline.service disabled 对齐"
 
 
 def _c_5m_complete_gate(c: Ctx) -> tuple[bool, str, str, str]:
@@ -13907,6 +13971,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-SCAN-TIMING-WIRED", "5m 热路径闭合桶定时/采集/等待/离场接线完整", "block", _c_5m_scan_timing_wired),
     # CL-20261215-17：源分钟非落定（在途行/首写残值）导致合成与信号失真
     ("5M-MINUTE-VALUE-SETTLED", "5m 分钟值落定（在途丢弃/同源修订/热路径两轮一致）", "block", _c_5m_minute_value_settled),
+    # CL-20261216-02：指数层 8888 查公共视图恒无分钟 + 非跨零点时段恒在盘中 → 刷屏修复。
+    ("5M-GATE-INDEX-LAYER", "5m新鲜度门指数层分层取值且跨零点时段判据正确", "block",
+     _c_5m_gate_index_layer),
     ("5M-LIMIT-ORDER", "限价单 price_type 全链路（API/DB/payload）", "block", _c_5m_limit_order),
     ("5M-EXEC-GATE", "启用时 EXECUTION_ENABLED=1 且 broker 非 sim", "block", _c_5m_exec_gate),
     ("5M-SCHEDULE-PARITY", "5m 扫描作业 DB/代码/函数三处一致", "block", _c_5m_schedule_parity),
@@ -14100,6 +14167,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      _c_db_oom_kill_watch),
     # CL-20261213-09：明早空仓重启三件套——v5x_scan 停用 + 上报价校验接线 + 幽灵plan清场。
     ("V5X-SCAN-OFF", "v5x_scan 作业字典已禁用", "block", _c_v5x_scan_off),
+    # CL-20261216-02：多空策略简报管线已下线（CL-20261215-04），字典必须同步 disabled。
+    ("OPS-QHYC-PIPELINE-OFF", "已下线简报管线(pipeline_* + 服务行)字典保持disabled", "block",
+     _c_ops_qhyc_pipeline_off),
     ("S2-REPORT-PRICE-GUARD", "上报价偏离校验接线（0.5R拒绝+1%告警）", "block",
      _c_s2_report_price_guard),
     ("S2-FLAT-START", "空仓重启：无在场SIM plan与人工持仓", "block", _c_s2_flat_start),
