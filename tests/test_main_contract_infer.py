@@ -122,6 +122,37 @@ def test_no_fallback_when_all_varieties_resolved():
     assert len(out) == 1 and out[0]["method"] == "minute_bar_mad"
 
 
+def test_low_conf_mad_dropped_and_falls_back_to_map():
+    """CL-20261215-16：真主力分钟线缺测时，低置信远月 MAD 不得落库冒充 888 跟随。
+
+    SC 2026-11-04：SC2612 当日仅 30 根日盘分钟线(< MIN_MINUTES) 未入候选，
+    SC2705 以相对 MAD=0.0493 成为最优。必须丢弃并回落 map.underlying。
+    """
+    rows = [
+        _row("SC", "SC2705", 208, 33.38309178743961, 676.8507, 6, 1),
+        _row("SC", "SC2708", 113, 60.48495575221239, 677.6761, 6, 2),
+    ]
+    items = mci._assemble(rows, {"SC": "SC2612"}, D)
+    assert items[0]["match_diff"] > mci.CONF_MAX_REL_MAD
+    kept = mci._drop_low_conf(items)
+    assert kept == []
+    out = mci._with_fallback(kept, ["SC"], {"SC": "SC2612"}, D)
+    assert len(out) == 1
+    it = out[0]
+    assert it["method"] == "fallback_underlying"
+    assert it["inferred_symbol"] == "SC2612"
+    assert it["agrees_with_map"] is True
+    assert it["n_candidates"] == 0
+
+
+def test_normal_conf_mad_is_kept():
+    """实证正常上限 0.000642，必须保留为 minute_bar_mad。"""
+    rows = [_row("SC", "SC2612", 225, 0.4711, 731.9867, 6, 1)]
+    items = mci._assemble(rows, {"SC": "SC2612"}, D)
+    kept = mci._drop_low_conf(items)
+    assert len(kept) == 1 and kept[0]["method"] == "minute_bar_mad"
+
+
 def test_guard_invariants_registered():
     """两条 block 断言必须注册进 INVARIANTS（防止口径加完却没挂守卫）。"""
     guard = os.path.join(_REPO, "scripts", "ops", "guard_invariants.py")

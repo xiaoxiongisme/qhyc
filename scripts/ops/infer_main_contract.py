@@ -47,6 +47,12 @@ from app.core.db import session_scope
 TABLE = "l3_ref.dim_main_contract_inferred"
 METHOD = "minute_bar_mad"
 MIN_MINUTES = 60           # 少于该根数的候选不参与（防稀疏序列碰巧 MAD 小）
+# CL-20261215-16：最佳候选相对 MAD 超过该阈值视为「当日真主力分钟线缺测，被迫挑到远月」
+# → 不得把远离 888 价格的合约写成 888 实际跟随；改走 map.underlying 兜底。
+# 实证（2026-09-14~12-15，3417 条 minute_bar_mad 行）：最大 0.000642，均值 0.000026；
+# 2026-11-04 SC 因 SC2612 当日仅 30 根有效日盘分钟线(< MIN_MINUTES) 未入候选，
+# 误选 SC2705（MAD=33.38 / ref=676.96 → 0.0493，是正常上限的 77 倍）。
+CONF_MAX_REL_MAD = 0.005
 DAY_T0 = "09:00:00+08"     # 日盘窗口 (09:00, 15:01]，含上午/下午两个时段
 DAY_T1 = "15:01:00+08"
 
@@ -201,6 +207,23 @@ def _with_fallback(items: list[dict[str, Any]], products: list[str],
     return sorted(out, key=lambda it: it["variety_code"])
 
 
+def _drop_low_conf(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """CL-20261215-16：低置信 MAD 不得冒充「888 实际跟随」。
+
+    当候选池缺了真主力（分钟线当日缺测/不足 ``MIN_MINUTES`` 根）时，算法会被迫
+    挑一个价格差几个百分点的远月合约（SC 2026-11-04：SC2705 相对 MAD=4.9%，
+    而同价位的 SC2612 当日仅 30 根日盘分钟线未入候选）。这类行若落库，执行层
+    会按 888 的价格去交易远月合约。丢弃后由 ``_with_fallback`` 回落
+    ``main_contract_map.underlying`` 兜底（显式标 fallback_underlying）。
+    """
+    return [
+        it for it in items
+        if not (it["method"] == METHOD
+                and (it["match_diff"] is None
+                     or it["match_diff"] > CONF_MAX_REL_MAD))
+    ]
+
+
 def infer_for_date(session, d: date, *,
                    min_minutes: int = MIN_MINUTES,
                    products: list[str] | None = None) -> list[dict[str, Any]]:
@@ -219,7 +242,7 @@ def infer_for_date(session, d: date, *,
         "t0": t0, "t1": t1, "pat": _pattern(products), "min_minutes": min_minutes,
     }).fetchall()
     mp = mapped_on(session, d)
-    return _with_fallback(_assemble(rows, mp, d), products, mp, d)
+    return _with_fallback(_drop_low_conf(_assemble(rows, mp, d)), products, mp, d)
 
 
 def _db_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]:

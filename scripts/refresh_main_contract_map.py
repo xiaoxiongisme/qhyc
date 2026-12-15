@@ -127,8 +127,8 @@ def derive_oi_rows(session, covered: set[str], ex_map: dict, since=None, output_
     candidates = [p for p in ex_map if p not in covered]
     if not candidates:
         return [], set()
-    out = []
-    used = set()
+    # 第一阶段：OI 最大合约 + 换月平滑，得到每个品种的候选 underlying 序列。
+    smoothed_by_product: dict[str, list] = {}
     for product in candidates:
         if is_blocked(product):
             continue
@@ -154,13 +154,61 @@ def derive_oi_rows(session, covered: set[str], ex_map: dict, since=None, output_
             series.append((td, f"{product}{yy % 100:02d}{mm:02d}"))
         if not series:
             continue
-        smoothed = smooth_dominant(series)
+        smoothed_by_product[product] = smooth_dominant(series)
+    if not smoothed_by_product:
+        return [], set()
+
+    # 第二阶段（CL-20261215-16）：无 spot_basis 的品种（AO/AP/CJ/LU/PK/SC）只有 OI
+    # 推断，OI 穿越换月比 888 实际切换早 1~3 个交易日（888 当日分钟线与旧合约
+    # 整日 MAD=0，与新合约差 180+ 点）→ map.underlying 指向尚未被 888 跟踪的合约，
+    # 而风险门/成本反查都读 map。用分钟线实证的 888 实际跟随合约覆盖 OI 推断；
+    # 仅在 match_diff <= 阈值且 method=minute_bar_mad 时覆盖，缺分钟线仍回落 OI。
+    # 50 个有 spot_basis 的品种不受影响（spot_basis 是真源，888 滞后属预期差异）。
+    all_products = sorted(smoothed_by_product)
+    dates = sorted({td for s in smoothed_by_product.values() for td, _ in s})
+    # 增量模式只对「将输出日期 + 每个品种的前一交易日」做实证判定（change_flag
+    # 依赖前值）；否则每日增量会把 contract_daily 全历史几百天全扫一遍。
+    if output_all or since is None:
+        need_dates = set(dates)
+    else:
+        need_dates = {td for td in dates if td >= since}
+        for s in smoothed_by_product.values():
+            prev_td = None
+            for td, _ in s:
+                if td >= since:
+                    if prev_td is not None:
+                        need_dates.add(prev_td)
+                    break
+                prev_td = td
+    emp: dict[date, dict[str, str]] = {}
+    try:
+        from scripts.ops.infer_main_contract import infer_for_date
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[refresh_mcm] 无法加载 888 跟随判定，跳过实证覆盖: {exc}")
+        infer_for_date = None
+    if infer_for_date is not None:
+        for td in sorted(need_dates):
+            try:
+                items = infer_for_date(session, td, products=all_products)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"[refresh_mcm] 888 跟随判定失败 {td}: {type(exc).__name__}: {exc}")
+                continue
+            for it in items:
+                if it.get("method") == "minute_bar_mad" and it.get("inferred_symbol"):
+                    emp.setdefault(td, {})[it["variety_code"]] = it["inferred_symbol"]
+
+    # 第三阶段：输出；change_flag 按最终序列（含实证覆盖）计算。
+    out = []
+    used = set()
+    for product, smoothed in smoothed_by_product.items():
         exchange = ex_map[product][0]
         prev = None
         for td, und in smoothed:
             if und is None:
                 prev = und
                 continue
+            und = emp.get(td, {}).get(product, und)
             change_flag = (prev is not None) and (und != prev)
             prev = und
             if (not output_all) and since is not None and td < since:
