@@ -52,7 +52,8 @@ trap cleanup EXIT
 DB_BYTES=$(docker exec "$PG" psql -U futures -d "$DB" -Atc \
     "SELECT pg_database_size(current_database())")
 FREE_BYTES=$(df -B1 --output=avail / | tail -1)
-NEED=$((DB_BYTES * 5 / 2))   # dump + 恢复后库 + 余量
+# dump（压缩后约 0.25×库）+ 恢复出来的库（约 1.0×库）+ 余量（0.25×库）
+NEED=$((DB_BYTES * 3 / 2))
 if [ "$FREE_BYTES" -lt "$NEED" ]; then
     log "ABORT: 空间不足 need=${NEED}B free=${FREE_BYTES}B"
     docker exec "$PG" $PSQL -q -c \
@@ -62,8 +63,8 @@ if [ "$FREE_BYTES" -lt "$NEED" ]; then
 fi
 
 # ---------- 2. 全量 dump ----------
-log "dump 开始 …"
-docker exec "$PG" pg_dump -U futures -Fc -d "$DB" -f "$IN_CONTAINER" \
+log "dump 开始 …（低优先级，避免与交易时段数据管线抢 IO）"
+docker exec "$PG" nice -n 10 ionice -c2 -n7 pg_dump -U futures -Fc -d "$DB" -f "$IN_CONTAINER" \
     >/tmp/dr_drill_dump.log 2>&1
 if [ $? -ne 0 ]; then
     log "dump 失败"
@@ -84,7 +85,7 @@ docker exec "$PG" psql -U futures -d "$TMPDB" -q -c "CREATE EXTENSION IF NOT EXI
 # ---------- 4. 官方恢复流程 ----------
 docker exec "$PG" psql -U futures -d "$TMPDB" -Atc "SELECT timescaledb_pre_restore();" \
     >/dev/null 2>&1
-docker exec "$PG" pg_restore -U futures -d "$TMPDB" "$IN_CONTAINER" \
+docker exec "$PG" nice -n 10 ionice -c2 -n7 pg_restore -U futures -d "$TMPDB" "$IN_CONTAINER" \
     >/tmp/dr_drill_restore.log 2>&1
 RESTORE_RC=$?
 docker exec "$PG" psql -U futures -d "$TMPDB" -Atc "SELECT timescaledb_post_restore();" \
