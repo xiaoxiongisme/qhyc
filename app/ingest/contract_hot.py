@@ -47,7 +47,8 @@ _STALE_DAYS = 7  # 推断/映射行允许比全表最新 trade_date 旧的最大
 def hot_varieties(symbols: tuple[str, ...] | None = None) -> tuple[str, ...]:
     """热路径品种码（大写，去 888 后缀；缺省 = S2 ∪ 默认池）。"""
     if symbols is None:
-        from app.strategies.five_min.indicators import DEFAULT_SYMBOLS, S2_SYMBOLS
+        from app.strategies.five_min.indicators import S2_SYMBOLS
+        from app.strategies.five_min.runner import DEFAULT_SYMBOLS
 
         symbols = tuple(S2_SYMBOLS) + tuple(DEFAULT_SYMBOLS)
     out: set[str] = set()

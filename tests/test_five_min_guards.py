@@ -129,21 +129,25 @@ def test_bar_fresh_guard_catches_one_stale_symbol():
     # 类型的 mts（DB 返回带时区 timestamp），否则新实现判 hard_bad（不再是真落后断言）。
     # CL-20261215-01：修正旧 fixture（第2列 None+写死第4列 exp）导致的假通过。
     tz8 = timezone(timedelta(hours=8))
+    now_utc = datetime.now(timezone.utc)
     mts = datetime(2026, 11, 21, 14, 35, tzinfo=tz8)
-    stale = [("CU888", mts, mts - timedelta(minutes=15))]  # bar 落后 3 根 → 真落后
-    ok, _label, obs, detail = gi._c_5m_bar_fresh(FakeCtx(rows=stale))
+    # CL-20261215-07 后守卫需读合成水位（c.scalar 第 1 次）与 max(bucket)（第 2 次）：
+    # 旧 fixture 用 int 0 会在 _aware(water) 崩。水位取当前时刻，bar 落后 40 分钟
+    # （> 30 分钟容差）才是真落后。
+    stale = [("CU888", mts, mts - timedelta(minutes=40))]
+    ok, _label, obs, detail = gi._c_5m_bar_fresh(FakeCtx(rows=stale, scalar=now_utc))
     assert not ok and "CU888" in detail and "异常 1 个" in obs
 
 
 def test_bar_fresh_guard_tolerates_in_progress_bucket():
-    """在途桶（bar 恰领先已收完桶一根 5m 网格）是正常中间态，不得误报 block。"""
-    # CL-20261215-01：3 列 fixture（sym, mts, bk）；mts 给 datetime，bk = exp+5min
-    # 构造在途。exp=min(floor5(mts), ref)，mts 取历史时间使其稳定等于 floor5(mts)，
-    # 不依赖当前时间。
+    """正常中间态（bar 略落后分钟层但 ≤30 分钟容差）不得误报 block。"""
     tz8 = timezone(timedelta(hours=8))
+    now_utc = datetime.now(timezone.utc)
     mts = datetime(2026, 11, 21, 14, 35, tzinfo=tz8)
-    in_progress = [("CU888", mts, mts + timedelta(minutes=5))]
-    ok, _label, obs, _detail = gi._c_5m_bar_fresh(FakeCtx(rows=in_progress))
+    # exp=floor5(mts)=14:35；bar=14:30 落后 1 格（≤30min 容差）→ 计入在途、放行
+    in_progress = [("CU888", mts, mts - timedelta(minutes=5))]
+    ok, _label, obs, _detail = gi._c_5m_bar_fresh(
+        FakeCtx(rows=in_progress, scalar=now_utc))
     assert ok and "在途1" in obs
 
 
