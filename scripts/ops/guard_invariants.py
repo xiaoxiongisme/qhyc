@@ -1737,6 +1737,52 @@ def _c_ops_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
 
+def _c_db_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261216-01：DB（postgres）被内核 cgroup OOM kill 必须独立可见。
+
+    实证 2026-12-16：2026-12-07~14 内核 OOM killer 在 qhyc-timescaledb 的 4GiB
+    cgroup 内杀 postgres 后端 13 次（PG 日志 signal 9；cgroup memory.events
+    oom=110 / oom_kill=16，peak≈4GiB 上限；容器 RestartCount=0 → postmaster
+    存活、无重启痕迹）。旧 OPS-OOM-KILL-WATCH 只看 scheduled_task_run.exit_code=137，
+    对 DB 后端被杀完全失明。
+
+    数据源：宿主 cron host_oom_collect 解析 journalctl -k 写 ops.host_oom_event /
+    ops.host_oom_collect_state。判据（此刻判定，24h 窗口自动收敛）：
+      1) 采集器心跳 > 120 分钟 → FAIL（采集器死了不能假绿）；
+      2) 近 24h 有 process='postgres' 的 cgroup OOM kill → FAIL（block）。
+    非 postgres 的宿主 cgroup OOM kill 只进 observed/detail 不直接 FAIL
+    （作业进程 OOM 由 OPS-OOM-KILL-WATCH 负责）。
+    """
+    label = "近24h 无 postgres 被内核 cgroup OOM kill 且采集器心跳新鲜"
+    try:
+        hb = c.rows(
+            "SELECT last_run_at, EXTRACT(EPOCH FROM now() - last_run_at) / 60.0 "
+            "FROM ops.host_oom_collect_state WHERE id = 1"
+        )
+        if not hb:
+            return False, label, "心跳缺失", "ops.host_oom_collect_state 无 id=1 行"
+        age_min = float(hb[0][1] or 0)
+        if age_min > 120:
+            return False, label, f"心跳过期{age_min:.0f}min", \
+                f"host_oom_collect 已 {age_min:.0f} 分钟未运行（上次 {hb[0][0]}）"
+        rows = c.rows("""
+            SELECT process, count(*) AS n, max(killed_at) AS last_at
+            FROM ops.host_oom_event
+            WHERE killed_at > now() - interval '24 hours'
+            GROUP BY process ORDER BY n DESC
+        """)
+        pg_n = sum(int(r[1]) for r in rows if r[0] == "postgres")
+        all_n = sum(int(r[1]) for r in rows)
+        if pg_n > 0:
+            last_pg = max(r[2] for r in rows if r[0] == "postgres")
+            return False, label, f"postgres_oom_24h={pg_n}", \
+                f"近24h postgres 被 cgroup OOM kill {pg_n} 次，最近 {last_pg}"
+        return True, label, f"postgres_oom_24h=0, other_24h={all_n}, hb={age_min:.0f}min", \
+            "近24h 无 postgres 被 OOM kill"
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+
+
 def _c_v5x_scan_off(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261213-09：v5x_scan 作业必须停用（用户拍板"不跑了"）。
 
@@ -14049,6 +14095,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-SIGNAL-WRITER-UNIQUE", "融合信号单一写入方", "warn", _c_signal_writer_unique),
     # CL-20261213-07：OOM kill（exit=137）独立可见，不再当排除项忽略（warn 级进日报）。
     ("OPS-OOM-KILL-WATCH", "近7天无作业被OOM kill", "warn", _c_ops_oom_kill_watch),
+    # CL-20261216-01：DB 后端被内核 cgroup OOM kill 独立观测（宿主 journalctl 采集）。
+    ("OPS-DB-OOM-KILL-WATCH", "近24h无postgres被cgroup OOM kill且采集心跳新鲜", "block",
+     _c_db_oom_kill_watch),
     # CL-20261213-09：明早空仓重启三件套——v5x_scan 停用 + 上报价校验接线 + 幽灵plan清场。
     ("V5X-SCAN-OFF", "v5x_scan 作业字典已禁用", "block", _c_v5x_scan_off),
     ("S2-REPORT-PRICE-GUARD", "上报价偏离校验接线（0.5R拒绝+1%告警）", "block",

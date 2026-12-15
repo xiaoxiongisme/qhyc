@@ -73,7 +73,11 @@ services:
     # 3g → 4g：shm_size 提到 1g 后，shared_buffers(1G) + /dev/shm 峰值(~0.5G)
     # + 连接/工作内存 已逼近 3g 上限，一旦触顶就是 cgroup OOM kill（不是 swap）。
     # 宿主实测 7G 内存 / 4G available / 5G swap，4g 上限仍留得住系统。
-    mem_limit: ${DB_MEM_LIMIT:-4g}
+    # 4g → 5g（CL-20261208-03 / CL-20261216-01 实证）：12-07~14 cgroup 4GiB 上限内
+    # 内核 OOM killer 杀 postgres 后端 13 次（memory.events oom=110/oom_kill=16，
+    # memory.peak 顶格 4GiB；被杀后端 anon-rss 1.6GB + shmem 0.6GB + shared_buffers 1GB）。
+    # work_mem 已降至 16MB，再抬上限 1G 留出余量；宿主 7.5G 仍余 ~2.3G 给 OS/API/隧道。
+    mem_limit: ${DB_MEM_LIMIT:-5g}
 
   api:
     # 云端默认用已推送好的镜像；本地调试想现编可加 `--build`
