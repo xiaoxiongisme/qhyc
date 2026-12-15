@@ -12743,6 +12743,14 @@ def _c_kpi_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
     bad = []
     if not src:
         bad.append("scripts/ops/kpi_daily_snapshot.py 缺失")
+    # CL-20261215-03：作业内脚本路径必须含 ops/ 子目录。曾因写成
+    # `_scripts_dir() / "kpi_daily_snapshot.py"`（实际在 scripts/ops/ 下）
+    # 导致作业每天 is_file()=False → 静默 return → 流水假绿 success，
+    # 快照自上线起从未自动成功。这里钉住正确写法并禁止旧写法回归。
+    if '"ops" / "kpi_daily_snapshot.py"' not in sched:
+        bad.append("作业内脚本路径未含 ops/ 子目录（CL-20261215-03 回归）")
+    if '_scripts_dir() / "kpi_daily_snapshot.py"' in sched:
+        bad.append("作业内仍存在漏 ops/ 的旧路径写法")
     if not writes:
         bad.append("脚本里没有对快照表的 INSERT（写了但没入库）")
     if not job_id:
