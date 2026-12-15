@@ -101,6 +101,8 @@ def _run_hot(args: argparse.Namespace) -> int:
         # 仍不就绪时保留 missing_target 计数给审计/守卫观测，不盲信残值。
         pending = list(contracts)
         all_missing: list[str] = []
+        inactive_syms: list[str] = []
+        contract_syms = [c["symbol"] for c in contracts]
         prev_target_ohlc: dict[str, tuple | None] = {}
         agg: dict = {}
         attempts = 0
@@ -140,9 +142,24 @@ def _run_hot(args: argparse.Namespace) -> int:
             for _sym, _ts, _o, _h, _l, _c in win_rows:
                 by_sym.setdefault(str(_sym), {})[ _ts ] = (
                     _o, _h, _l, _c)
+            # 只对「当前在交易」的合约要求目标分钟落定：非活跃合约（例如夜盘 23:00
+            # 已收市的 36 个白盘品种）永远没有目标分钟，若也计入就绪判据，会让每轮
+            # 夜间热采集空转 5 轮（~50s）+ 每轮误报 warning「未落定」。
+            # 判据：本 5m 桶窗口内（target_min-5min 之后）在 L0 contract 层有任意分钟；
+            # 一旦其新行情出现即自动回到就绪判据内，不会漏采开启瞬间。
+            recent_syms = {
+                str(_r[0]) for _r in s.execute(text(
+                    "SELECT DISTINCT symbol FROM l0_raw.minute_bar "
+                    "WHERE layer = 'contract' AND symbol = ANY(:syms) "
+                    "AND ts > :lo_active"),
+                    {"syms": contract_syms,
+                     "lo_active": target_min - timedelta(minutes=5)}).all()
+            }
             missing_syms: list[str] = []
             for c in pending:
                 _sym = c["symbol"]
+                if _sym not in recent_syms:
+                    continue
                 got = by_sym.get(_sym, {})
                 tgt = got.get(target_min)
                 prev = prev_target_ohlc.get(_sym)
@@ -150,6 +167,8 @@ def _run_hot(args: argparse.Namespace) -> int:
                 prev_target_ohlc[_sym] = tgt
                 if not expected.issubset(set(got)) or not stable:
                     missing_syms.append(_sym)
+            inactive_syms = sorted(
+                c["symbol"] for c in contracts if c["symbol"] not in recent_syms)
             missing_syms = sorted(missing_syms)
             all_missing = missing_syms
             if not missing_syms:
@@ -188,6 +207,7 @@ def _run_hot(args: argparse.Namespace) -> int:
             "errors": list(agg.get("errors") or [])[:20],
             "attempts": attempts,
             "missing_target": len(all_missing),
+            "inactive_target": len(inactive_syms),
             "target_minute": f"{target_min:%Y-%m-%d %H:%M}",
         }
         stats.update({
@@ -214,6 +234,7 @@ def _run_hot(args: argparse.Namespace) -> int:
                 "mode": "hot",
                 "attempts": attempts,
                 "missing_target": len(all_missing),
+                "inactive_target": len(inactive_syms),
                 "missing_varieties": diag.get("missing_varieties", []),
             },
         )
