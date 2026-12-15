@@ -162,7 +162,12 @@ def _spool_id(title: str, content: str) -> str:
 
 def spool_write(title: str, content: str, source: str = "",
                 reason: str = "") -> Path | None:
-    """投递失败落盘（CL-20261129-11）。返回写入路径；已存在同指纹则返回 None。
+    """投递失败落盘（CL-20261129-11）。返回 spool 路径；已存在同指纹也返回同一路径。
+
+    CL-20261216-04：同指纹已存在时旧实现返回 None，被 ``send_notify`` 当成
+    「落盘失败」记为 channel=none——消息其实仍在 spool 里等重放（12-15 重放
+    6 条被误标丢失）。现在已存在时更新 last_seen/attempts 并返回 path，
+    台账 channel 仍为 spool（待重放），只有真正写入异常才返回 None。
 
     旁路铁律：任何异常只记日志、返回 None，绝不向调用方抛。
     """
@@ -178,7 +183,7 @@ def spool_write(title: str, content: str, source: str = "",
                 path.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
             except Exception:  # noqa: BLE001 —— 文件损坏则直接覆盖
                 pass
-            return None
+            return path
         path.write_text(
             json.dumps(
                 {

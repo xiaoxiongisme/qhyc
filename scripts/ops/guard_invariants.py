@@ -1283,6 +1283,74 @@ def _c_v5x_push_single_channel(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, " ".join(observed), ("" if not bad else "；".join(bad))
 
 
+def _c_push_delivery_healthy(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261216-04：推送**当前投递健康**独立断言（失败率 / 2h内失败 / 丢失）。
+
+    背景：2026-12-15 19:49-22:26 pushplus 返回 code=999 服务端验证错误，6 条告警
+    推送失败后落 spool 并补发成功；但缺独立断言把这些进日报（只有 spool 重放
+    健康检查，不覆盖投递本身）。判据：
+      1) 最近 3 条非 suppressed 投递连续失败 → FAIL（通道当前不通）；
+      2) 近 2h 有失败且 channel='none'（未落 spool = 真丢失风险）→ FAIL；
+      3) 近 2h 推送失败 > 5 条 → FAIL（失败风暴）；
+      4) spool 积压超上限或最旧超 SPOOL_MAX_AGE_HOURS → FAIL（降级也失效）。
+    24h 失败率只入 observed 供日报观察，不做永久红：历史波动不该天天报警。
+    """
+    label = "推送投递健康（无连续失败/2h无丢失/spool不超限）"
+    bad: list[str] = []
+    obs: list[str] = []
+    try:
+        row = c.rows("""
+            SELECT count(*) FILTER (WHERE sent_at > now() - interval '2 hours' AND NOT ok),
+                   count(*) FILTER (WHERE sent_at > now() - interval '24 hours' AND NOT ok),
+                   count(*) FILTER (WHERE sent_at > now() - interval '24 hours'),
+                   count(*) FILTER (WHERE sent_at > now() - interval '2 hours'
+                                      AND NOT ok AND channel = 'none')
+            FROM ops.push_send_ledger
+        """)
+        f2, f24, t24, lost2 = (tuple(row[0]) if row else (0, 0, 0, 0))
+        last = c.rows("""
+            SELECT ok FROM ops.push_send_ledger
+            WHERE channel <> 'suppressed'
+            ORDER BY id DESC LIMIT 3
+        """)
+        streak = 0
+        for (ok,) in last:
+            if ok:
+                break
+            streak += 1
+        rate = (int(f24) / int(t24) * 100.0) if int(t24 or 0) else 0.0
+        obs.append(f"24h失败={int(f24)}/{int(t24)}({rate:.1f}%) 2h失败={int(f2)} 连败={streak}")
+        if streak >= 3:
+            bad.append(f"最近连续 {streak} 条推送未送达")
+        if int(lost2 or 0) > 0:
+            bad.append(f"近2h 有 {int(lost2)} 条投递未落 spool（channel=none，消息丢失风险）")
+        if int(f2 or 0) > 5:
+            bad.append(f"近2h 推送失败 {int(f2)} 条")
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+    try:
+        from app.notify.pushplus import (
+            SPOOL_MAX_AGE_HOURS,
+            SPOOL_MAX_PENDING,
+            spool_stats,
+        )
+
+        st = spool_stats()
+        p = int(st.get("pending", 0))
+        oldest = float(st.get("oldest_hours", 0) or 0)
+        dead = int(st.get("dead", 0))
+        obs.append(f"spool积压={p} 最旧={oldest:.1f}h dead={dead}")
+        if p < 0:
+            bad.append(f"spool 目录不可读: {st.get('error')}")
+        elif p > SPOOL_MAX_PENDING:
+            bad.append(f"spool 积压 {p} 超上限 {SPOOL_MAX_PENDING}")
+        elif p and oldest > SPOOL_MAX_AGE_HOURS:
+            bad.append(f"spool 最旧消息 {oldest:.1f}h > {SPOOL_MAX_AGE_HOURS:.0f}h")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"spool 状态读取失败 {type(exc).__name__}: {str(exc)[:100]}")
+    return (not bad), label, " ".join(obs), "；".join(bad)
+
+
 def _c_push_spool_replay_healthy(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261129-12：spool 重放作业本身必须**真的能跑起来**。
 
@@ -14446,6 +14514,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-12：降级通道自己崩了，反而变成告警风暴源头（真实发生过）。
     ("PUSH-SPOOL-REPLAY-HEALTHY", "spool 重放作业可正常执行且近 24h 有成功",
      "block", _c_push_spool_replay_healthy),
+    # CL-20261216-04：投递当前健康（连续失败/2h丢失/失败风暴/spool 超限）。
+    ("OPS-PUSH-DELIVERY-HEALTHY", "推送投递健康（无连续失败/2h无丢失/spool不超限）",
+     "block", _c_push_delivery_healthy),
     # CL-20261129-13：字典必须如实描述运行态（TSDB 覆盖/target 可解析/真节奏）。
     ("OPS-TASK-DICT-ALIGNED", "任务字典如实描述运行态",
      "warn", _c_task_dict_aligned),

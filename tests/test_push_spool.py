@@ -36,10 +36,15 @@ def spool(tmp_path, monkeypatch):
 
 
 def test_write_is_idempotent_by_fingerprint(spool):
-    """同 title+content 反复失败只占一个槽，且 attempts 递增。"""
-    assert pushplus.spool_write("T", "C", source="v5x") is not None
-    assert pushplus.spool_write("T", "C", source="v5x") is None   # 已存在
-    assert pushplus.spool_write("T", "C", source="v5x") is None
+    """同 title+content 反复失败只占一个槽，且 attempts 递增。
+
+    CL-20261216-04：重复落盘仍返回同一 spool 路径（旧实现返回 None 被
+    send_notify 误记 channel=none，看起来像丢失）。
+    """
+    p1 = pushplus.spool_write("T", "C", source="v5x")
+    p2 = pushplus.spool_write("T", "C", source="v5x")
+    p3 = pushplus.spool_write("T", "C", source="v5x")
+    assert p1 is not None and p1 == p2 == p3
 
     files = list(spool.glob("*.json"))
     assert len(files) == 1
@@ -47,6 +52,18 @@ def test_write_is_idempotent_by_fingerprint(spool):
     assert rec["title"] == "T"
     assert rec["source"] == "v5x"
     assert rec["attempts"] == 2          # 两次"已存在"各 +1
+
+
+def test_send_notify_repeated_failure_stays_spool_never_none(spool, monkeypatch):
+    """同一条消息重复投递失败：每次都返回 via='spool'，不得退化成 'none'。"""
+    monkeypatch.setattr(pushplus, "send_pushplus", lambda *a, **k: False)
+    monkeypatch.setattr(pushplus, "send_webhook", lambda *a, **k: False)
+    for _ in range(3):
+        ok, via = pushplus.send_notify("重复告警", "正文", fallback_webhook="",
+                                       source="alert")
+        assert ok is False
+        assert via == "spool"
+    assert len(list(spool.glob("*.json"))) == 1
 
 
 def test_distinct_messages_get_distinct_slots(spool):
