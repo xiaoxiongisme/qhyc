@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 _REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location(
@@ -160,3 +160,73 @@ def test_monitor_sql_never_references_dropped_push_log():
     assert seen, "collect() 一句 SQL 都没查，用例失效"
     bad = [s for s in seen if "fusion_push_log" in s]
     assert not bad, f"监控仍在查已删除的表: {bad}"
+
+
+# ---- CL-20261215-02：推送活性判据迁移到 ops.push_send_ledger 后的回归护栏 ----
+_PUSH_SQL = (
+    "SELECT "
+    " (SELECT max(sent_at)::text FROM ops.push_send_ledger WHERE ok),"
+    " (SELECT max(sent_at)::text FROM ops.push_send_ledger),"
+    " (SELECT count(*) FROM ops.push_send_ledger"
+    "   WHERE ok IS NOT TRUE AND sent_at > now() - interval '2 hours'),"
+    " (SELECT enabled::text FROM cfg_feature_switch"
+    "   WHERE switch_key='five_min_s2_push_enabled'),"
+    " (SELECT count(*)::text FROM ops.push_send_ledger"
+    "   WHERE sent_at > now() - interval '24 hours')")
+_MARKET_SQL = ("SELECT max(ts)::text FROM minute_bar "
+               "WHERE ts > now() - interval '10 days'")
+
+
+def _iso_hours_ago(h):
+    return (datetime.now(timezone.utc) - timedelta(hours=h)).isoformat()
+
+
+def _push_table(last_ok_h, last_attempt_h, failed_2h, s2_on=True):
+    """构造推送活性 mock 表；市场与扫描链路保持健康，隔离 push 判据。"""
+    sh_table, psql_table = _base_tables()
+    psql_table[_MARKET_SQL] = (True, _iso_hours_ago(0.1))     # 市场活跃
+    psql_table[_PUSH_SQL] = (True, "|".join([
+        _iso_hours_ago(last_ok_h) if last_ok_h is not None else "None",
+        _iso_hours_ago(last_attempt_h) if last_attempt_h is not None else "None",
+        str(failed_2h), "true" if s2_on else "false", "12"]))
+    psql_table[("SELECT max(finished_at)::text FROM ops.scheduled_task_run"
+                " WHERE task_id IN ('five_min_s2_scan','five_min_s2_brief',"
+                "'five_min_s2_eod') AND status='success'"
+                "   AND finished_at > now() - interval '2 days'")] = (
+        True, _iso_hours_ago(0.2))
+    return sh_table, psql_table
+
+
+def _issues_of(sh_table, psql_table):
+    data = ops_monitor.collect(sh_fn=_make_sh(sh_table),
+                               psql_fn=_fake_psql(psql_table),
+                               system_fn=_healthy_system)
+    return [k for _, k, _ in data["issues"]]
+
+
+def test_replay_backfill_no_longer_fools_push_silence():
+    """CL-20261215-02：V5X 回放补录只写 v5x_signal_log，不再被当成推送需求。
+
+    场景：近 84h 无成功推送，但真实推送流水近 1h 仍在正常发送 → 不报通道故障。
+    这是 12-15「84 小时无成功推送（近 1.5 小时仍有信号产出）」误报的回归护栏。
+    """
+    sh, ps = _push_table(last_ok_h=1.0, last_attempt_h=1.0, failed_2h=0)
+    assert "push_silence" not in _issues_of(sh, ps)
+
+
+def test_real_push_failure_still_alerts():
+    """真故障不能丢：近 24h 有推送尝试但 84h 无成功 → 仍报通道故障。"""
+    sh, ps = _push_table(last_ok_h=84.0, last_attempt_h=0.5, failed_2h=0)
+    assert "push_silence" in _issues_of(sh, ps)
+
+
+def test_no_push_attempt_is_natural_silence_not_fault():
+    """无推送尝试（周末/无事件）属自然静默，不报（防 11-08 60h 误报翻版）。"""
+    sh, ps = _push_table(last_ok_h=84.0, last_attempt_h=84.0, failed_2h=0)
+    assert "push_silence" not in _issues_of(sh, ps)
+
+
+def test_recent_send_failure_raises_push_unsent():
+    """近 2h 发送失败直接告警，且与长窗口衰减无关。"""
+    sh, ps = _push_table(last_ok_h=1.0, last_attempt_h=0.2, failed_2h=3)
+    assert "push_unsent" in _issues_of(sh, ps)

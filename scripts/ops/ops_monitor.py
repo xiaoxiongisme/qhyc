@@ -379,22 +379,32 @@ def collect(sh_fn=None, psql_fn=None, system_fn=None) -> dict:
     #   成为**永久误报**，每 10 分钟各推一次。
     # ★ 2026-11-09（CL-20261109-18）：该表已 **DROP**，判据里彻底去掉它（不是注释掉——
     #   查一张不存在的表会让 psql 整条语句失败 ⇒ cols 为空 ⇒ silence_h=None ⇒
-    #   既不告警也不报错，等于这条判据悄悄消失）。现在：
-    #     · 推送成功时间 = max(v5x_signal_log.created_at WHERE notify_ok)
-    #     · 有信号却未送达 = v5x_signal_log 里 **source='live'** 且仍在补发窗口内、
-    #       notify_ok 非真的记录（replay 补录行按设计不推送，混进来就是永久误报）
-    #     · 链路活性       = ops.scheduled_task_run 里 v5x_scan 最近一次 success
-    #   「无信号」与「推不出去」必须分开衡量：V5X 是事件驱动，一天没事件本来就不推。
+    #   既不告警也不报错，等于这条判据悄悄消失）。
+    # ★ 2026-12-15（CL-20261215-02）：判据**再次数据源过期**。12-12 起 S2 接管唯一
+    #   推送源、V5X 下线（STRATEGY-PRIMARY-PUSH-S2：v5x_live_enabled=f、
+    #   five_min_s2_push_enabled=t），v5x_signal_log 只剩 replay 回放补录行（按设计
+    #   不推送）。拿它当「推送活性」会双向失效：
+    #     · 回放一补录 ⇒ last_signal_age 瞬间变 1.5h ⇒ signal_active=True ⇒
+    #       拿 84h 前的旧 notify_ok 报「通道故障」（12-15 这次误报）；
+    #     · 回放补完不再写 ⇒ last_signal_age 一直很大 ⇒ signal_active=False ⇒
+    #       真通道故障**永久沉默**（比误报更危险，skill 坑 #7）。
+    #   改查全来源真实发送流水 ``ops.push_send_ledger``（send_notify 每次实际发送
+    #   都留痕，CL-20261112-06；含 signal/alert/state，含 ok=false 失败行）。现在：
+    #     · 推送成功时间 = max(push_send_ledger.sent_at WHERE ok)
+    #     · 有推送需求   = 近 24h 内有任何推送尝试（含失败）——比「有信号产出」
+    #       更贴合「通道故障」定义：需求由 send_notify 调用次数直接体现；
+    #     · 通道启用开关 = five_min_s2_push_enabled（唯一推送源的开关）。
+    #   「无需求」与「推不出去」必须分开衡量：事件驱动策略无事件本就不推。
     ok, out = psql_fn(
         "SELECT "
-        " (SELECT max(created_at)::text FROM v5x_signal_log WHERE notify_ok),"
-        " (SELECT max(created_at)::text FROM v5x_signal_log),"
-        " (SELECT count(*) FROM v5x_signal_log"
-        "   WHERE notify_ok IS NOT TRUE AND source='live'"
-        "     AND bar_ts > now() - interval '2 hours'),"
-        " (SELECT enabled::text FROM cfg_feature_switch WHERE switch_key='v5x_live_enabled'),"
+        " (SELECT max(sent_at)::text FROM ops.push_send_ledger WHERE ok),"
+        " (SELECT max(sent_at)::text FROM ops.push_send_ledger),"
+        " (SELECT count(*) FROM ops.push_send_ledger"
+        "   WHERE ok IS NOT TRUE AND sent_at > now() - interval '2 hours'),"
         " (SELECT enabled::text FROM cfg_feature_switch"
-        "   WHERE switch_key='fusion_v34_live_enabled')")
+        "   WHERE switch_key='five_min_s2_push_enabled'),"
+        " (SELECT count(*)::text FROM ops.push_send_ledger"
+        "   WHERE sent_at > now() - interval '24 hours')")
     cols = [c.strip() for c in out.strip().split("|")] if ok and out.strip() else []
 
     def _col(i: int) -> str:
@@ -411,45 +421,46 @@ def collect(sh_fn=None, psql_fn=None, system_fn=None) -> dict:
         except ValueError:
             return None
 
-    v5x_on = _col(3) == "true"
-    v34_on = _col(4) == "true"
-    silence_h = _age_h(_col(0))          # 唯一推送源 = V5X，不必再取 min
-    last_signal_age = _age_h(_col(1))
-    unsent = int(_col(2) or 0)
+    s2_on = _col(3) == "true"
+    attempt_24h = int(_col(4) or 0)
+    silence_h = _age_h(_col(0))          # 距最近一次成功推送（全来源流水）
+    last_attempt_age = _age_h(_col(1))   # 距最近一次推送尝试（含失败）
+    unsent = int(_col(2) or 0)           # 近 2h 推送失败数
     if silence_h is not None:
         m["push_silence_h"] = round(silence_h, 1)
-    if last_signal_age is not None:
-        m["last_signal_age_h"] = round(last_signal_age, 1)
-    m["v5x_unsent_live"] = unsent
-    m["push_sources"] = f"v5x={'on' if v5x_on else 'off'}/v34={'on' if v34_on else 'off'}"
+    if last_attempt_age is not None:
+        m["last_push_attempt_h"] = round(last_attempt_age, 1)
+    m["push_attempt_24h"] = attempt_24h
+    m["push_failed_2h"] = unsent
+    m["push_sources"] = f"s2={'on' if s2_on else 'off'}"
 
-    # 通道故障：只在「确实有推送需求」时下结论 —— 近 24h 内有信号产出才算。
-    # 无信号的自然静默（周末、无事件）不报，否则就是 11-08 那次 60 小时误报的翻版。
-    signal_active = last_signal_age is not None and last_signal_age <= 24
-    if (market_live and signal_active and silence_h is not None
+    # 通道故障：只在「确实有推送需求」时下结论 —— 近 24h 内有推送尝试才算。
+    # 12-15 误报的直接原因就是拿 replay 补录当「信号产出」；改用真实发送流水后，
+    # 需求 = 有 send_notify 调用留痕（含失败），无调用 = 无事件驱动的自然静默，不报。
+    push_active = last_attempt_age is not None and last_attempt_age <= 24
+    if (market_live and push_active and silence_h is not None
             and silence_h > PUSH_SILENCE_WARN):
         issues.append(("warn", "push_silence",
-                       f"已 {silence_h:.0f} 小时无成功推送（近 {last_signal_age:.1f} 小时"
-                       f"内仍有信号产出 → 推送通道疑似故障）"))
+                       f"已 {silence_h:.0f} 小时无成功推送（近 {last_attempt_age:.1f} 小时"
+                       f"内仍有推送尝试 → 推送通道疑似故障）"))
 
-    # 有信号但没送达：比「静默」更精确，且不依赖推送表是否还在增长。
+    # 近 2h 有发送失败：比「静默」更精确，且不依赖长窗口衰减。
     if unsent > 0:
         issues.append(("warn", "push_unsent",
-                       f"{unsent} 条 V5X 实盘信号仍在补发窗口（2h）内却未送达"
-                       f"——查 PUSHPLUS_TOKEN / fusion.fallback_webhook / 网络"))
+                       f"近 2h 有 {unsent} 条推送发送失败（push_send_ledger ok=false）"
+                       f"——查 PUSHPLUS_TOKEN / 服务端额度 / 网络"))
 
     # 5b. 信号链路活性：交易时段内扫描作业压根没成功跑完，说明调度/计算停了。
     #     这与「推送通道失败」是两种故障，必须分开报——通道故障有留痕、链路停摆没有。
     #     判据从「推送表有无新行」改为「作业有无成功完成」：事件驱动策略没有事件时
     #     本来就不写推送表，用推送表衡量活性必然误报。
-    if market_live and (v5x_on or v34_on):
+    if market_live and s2_on:
         ok2, out2 = psql_fn(
             "SELECT max(finished_at)::text FROM ops.scheduled_task_run"
-            # v5x_close_scan 是 CL-20261109-17 起的**主节奏**（60m 收盘 +10s），
-            # 漏掉它会让「收盘链停摆」这个故障完全不可见 —— 只剩下兜底的
-            # :05/:35 还能记 success，链路看起来一切正常。
-            " WHERE task_id IN ('v5x_close_scan','v5x_scan','fusion_scan') AND status='success'"
-            "   AND finished_at > now() - interval '2 days'")
+            # 12-12 后 S2 是唯一推送源：five_min_s2_scan 是主节奏（5m 收盘），
+            # brief/eod 是盘前/盘后兜底。旧判据只查 V5X 任务，切源后必然沉默。
+            " WHERE task_id IN ('five_min_s2_scan','five_min_s2_brief','five_min_s2_eod')"
+            "   AND status='success' AND finished_at > now() - interval '2 days'")
         if ok2 and out2.strip() and out2.strip() != "None":
             stall_h = _age_h(out2.strip())
             if stall_h is not None:

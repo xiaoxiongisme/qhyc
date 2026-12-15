@@ -7636,14 +7636,16 @@ def _c_push_log_retired(c: Ctx) -> tuple[bool, str, str, str]:
       A 库：任何 schema 下都不存在名为 fusion_push_log 的表/视图；
       B 码：``app/`` ``scripts/`` 下没有以 SQL 形式引用它的语句（FROM/INTO/JOIN/UPDATE/
         TABLE 前缀）—— 迁移目录豁免：迁移是历史记录，不回改；
-      C 判据：ops_monitor 的推送活性语句仍必须有 v5x_signal_log。
+      C 判据：ops_monitor 的推送活性语句必须查真实发送流水 ops.push_send_ledger，
+        且不得再拿已下线的 v5x_signal_log 当活性源（CL-20261215-02）。
 
     B 的后果不是「报错」而是「静默」：查一张不存在的表会让整条多列 SELECT 失败 →
     ``cols`` 为空 → ``silence_h=None`` → push_silence 既不告警也不报错，判据凭空消失。
 
     C 单独断言的道理同上：删表时最省事的做法是把整段判据一起注释掉，那会把
-    「信号发不出去」从「每 10 分钟误报」变成「永远沉默」——而沉默没人会抱怨，
-    也就永远不会被发现。
+    「推送发不出去」从「每 10 分钟误报」变成「永远沉默」——而沉默没人会抱怨，
+    也就永远不会被发现。12-12 后 V5X 已停，v5x_signal_log 只剩 replay 回放行，
+    继续拿它当活性源会双向失效：回放补录→误报，回放补完→永久沉默。
     """
     label = "已退役的 fusion_push_log 无残留（库对象/代码引用/监控判据仍在）"
     bad: list[str] = []
@@ -7690,11 +7692,17 @@ def _c_push_log_retired(c: Ctx) -> tuple[bool, str, str, str]:
     except OSError as exc:                                   # noqa: BLE001
         bad.append(f"读不到 ops_monitor.py：{type(exc).__name__}: {exc}")
     if src:
-        has_v5x = "FROM v5x_signal_log" in src
-        observed.append(f"monitor_v5x_source={'yes' if has_v5x else 'no'}")
-        if not has_v5x:
-            bad.append("ops_monitor 的推送活性判据不再查 v5x_signal_log → "
-                       "「信号发不出去」将永久沉默（比误报更危险）")
+        has_ledger = "FROM ops.push_send_ledger" in src
+        stale_v5x = "FROM v5x_signal_log" in src
+        observed.append("monitor_push_source={0}{1}".format(
+            "push_send_ledger" if has_ledger else "MISSING",
+            "/stale:v5x_signal_log" if stale_v5x else ""))
+        if not has_ledger:
+            bad.append("ops_monitor 的推送活性判据不查 ops.push_send_ledger → "
+                       "「推送发不出去」将永久沉默（比误报更危险）")
+        if stale_v5x:
+            bad.append("ops_monitor 仍拿已下线的 v5x_signal_log 当推送活性源 → "
+                       "回放补录会被误判为推送需求（CL-20261215-02）")
 
     return (not bad), label, " ".join(observed), ("" if not bad else "；".join(bad))
 
