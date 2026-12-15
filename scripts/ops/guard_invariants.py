@@ -2634,7 +2634,7 @@ def _c_mpr_dce_contract_continuity(c: Ctx) -> tuple[bool, str, str, str]:
             -- 假阳性（EG 持仓一个月涨 3 倍是真实行情）。允许 ≤12 天断档
             -- （覆盖春节 9 天休市），28 天缝隙不再参与对比。
             WHERE prev_sl > 10000
-              AND (trade_date - prev_dt) <= INTERVAL '12 days'
+              AND (trade_date - prev_dt) <= 12
               AND (sl < prev_sl * 0.3 OR sl > prev_sl * 3.0)
             ORDER BY 1,2 LIMIT 40
         """)
