@@ -732,6 +732,43 @@ def _c_ba_nonpositive_guarded(c: Ctx) -> tuple[bool, str, str, str]:
         "" if ok else f"比例运算风险：{obs}；log/除法类因子会因负价符号翻转或除零")
 
 
+def _c_data_anomaly_tickets_clean(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261216-05：数据质量工单积压受控、真异常不被历史噪音淹没。
+
+    2026-12-16 实证：open/pending 21092 条（17105 条超 30 天），其中
+    bar_* missing_bars 3987 条全为日检按自然日切分的夜盘假阳性（修复见
+    data_selfcheck.check_missing）。判据（此刻判定）：
+      · 超 30 天未处理 = 0（自动归档在跑）；
+      · 近 7 天新增未处理 = 0（新异常必须有人看，不能埋在几千条里）；
+      · 未处理总量 ≤ 500。
+    """
+    label = "数据质量工单积压受控（无超期未处理/近7天新增=0/在办≤500）"
+    try:
+        r = c.rows("""
+            SELECT count(*) FILTER (WHERE status IN ('pending', 'open')),
+                   count(*) FILTER (WHERE status IN ('pending', 'open')
+                                      AND created_at < now() - interval '30 days'),
+                   count(*) FILTER (WHERE status IN ('pending', 'open')
+                                      AND created_at > now() - interval '7 days'),
+                   count(*) FILTER (WHERE status IN ('pending', 'open')
+                                      AND created_at > now() - interval '30 days')
+            FROM public.anomaly_ticket
+        """)
+        active, stale30, fresh7, recent30 = (tuple(r[0]) if r else (0, 0, 0, 0))
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+    bad: list[str] = []
+    obs = (f"active={int(active)} stale30={int(stale30)} fresh7={int(fresh7)} "
+           f"recent30={int(recent30)}")
+    if int(stale30 or 0) > 0:
+        bad.append(f"超30天未处理 {int(stale30)} 条（自动归档未运行）")
+    if int(fresh7 or 0) > 0:
+        bad.append(f"近7天新增未处理工单 {int(fresh7)} 条（需人工复核）")
+    if int(active or 0) > 500:
+        bad.append(f"未处理工单积压 {int(active)} > 500")
+    return (not bad), label, obs, "；".join(bad)
+
+
 def _c_equity_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     """权益流必须够新、且**够长**——否则组合熔断是「开着但空转」。
 
@@ -14209,6 +14246,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # warn 而非 block：录权益是运营动作，且调度器已有每日一条 pushplus 提醒，
     # 守卫再报 block 只会重复轰炸。挂账后变 WAIVED，录满 20 天自动转 PASS。
     ("DATA-EQUITY-FRESH", "组合权益流新鲜", "warn", _c_equity_fresh),
+    # CL-20261216-05：异常工单不积压、近 7 天真异常不被历史噪音淹没。
+    ("DATA-ANOMALY-TICKETS-CLEAN", "数据质量工单积压受控（无超期/近7天新增=0/在办≤500）",
+     "block", _c_data_anomaly_tickets_clean),
     ("OPS-SWITCH-JOB-CONSIST", "开关表与任务字典同向", "block", _c_switch_job_consistency),
     # CL-20261206-07：人工信号不是SIM自动交易；三条断言分别钉物理隔离、
     # 扫描推送真接线、一次性回执安全。未配置公网地址时总开关必须关闭。

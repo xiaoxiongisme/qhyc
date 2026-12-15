@@ -23,6 +23,7 @@ from app.ingest.data_selfcheck import (
 
 
 class _Result:
+    rowcount = 0
     def __init__(self, rows):
         self._rows = rows
     def fetchall(self):
@@ -71,6 +72,8 @@ class FakeSession:
         self.tail_max = tail_max
         self.tickets = 0
         self.committed = 0
+        self.inserts = []
+        self.updates = 0
 
     # 2026-11-07 起 check_missing 取「近 N 个交易日」做基线，fake 需回报日历。
     _REF_DAYS = (date(2026, 9, 21), date(2026, 9, 22), date(2026, 9, 23),
@@ -104,6 +107,10 @@ class FakeSession:
             return _Result([(self.tail_max,)] if self.tail_max is not None else [(None,)])
         if "insert into anomaly_ticket" in s:      # 写工单
             self.tickets += 1
+            self.inserts.append(dict(p))
+            return _Result([])
+        if "update public.anomaly_ticket" in s:    # CL-20261216-05 超期工单归档
+            self.updates += 1
             return _Result([])
         return _Result([])
 
@@ -147,6 +154,22 @@ def test_run_alerts_when_enabled():
     res = run(sess, SelfCheckConfig(enabled=True), date(2026, 9, 28))
     assert res.get("skipped") is not True
     assert res["total"] >= 1
+
+
+def test_missing_checks_previous_complete_day():
+    """CL-20261216-05：缺失检查应针对上一完整交易日（09-25），而不是今日（09-28）。"""
+    sess = FakeSession(missing_rows=[("A888", 10)])
+    check_missing(sess, SelfCheckConfig(enabled=True), date(2026, 9, 28))
+    assert sess.inserts, "注入样本未写工单"
+    assert all(p["d"] == date(2026, 9, 25) for p in sess.inserts)
+    assert all("2026-09-25" in str(p.get("n", "")) for p in sess.inserts)
+
+
+def test_run_calls_stale_ticket_archive():
+    """run() 每次执行都应尝试归档超期工单（幂等旁路）。"""
+    sess = FakeSession(missing_rows=[("A888", 5)], zero_rows=[])
+    run(sess, SelfCheckConfig(enabled=True), date(2026, 9, 28))
+    assert sess.updates >= 1
 
 
 if __name__ == "__main__":

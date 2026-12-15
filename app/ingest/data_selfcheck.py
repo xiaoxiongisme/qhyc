@@ -198,7 +198,18 @@ def check_missing(session, cfg: SelfCheckConfig, trade_date: date) -> int:
     skipped: list[str] = []
     scope_on, vscope = _tradable_scope_vars(session)
     nb = max(3, int(cfg.baseline_days))
-    ref_days = _ref_trading_days(session, trade_date, nb)
+    # CL-20261216-05：被检查日 = **上一完整交易日的自然日历日**，不是今日。
+    # bar_* 的 bucket::date 是自然日：当晚 21:00 起的夜盘桶落在同一自然日，
+    # 而日检 17:35 时当晚夜盘尚未开始 → 今日的桶数必然历史完整日中位数少 2 根
+    # （A888 4 vs 6、SS888 6 vs 8、15m 15 vs 23），每晚约 18 个夜盘品种全假阳性。
+    # 上一交易日历日已完整（含其当晚夜盘桶），与其之前 nb 个交易日同口径可比。
+    _prev = _ref_trading_days(session, trade_date, nb + 1)
+    if _prev:
+        check_date = _prev[-1]
+        ref_days = _prev[:-1]
+    else:
+        check_date = trade_date
+        ref_days = _ref_trading_days(session, check_date, nb)
     for table, expect in cfg.expected_bars.items():
         tc = _time_col(session, table)
         if tc is None:
@@ -215,7 +226,7 @@ def check_missing(session, cfg: SelfCheckConfig, trade_date: date) -> int:
                     f"SELECT DISTINCT {tc}::date FROM {table} "
                     f"WHERE {tc} >= :d0 AND {tc} < :d "
                     f"ORDER BY 1 DESC LIMIT :nb"
-                ), {"d": trade_date, "d0": trade_date - timedelta(days=40),
+                ), {"d": check_date, "d0": check_date - timedelta(days=40),
                     "nb": nb}).scalars().all())
             except Exception as e:  # noqa: BLE001
                 session.rollback()
@@ -240,9 +251,9 @@ def check_missing(session, cfg: SelfCheckConfig, trade_date: date) -> int:
                 SELECT t.symbol, t.c, agg.m, agg.lo, agg.hi, agg.ndays
                 FROM daily t LEFT JOIN agg USING (symbol)
                 WHERE t.d = :d
-            """), {"d": trade_date,
-                   "d0": trade_date - timedelta(days=40),
-                   "d1": trade_date + timedelta(days=1),
+            """), {"d": check_date,
+                   "d0": check_date - timedelta(days=40),
+                   "d1": check_date + timedelta(days=1),
                    "scope_on": scope_on,
                    "vscope": vscope,
                    "ref_days": days}).fetchall()
@@ -267,8 +278,8 @@ def check_missing(session, cfg: SelfCheckConfig, trade_date: date) -> int:
                 unstable += 1
                 continue
             if c < float(m) * (1 - cfg.missing_pct_alarm):
-                _log_ticket(session, sym, trade_date, f"{table}.missing_bars",
-                            f"{table} {trade_date} 仅 {c} 根，近 {nb} 个交易日中位 {float(m):.0f} "
+                _log_ticket(session, sym, check_date, f"{table}.missing_bars",
+                            f"{table} {check_date} 仅 {c} 根，近 {nb} 个交易日中位 {float(m):.0f} "
                             f"（缺失 {1 - c/float(m):.1%}）",
                             diff=float(float(m) - c) / float(m))
                 n += 1
@@ -436,6 +447,38 @@ def check_layer_freshness(session, cfg: SelfCheckConfig, trade_date: date) -> in
     return bad
 
 
+#: CL-20261216-05：超期未处理工单自动归档阈值（天）。2026-12-16 实测 open/pending
+#: 21092 条，其中 17105 条已超过 30 天（2015-2026 历史回填单长期积压淹没真异常）。
+STALE_TICKET_DAYS = 30
+
+
+def close_stale_tickets(session, days: int = STALE_TICKET_DAYS) -> int:
+    """把超过 ``days`` 天仍 pending/open 的工单归档为 resolved（保留原 note 并加标记）。
+
+    不是删除：记录、diff、note 全部保留，只是退出「未处理」计数；之后新产生的
+    真异常才不会被几万条历史单淹没。异常不阻断日检。
+    """
+    try:
+        res = session.execute(text("""
+            UPDATE public.anomaly_ticket
+               SET status = 'resolved',
+                   resolved_at = now(),
+                   note = left(coalesce(note, '') || ' | auto-closed: stale >'
+                              || CAST(:days AS text) || 'd (CL-20261216-05)', 500)
+             WHERE status IN ('pending', 'open')
+               AND created_at < now() - (:days * interval '1 day')
+        """), {"days": int(days)})
+        session.commit()
+        return int(getattr(res, "rowcount", 0) or 0)
+    except Exception as e:  # noqa: BLE001
+        try:
+            session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.warning(f"[data_selfcheck] 过期工单自动收口失败：{e}")
+        return 0
+
+
 def run(session, cfg: SelfCheckConfig | None = None,
         trade_date: date | None = None) -> dict:
     """执行全部自检，返回 {检查项: 工单数}。cfg.enabled=False 时直接跳过。
@@ -450,6 +493,11 @@ def run(session, cfg: SelfCheckConfig | None = None,
         logger.info("[data_selfcheck] 已关闭（data_selfcheck.enabled=false）")
         return {"skipped": True}
     trade_date = trade_date or date.today()
+
+    # CL-20261216-05：每次日检先归档超过 30 天未处理的工单（历史噪音不淹真异常）。
+    _closed = close_stale_tickets(session)
+    if _closed:
+        logger.info(f"[data_selfcheck] 自动归档超期工单 {_closed} 条（>{STALE_TICKET_DAYS} 天未处理）")
 
     is_td = True
     try:
