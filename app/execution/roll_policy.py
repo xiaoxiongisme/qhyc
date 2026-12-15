@@ -157,9 +157,13 @@ def select_real_contract(session: Session, symbol: str, trade_date: date):
                     f"[caliber] {symbol} 反推陈旧 {inferred}@{inferred_date}，"
                     f"活跃合约解析失败（{type(exc).__name__}: {exc}），回退旧口径")
                 cts = []
-            pick = next((c for c in cts
-                         if str(c.get("variety_code") or "").upper() == product
-                         and str(c.get("symbol") or "").strip()), None)
+            _src_rank = {"inferred": 0, "underlying": 1, "active_oi": 2, "open_plan": 3}
+            candidates = [c for c in cts
+                          if str(c.get("variety_code") or "").upper() == product
+                          and str(c.get("symbol") or "").strip()]
+            pick = min(candidates,
+                       key=lambda c: (_src_rank.get(str(c.get("source") or ""), 9),
+                                      str(c.get("symbol") or ""))) if candidates else None
             if pick is not None:
                 logger.warning(
                     f"[caliber] {symbol}@{trade_date} 反推 {inferred}@{inferred_date} "
