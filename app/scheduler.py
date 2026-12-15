@@ -1924,6 +1924,12 @@ def _five_min_exit_job() -> None:
         return
 
     n_eval = n_exit = 0
+    # ★ 2026-12-15（CL-20261215-09）：单计划失败原来只留 ERROR 日志后
+    # 「跳过并继续下一计划」，ops_monitor / 守卫都没有这一项 → 持仓离场保护
+    # 可静默缺失（2026-12-14 夜盘 SH888 连续 4 次失败）。这里把失败计数
+    # 随作业返回值落到运行流水（task_registry 把 retval 写进 message），
+    # 让「离场失败」变成守卫能看见的事实。
+    failed_plans: list[str] = []
     try:
         with session_scope() as s:
             plans = exit_executor.open_plans(s)
@@ -2090,11 +2096,21 @@ def _five_min_exit_job() -> None:
                         logger.warning(f"[scheduler] 5m 离场推送失败 {sym}: {e}")
             except Exception as e:  # noqa: BLE001 —— 单计划失败不得饿死整池离场
                 logger.exception(f"[scheduler] 5m exit plan={plan.get('id')} {sym} 失败，跳过并继续下一计划：{e}")
+                failed_plans.append(f"{sym}#{plan.get('id')}:{str(e)[:80]}")
                 continue
     except Exception as e:  # noqa: BLE001
         logger.exception(f"[scheduler] 5m exit scan failed: {e}")
         raise
-    logger.info(f"[scheduler] 5m exit scan done evaluated={n_eval} exited={n_exit}")
+    logger.info(f"[scheduler] 5m exit scan done evaluated={n_eval} exited={n_exit} "
+                f"failed={len(failed_plans)}")
+    # 返回值会被 task_registry 写进 ops.scheduled_task_run.message（repr(retval)），
+    # 守卫 OPS-EXIT-SCAN-FAIL 据此判定"离场失败是否发生过"。
+    return {
+        "exit_plan_failed": len(failed_plans),
+        "exit_plan_ok": n_exit,
+        "exit_plan_eval": n_eval,
+        "exit_plan_failed_detail": failed_plans[:5],
+    }
 
 
 def _five_min_s2_brief_job() -> None:

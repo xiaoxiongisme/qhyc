@@ -10424,16 +10424,45 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     def _floor5(dt):
         return dt.replace(minute=(dt.minute // 5) * 5, second=0, microsecond=0)
 
+    def _aware(dt):
+        return dt if getattr(dt, "tzinfo", None) else dt.replace(tzinfo=_tz.utc)
+
+    # ★ 2026-12-15（CL-20261215-07）：期望基准改锚**合成水位**。
+    # 旧口径用 now-180s-5min 的"理论实时"当基准，但合成作业 minute_and_bars
+    # 按 :07/:37 节奏跑 → 守卫在 :20 跑时 :10 桶必然尚未合成（结构性假红；
+    # 2026-12-15 09:20 实测 FG888/MA888 bar=09:05 vs 期望 09:10，12:07 手跑同项 PASS）。
+    # 且"在途桶只容忍领先 1 根"：分钟层领先 2 根时（EB888 bar=09:20 vs 基准 09:10）
+    # 被判硬红。现口径：
+    #   exp = min(分钟层最新桶, 合成水位 covered_until)
+    #   bar ≥ exp → 追平或在途，不红；bar = exp-1 桶 → 合成节奏内，降级；
+    #   bar < exp-1 桶 → 真落后，红。
+    # 合成水位本身停滞 > 45min → 指向合成作业，另判红（避免"水位停摆→全绿"）。
     try:
         now = _dtm.now(_tz.utc)
-        # 最后一根「已收盘且过合成宽限」的桶
+    except Exception:  # noqa: BLE001
+        now = None
+    if now is None:
+        return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", "时钟不可用", ""
+    try:
+        water = c.scalar(
+            "SELECT covered_until FROM ops.bar_synth_watermark WHERE key = 'l1_bar_synth'")
+    except Exception:  # noqa: BLE001
+        water = None
+    try:
+        # 最后一根「已收盘且过合成宽限」的桶（保留为水位缺失时的兜底基准）
         ref = _floor5(now - _td(seconds=180)) - _td(minutes=5)
     except Exception:  # noqa: BLE001
         ref = None
-    # CL-20261124-02：合成器 DO UPDATE 写在途桶（bar 恰领先已收完桶一个 5m
-    # 网格），交易时段属正常中间态：不可出信号，但不算 block 故障。
-    # 扫描器已由 require_fresh_safe 跳过这类品种；守卫同样降级，仅对
-    # 真落后 / 领先>=2根 / 停更保持 block。
+    if water is None:
+        return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
+            "合成水位缺失", "ops.bar_synth_watermark 无 l1_bar_synth 行 → 合成作业异常"
+    w_rows = _aware(water)
+    if now - w_rows > _td(minutes=45):
+        return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
+            f"合成水位停滞 {(now - w_rows).total_seconds() / 60:.0f} 分钟", \
+            f"covered_until={w_rows:%Y-%m-%d %H:%M} 落后 >45min → 合成作业(minute_and_bars)异常"
+    # CL-20261124-02：合成器 DO UPDATE 写在途桶（bar 领先已收完桶）属正常中间态：
+    # 不可出信号，但不算 block 故障。扫描器已由 require_fresh_safe 跳过这类品种。
     in_progress = []
     hard_bad = []
     for r in rows:
@@ -10441,11 +10470,12 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         if mts is None or bk is None or ref is None:
             hard_bad.append((sym, mts, bk, ref))
             continue
-        m_rows = mts if mts.tzinfo else mts.replace(tzinfo=_tz.utc)
-        exp = min(_floor5(m_rows), ref)
-        if _floor5(bk) == exp:
+        m_rows = _aware(mts)
+        exp = min(_floor5(m_rows), _floor5(w_rows))
+        bk_f = _floor5(bk)
+        if bk_f >= exp:
             continue
-        if _floor5(bk) == exp + _td(minutes=5):
+        if bk_f == exp - _td(minutes=5):
             in_progress.append((sym, mts, bk, exp))
         else:
             hard_bad.append((sym, mts, bk, exp))
@@ -10457,6 +10487,109 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
             f"异常 {len(hard_bad)} 个", bad + " → 5m 策略必须跳过（CL-20261121-04）"
     return True, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
         f"{len(FIVE_MIN_POOL)}/{len(FIVE_MIN_POOL)} 追平(在途{len(in_progress)}, 基准桶={ref:%H:%M})", ""
+
+
+def _c_dr_restore_drill(c: Ctx) -> tuple[bool, str, str, str]:
+    """灾备可恢复性：备份「成功」不等于「可恢复」，必须有可验证的演练记录。
+
+    ★ 2026-12-15（CL-20261215-08）
+    周备份 weekly_pgdump.sh 的校验只有 `pg_restore --list`（TOC 可解析），
+    **从未真正恢复过**；pg_dump 连续 4 个周日输出"circular foreign-key
+    constraints … may not be able to restore"警告（hypertable/chunk/continuous_agg），
+    从未被处理。实测：schema 恢复到空库后 hypertable 数=0、通过父表查不到任何
+    K 线；族级恢复 923 万行 → 18.9 万行。
+    本守卫消费 scripts/ops/dr_restore_drill.sh 的演练记录：
+      * status=ok 且覆盖率 ≥ 99% 且 hypertable 数 > 0 且在 35 天内 → PASS；
+      * 有记录但失败 / 覆盖率不足 / 超期 → FAIL（block）；
+      * 完全没有记录 → PASS（缺席由 OPS-DR-RESTORE-DRILL-PRESENT 以 warn 提示）。
+    """
+    try:
+        rows = c.rows("""
+            SELECT drilled_at, src_rows, restored_rows, coalesce(coverage, 0),
+                   hypertables_src, hypertables_dst, status, coalesce(detail, '')
+            FROM ops.dr_restore_drill
+            ORDER BY drilled_at DESC LIMIT 1
+        """)
+    except Exception as exc:  # noqa: BLE001
+        return False, "灾备恢复演练通过（可恢复性可验证）", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:150]}"
+    if not rows:
+        return True, "灾备恢复演练通过（可恢复性可验证）", "尚无演练记录", \
+            "由 OPS-DR-RESTORE-DRILL-PRESENT 提示缺席"
+    r = rows[0]
+    drilled_at, src, dst, cov, ht_src, ht_dst, status, detail = r
+    from datetime import datetime as _dtm, timezone as _tz
+
+    now = _dtm.now(_tz.utc)
+    at = drilled_at if getattr(drilled_at, "tzinfo", None) else drilled_at.replace(tzinfo=_tz.utc)
+    age_d = (now - at).total_seconds() / 86400.0
+    cov_f = float(cov or 0)
+    ok = (str(status) == "ok" and cov_f >= 0.99 and int(ht_dst or 0) > 0 and age_d <= 35)
+    observed = (f"status={status} 覆盖率={cov_f:.4f} 行 {int(src or 0)}→{int(dst or 0)} "
+                f"hypertable {int(ht_src or 0)}→{int(ht_dst or 0)}")
+    if ok:
+        return True, "灾备恢复演练通过（可恢复性可验证）", observed, \
+            f"演练于 {at:%Y-%m-%d %H:%M}（{age_d:.1f} 天前）"
+    return False, "灾备恢复演练通过（可恢复性可验证）", observed, \
+        f"演练于 {at:%Y-%m-%d %H:%M}（{age_d:.1f} 天前）；{str(detail)[:200]}"
+
+
+def _c_dr_restore_drill_present(c: Ctx) -> tuple[bool, str, str, str]:
+    """灾备演练记录必须在 35 天内出现一次（缺席 = warn，不 block）。
+
+    没有演练记录意味着"灾备可恢复性至今未被验证"——这正是本轮发现的状态，
+    必须在台账上显性存在，而不是靠"备份每周成功"来自我安慰。
+    """
+    try:
+        last = c.scalar("SELECT max(drilled_at) FROM ops.dr_restore_drill")
+    except Exception as exc:  # noqa: BLE001
+        return False, "灾备演练记录存在且不过期", "查询失败", f"{type(exc).__name__}"
+    if last is None:
+        return False, "灾备演练记录存在且不过期", "无演练记录", \
+            "scripts/ops/dr_restore_drill.sh 从未成功执行 → 灾备可恢复性至今未验证"
+    from datetime import datetime as _dtm, timezone as _tz
+
+    now = _dtm.now(_tz.utc)
+    at = last if getattr(last, "tzinfo", None) else last.replace(tzinfo=_tz.utc)
+    age_d = (now - at).total_seconds() / 86400.0
+    return age_d <= 35, "灾备演练记录存在且不过期", \
+        f"最近演练 {at:%Y-%m-%d %H:%M}（{age_d:.1f} 天前）", ""
+
+
+def _c_exit_scan_fail(c: Ctx) -> tuple[bool, str, str, str]:
+    """离场扫描失败必须被看见：近 24h 内 five_min_exit_scan 报告过失败即 FAIL。
+
+    ★ 2026-12-15（CL-20261215-09）
+    2026-12-14 夜盘 five_min_exit_scan 连续 4 次失败（SH888 计划，5m 桶不完整），
+    原实现只留 ERROR 日志后「跳过并继续下一计划」，而 ops_monitor 与守卫都没有
+    这一项 → 持仓离场保护可静默缺失，无人知晓。fail-loud 只写日志不算防护。
+    作业现在把失败计数随返回值写入运行流水 message，本守卫据此判定。
+    """
+    import re as _re
+
+    try:
+        rows = c.rows("""
+            SELECT started_at, coalesce(message, '')
+            FROM ops.scheduled_task_run
+            WHERE task_id = 'five_min_exit_scan'
+              AND started_at > now() - interval '24 hours'
+            ORDER BY started_at DESC
+        """)
+    except Exception as exc:  # noqa: BLE001
+        return False, "离场扫描失败可被守卫看见", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:150]}"
+    bad = []
+    pat = _re.compile(r"['\"]?exit_plan_failed['\"]?\s*[:=]\s*(\d+)")
+    for r in rows:
+        m = pat.search(str(r[1] or ""))
+        if m and int(m.group(1)) > 0:
+            bad.append((r[0], int(m.group(1)), str(r[1])[:120]))
+    if not bad:
+        return True, "离场扫描失败可被守卫看见", f"近 24h {len(rows)} 次运行无失败", ""
+    worst = max(bad, key=lambda x: x[1])
+    return False, "离场扫描失败可被守卫看见", \
+        f"近 24h {len(bad)} 次运行有离场计划失败（最多 {worst[1]} 个/次，最近 {worst[0]}）", \
+        f"{worst[2]}"
 
 
 def _c_5m_bar_grid(c: Ctx) -> tuple[bool, str, str, str]:
@@ -13513,6 +13646,15 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261110-12：11-06 DCE 11 个合约数值腰斩，品种数型监控全 PASS。
     ("OPS-MPR-DCE-CONTRACT-CONTINUITY", "DCE 会员持仓逐合约规模连续（无腰斩/暴涨）",
      "block", _c_mpr_dce_contract_continuity),
+    # ★ 2026-12-15（CL-20261215-08）：灾备可恢复性——备份"成功"≠"可恢复"。
+    # 恢复演练失败/覆盖率不足 = block；演练记录缺席 = warn（显性化"未验证"）。
+    ("OPS-DR-RESTORE-DRILL", "灾备恢复演练通过（可恢复性可验证）",
+     "block", _c_dr_restore_drill),
+    ("OPS-DR-RESTORE-DRILL-PRESENT", "灾备演练记录存在且不过期",
+     "warn", _c_dr_restore_drill_present),
+    # ★ 2026-12-15（CL-20261215-09）：离场失败不得静默降级。
+    ("OPS-EXIT-SCAN-FAIL", "离场扫描失败可被守卫看见",
+     "block", _c_exit_scan_fail),
     # CL-20261122-04：退场豁免是放宽判据，必须有真实引用断言锁住——
     # 既防「定义了没接线」，也防条件被悄悄放宽到放过采集坏值。
     ("OPS-MPR-EXIT-EXEMPTION-WIRED", "DCE 退场豁免真接线且坏值不放行",
