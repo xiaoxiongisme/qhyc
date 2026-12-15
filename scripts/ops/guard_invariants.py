@@ -11472,8 +11472,9 @@ def _c_5m_hot_contract_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     合约抓取全市场 629 合约（70-150s/轮）移冷层后，热路径只采 S2∪默认池当前
     主力合约 + 开放离场计划 ``real_symbol``（约 50 个）。本守卫防「热层漏接导致
     离场取价/换月推断读到隔夜合约分钟」：
-      1. 采集时段内，每个热品种当前主力合约的 contract 最新分钟，与同品种
-         continuous 最新分钟差距 ≤15 分钟（continuous 本身停更的品种跳过）；
+      1. 采集时段内，每个热路径解析出的真实合约（与 ``resolve_hot_contracts`` 同源，
+         不再盲信可能停更的 ``dim_main_contract_inferred``）的最新 contract 分钟，
+         与同品种 continuous 最新分钟差距 ≤15 分钟（continuous 停更的品种跳过）；
       2. 最近一个 5m 闭合桶时点之后，``ops.l0_ingest_audit`` 必须有 ``mode=hot``
          的新记录（本轮进行中留 120s 宽限；开盘首 20 分钟宽限）；
       3. 最近一次热抓取 ``diag.missing_varieties`` 必须为空（有品种解析不到主力）。
@@ -11504,21 +11505,25 @@ def _c_5m_hot_contract_fresh(c: Ctx) -> tuple[bool, str, str, str]:
 
     vs = list(hot_varieties())
     try:
-        irows = c.rows("""
-            SELECT DISTINCT ON (variety_code) variety_code, inferred_symbol
-            FROM l3_ref.dim_main_contract_inferred
-            WHERE trade_date <= (now() AT TIME ZONE 'Asia/Shanghai')::date
-              AND upper(variety_code) = ANY(:vs)
-            ORDER BY variety_code, trade_date DESC
-        """, vs=vs)
-        inf = {str(v).upper(): str(s).strip().upper() for v, s in irows if s}
-        missing_inf = sorted(set(vs) - set(inf))
-        cont_syms = [f"{v}888" for v in inf]
+        from app.core.db import session_scope as _scope
+        from app.ingest.contract_hot import resolve_hot_contracts as _resolve
+        with _scope() as _s:
+            contracts, diag = _resolve(_s, varieties=tuple(vs))
+        targets: list[tuple[str, str]] = []
+        for ct in contracts:
+            sym = str(ct.get("symbol") or "").strip().upper()
+            vc = str(ct.get("variety_code") or "").strip().upper()
+            if sym and vc:
+                targets.append((vc, sym))
+        # 去重后保持稳定
+        targets = sorted(set(targets))
+        all_vs = sorted({v for v, _ in targets} | set(vs))
+        cont_syms = [f"{v}888" for v in all_vs]
         krow = c.rows(
             "SELECT symbol, max(ts) FROM l0_raw.minute_bar "
             "WHERE layer='contract' AND symbol = ANY(:syms) "
             "AND ts >= now() - interval '2 days' GROUP BY symbol",
-            syms=sorted(set(inf.values())))
+            syms=sorted({s for _, s in targets}))
         km = {str(s).upper(): _aware(t) for s, t in krow if t is not None}
         crow = c.rows(
             "SELECT symbol, max(ts) FROM public.minute_bar "
@@ -11535,11 +11540,12 @@ def _c_5m_hot_contract_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:160]}"
 
     bad: list[str] = []
-    if missing_inf:
-        bad.append(f"缺主力推断 {len(missing_inf)} 品种：{','.join(missing_inf[:8])}")
+    missing_var = list(diag.get("missing_varieties") or []) if isinstance(diag, dict) else []
+    if missing_var:
+        bad.append(f"热主力解析缺 {len(missing_var)} 品种：{','.join(map(str, missing_var[:8]))}")
     fresh_n = recent_n = 0
     max_gap = 0.0
-    for v, csym in inf.items():
+    for v, csym in targets:
         cont = cm.get(v)
         if cont is None:
             continue
@@ -11585,7 +11591,7 @@ def _c_5m_hot_contract_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     elif grace:
         heartbeat = "grace"
 
-    obs = (f"热品种={len(vs)} 活跃中={recent_n} 新鲜={fresh_n} "
+    obs = (f"热品种={len(vs)} 合约数={len(targets)} 活跃中={recent_n} 新鲜={fresh_n} "
            f"最大落后={max_gap:.0f}min 心跳={heartbeat}")
     if bad:
         return False, label, obs, "；".join(bad[:8])
