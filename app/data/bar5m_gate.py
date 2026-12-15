@@ -215,10 +215,20 @@ def require_fresh_safe(
     rows = evaluate(symbols, minute_max, bar_max, now, max_age_min)
     checked: list[SymbolFreshness] = []
     for row in rows:
-        if row.ok and session is not None and row.expected is not None:
-            status = bucket_minute_status(session, row.symbol, row.expected)
+        # CL-20261215-10：合成器会写在途桶（IN_PROGRESS，bar 领先已收完桶恰好一格）。
+        # 生产扫描（带 session）只要**期望闭合桶**的分钟集合完整，就放行该品种，
+        # 由消费方按闭合桶截断 bars 后再算指标/信号（不再整品种被在途桶阻断）。
+        # 无 session 的纯离线调用保留旧语义（IN_PROGRESS 不放行，单测钉死）。
+        if (row.ok or (row.status == "IN_PROGRESS" and session is not None)) \
+                and row.expected is not None:
+            if session is not None:
+                status = bucket_minute_status(session, row.symbol, row.expected)
+            else:
+                status = "OK"
             if status != "OK":
                 row = replace(row, status=status, ok=False)
+            elif row.status == "IN_PROGRESS":
+                row = replace(row, status="OK", ok=True)
         checked.append(row)
         if not row.ok:
             logger.warning(
@@ -258,3 +268,67 @@ SELECT symbol, max(bucket) FROM l1_mkt.bar_5m
 WHERE symbol = ANY(:syms) AND bucket >= now() - make_interval(days => :days)
 GROUP BY symbol
 """
+
+
+def wait_closed_bucket_ready(target_bucket,
+                             timeout_sec: float = 75.0,
+                             poll_sec: float = 0.5) -> tuple[str, datetime | None]:
+    """等待本轮目标闭合桶的合成水位就绪（CL-20261215-10）。
+
+    扫描作业与 ``minute_and_bars`` 同在 */5 触发；扫描必须先等这一轮合成完成，
+    否则只能读到上一桶（LAGGING）或合成器的在途桶。就绪判据全部取自
+    ``ops.bar_synth_watermark``（advance_watermark 只在追平校验通过后写）：
+
+      * ``covered_until >= target_bucket`` → ``"ready"``：目标桶的最后一分钟已到达
+        并通过合成校验，bar_5m 已含目标闭合桶；
+      * 本轮合成已完成（``last_success_at >= target_bucket``）但水位仍 < 目标桶 →
+        ``"round_done"``：说明源数据在目标桶上确实缺分钟（如 akshare 13:41-13:46
+        类系统缺口），调用方应干净跳过本轮而不是超时告警/重复评估旧桶；
+      * 超时 → ``"timeout"``：合成作业未在本轮完成（故障），由调用方 fail-loud。
+
+    以「目标桶边界时刻」而不是调用线程启动时刻作本轮判据：扫描线程可能晚于
+    合成完成才被调度启动，用启动时刻会把已经结束的本轮误判成还没开始。
+    返回 ``(状态, covered_until)``；时间统一换算为 aware（Asia/Shanghai 比较）。
+    """
+    import time as _time
+    from datetime import timezone
+    from zoneinfo import ZoneInfo
+
+    from app.core.db import session_scope
+    from sqlalchemy import text
+
+    sh = ZoneInfo("Asia/Shanghai")
+
+    def _aware(dt: datetime | None) -> datetime | None:
+        if dt is None:
+            return None
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc).astimezone(sh)
+        return dt.astimezone(sh)
+
+    tb = _aware(target_bucket)
+    if tb is None:
+        return "timeout", None
+    deadline = _time.monotonic() + max(0.1, float(timeout_sec))
+    last = None
+    while True:
+        try:
+            with session_scope() as s:
+                row = s.execute(text(
+                    "SELECT covered_until, last_success_at "
+                    "FROM ops.bar_synth_watermark WHERE key = 'l1_bar_synth'"
+                )).first()
+        except Exception as exc:  # noqa: BLE001 —— 水位表不可用不能静默当就绪
+            logger.warning(f"[5M-P0A] 读取合成水位失败：{type(exc).__name__}: {exc}")
+            row = None
+        if row is not None:
+            cov = _aware(row[0])
+            last = cov if last is None or (cov is not None and cov > last) else last
+            if cov is not None and cov >= tb:
+                return "ready", cov
+            done = _aware(row[1])
+            if done is not None and done >= tb:
+                return "round_done", last
+        if _time.monotonic() >= deadline:
+            return "timeout", last
+        _time.sleep(max(0.05, float(poll_sec)))

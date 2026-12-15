@@ -23,7 +23,9 @@ from app.core.logging import logger  # CL-20261125-01：下方 no-fresh 分支�
 
 from app.data.bar5m_gate import require_fresh
 from app.strategies.five_min.engine import ExitPlan, lot_size
-from app.strategies.five_min.indicators import DEFAULT_CFG, attach_indicators
+from app.strategies.five_min.indicators import (
+    DEFAULT_CFG, attach_indicators, beijing_naive,
+)
 from app.strategies.five_min.signals import scan_signals
 
 DEFAULT_SYMBOLS = ("EB888", "SR888", "FG888", "JD888", "MA888",
@@ -172,7 +174,7 @@ def scan_once(
     bm: dict[str, datetime] = {}
     # 新鲜度门用轻量 SQL，不先加载 1200 根 bar（fail-fast）。
     from app.data.bar5m_gate import (
-        load_bar5m_max, load_minute_max, require_fresh_safe,
+        complete_bucket, load_bar5m_max, load_minute_max, require_fresh_safe,
     )
 
     mm = load_minute_max(session, syms)
@@ -216,6 +218,15 @@ def scan_once(
         if bars.empty or "ts" not in bars:
             continue
         bars = bars.rename(columns={"ts": "dt"})
+        # CL-20261215-10：只消费已闭合桶。合成器会在途桶也写入 bar_5m（IN_PROGRESS
+        # 半截 bar），若喂给指标/信号会产幽灵信号；门已放行「期望闭合桶分钟齐全」
+        # 的品种，这里把 > 闭合桶 的在途行截掉，后续指标与信号只看闭合桶。
+        closed = complete_bucket(mm.get(sym))
+        if closed is not None and not bars.empty:
+            dt_bj = beijing_naive(bars["dt"])
+            bars = bars.loc[dt_bj.notna() & (dt_bj <= closed)].reset_index(drop=True)
+        if bars.empty:
+            continue
         if "ts" in daily:
             daily = daily.rename(columns={"ts": "dt"})
         ctx = attach_indicators(bars, daily, p)

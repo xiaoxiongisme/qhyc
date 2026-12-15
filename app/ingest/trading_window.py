@@ -77,6 +77,47 @@ def is_collection_window(now: datetime | None = None) -> bool:
     return False
 
 
+def is_cold_layer_window(now: datetime | None = None) -> bool:
+    """冷层维护窗口（CL-20261215-10）：只在休盘时段跑全市场合约抓取/指数扩展等重任务。
+
+    用户拍板的三段（Asia/Shanghai，按墙钟，接受跨周末）：
+      * 02:30 <= t < 08:50 —— 夜盘（最晚 02:30）收盘后、日盘开盘前；
+      * 12:00 <= t < 13:00 —— 午休中段；
+      * 16:00 <= t < 20:00 —— 日盘收盘后、夜盘开盘前。
+    不按交易日历过滤：周五夜盘延续到周六 02:30，02:30 后这一轮必须能采到
+    周五夜盘尾段数据（否则周末前最后一批合约分钟缺失）。
+    """
+    if now is None:
+        now = datetime.now(_SH_TZ)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=_SH_TZ)
+    n = now.astimezone(_SH_TZ)
+    hm = n.hour * 60 + n.minute
+    return (150 <= hm < 530) or (720 <= hm < 780) or (960 <= hm < 1200)
+
+
+def is_bucket_close_boundary(now: datetime | None = None) -> bool:
+    """当前墙钟是否恰为一个会话 5m 桶的收盘边界（CL-20261215-10）。
+
+    5m 策略只应在「刚收完一根完整桶」的时点评估：闭市/午休/小节休息/开盘瞬间
+    （09:00、13:30、21:00）没有新桶收盘，扫描只会重复评估旧 bar 或读在途数据。
+    日盘桶终点：09:05..10:15、10:35..11:30、13:35..15:00；
+    夜盘桶终点：21:05..23:55、00:00..02:30（不同品种收盘不同，由逐品种门兜底）。
+    分钟数不是 5 的倍数直接 False。
+    """
+    if now is None:
+        now = datetime.now(_SH_TZ)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=_SH_TZ)
+    n = now.astimezone(_SH_TZ)
+    if n.minute % 5 != 0:
+        return False
+    hm = n.hour * 60 + n.minute
+    day = (545 <= hm <= 615) or (635 <= hm <= 690) or (815 <= hm <= 900)
+    night = (1265 <= hm <= 1439) or (0 <= hm <= 150)
+    return bool(day or night)
+
+
 def describe(now: datetime | None = None) -> str:
     """给日志用的一句话说明（含时段与星期）。"""
     if now is None:

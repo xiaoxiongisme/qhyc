@@ -81,6 +81,12 @@ def test_exit_job_isolates_single_bad_plan(monkeypatch):
     monkeypatch.setenv("EXECUTION_BROKER", "sim")
     import app.ingest.trading_window as tw
     monkeypatch.setattr(tw, "is_hourly_collection_allowed", lambda _now: True)
+    # CL-20261215-10：离场作业增加闭合桶门 + 合成水位等待；单测只验「单计划失败隔离」，
+    # 用桩让它直接进入 plan 循环（否则在非边界时点会干净跳过、calls=[]）。
+    import app.data.bar5m_gate as gate
+    monkeypatch.setattr(tw, "is_bucket_close_boundary", lambda _now: True)
+    monkeypatch.setattr(gate, "wait_closed_bucket_ready",
+                        lambda *_a, **_k: ("ready", None))
     plans = [{"id": i, "symbol_continuous": "RB888", "status": "EXIT_PENDING",
               "close_order_id": 10 + i, "close_kind": "TRAIL", "lots_open": 1,
               "lots": 1, "entry_px": 100.0, "exit_avg_px": None,

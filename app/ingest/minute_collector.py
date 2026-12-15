@@ -122,6 +122,14 @@ class MinuteCollector:
         """释放资源（C9 后无外部连接需关闭，保留接口以兼容调用方）。"""
         return
 
+    def collected_max_ts(self):
+        """本轮实际抓到的最新一分钟时间戳（终点标签口径；无行返回 None）。
+
+        CL-20261215-10：minute_and_bars 用它判定「本轮目标闭合桶的最后一分钟是否
+        已从源到达」——未到达则短重试，避免把 4/5 分钟的残桶当闭合桶合成。
+        """
+        return self._guard.get("max_ts")
+
     # ---------- 公开 API ----------
     def collect_symbol(
         self, spec: MainContractSpec, data_length: int = 5000,

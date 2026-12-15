@@ -40,7 +40,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -51,7 +53,198 @@ from app.ingest.contract_minute_collector import (  # noqa: E402
     ContractMinuteCollector,
     load_watermarks,
 )
-from app.ingest.trading_window import describe, is_collection_window  # noqa: E402
+from app.ingest.trading_window import (  # noqa: E402
+    describe, is_bucket_close_boundary, is_cold_layer_window, is_collection_window,
+)
+
+_SH_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def _run_hot(args: argparse.Namespace) -> int:
+    """热路径：仅采 S2∪默认池当前主力真实合约 + 开放离场计划 real_symbol（约 50 个）。
+
+    CL-20261215-10：每 5 分钟一轮，只在 5m 闭合桶时点运行；在源发布边界分钟后再
+    采集（``--hot-delay-sec``，默认 4s），一次把该桶 5 根分钟全部补齐写入，
+    供 5m 离场取价（contract 层 5/5 完整桶）与换月/执行元数据使用。
+    """
+    import time as _time
+
+    now = datetime.now(_SH_TZ)
+    if not is_collection_window(now):
+        print("[fetch_contract_hot] " + json.dumps(
+            {"gated": True, "reason": "非采集窗口", "now": describe(now)},
+            ensure_ascii=False), flush=True)
+        return 0
+    if not is_bucket_close_boundary(now):
+        print("[fetch_contract_hot] " + json.dumps(
+            {"gated": True, "reason": "非 5m 闭合桶时点", "now": describe(now)},
+            ensure_ascii=False), flush=True)
+        return 0
+    delay = max(0.0, float(getattr(args, "hot_delay_sec", 4.0) or 0.0))
+    if delay and now.second < delay + 1:
+        _time.sleep(delay + 0.5 - now.second)
+
+    from app.ingest.contract_hot import resolve_hot_contracts
+    from sqlalchemy import text
+
+    target_min = now.replace(second=0, microsecond=0)
+    incremental = not (args.force or args.no_incremental)
+    with session_scope() as s:
+        contracts, diag = resolve_hot_contracts(s)
+        if not contracts:
+            print("[fetch_contract_hot] 热合约清单为空（fail-loud）", file=sys.stderr)
+            return 2
+        # 边界分钟后源发布可能晚 1-5s：首轮若目标分钟尚未到齐，只对缺失合约
+        # 2s 后重试（最多 3 次采集）。不是静默接受 4/5 残桶——残桶会让离场
+        # 取价被迫回退 6 桶，甚至全缺时 fail-loud 拒单。
+        pending = list(contracts)
+        all_missing: list[str] = []
+        agg: dict = {}
+        attempts = 0
+        for attempt in range(1, 4):
+            attempts = attempt
+            wm = None
+            if incremental:
+                wm = load_watermarks(
+                    s, [c["symbol"] for c in pending],
+                    lookback_days=_lookback_days(args),
+                )
+            st = ContractMinuteCollector(
+                s, workers=args.workers, pause_sec=args.pause_sec
+            ).collect(pending, dry_run=args.dry_run, watermarks=wm,
+                      incremental=incremental)
+            for k in ("ok", "failed", "rows", "submitted", "rows_fetched",
+                      "rows_skipped", "n_skipped_cross_src"):
+                agg[k] = agg.get(k, 0) + int(st.get(k) or 0)
+            agg["guard_failed"] = bool(agg.get("guard_failed") or st.get("guard_failed"))
+            agg["incremental"] = bool(st.get("incremental"))
+            agg["watermarks"] = len(wm or {})
+            agg["seconds"] = round(
+                float(agg.get("seconds") or 0) + float(st.get("seconds") or 0), 1)
+            agg["errors"] = list(agg.get("errors") or []) + list(st.get("errors") or [])
+            if args.dry_run or not pending:
+                all_missing = []
+                break
+            have_rows = s.execute(text(
+                "SELECT DISTINCT symbol FROM l0_raw.minute_bar "
+                "WHERE layer = 'contract' AND ts = :t AND symbol = ANY(:syms)"),
+                {"t": target_min, "syms": [c["symbol"] for c in pending]}).all()
+            have = {str(r[0]) for r in have_rows}
+            missing_syms = sorted(c["symbol"] for c in pending
+                                  if c["symbol"] not in have)
+            all_missing = missing_syms
+            if not missing_syms:
+                break
+            if attempt >= 3:
+                logger.warning(
+                    f"[fetch_contract_hot] 目标分钟 {target_min:%H:%M} 缺 "
+                    f"{len(missing_syms)} 合约（重试 3 次后仍缺，可能该时段休市）："
+                    f"{missing_syms[:8]}")
+                print("[fetch_contract_hot] " + json.dumps({
+                    "target_minute": f"{target_min:%H:%M}",
+                    "missing_target": len(missing_syms),
+                    "missing_sample": missing_syms[:8],
+                }, ensure_ascii=False), flush=True)
+                break
+            print(
+                f"[fetch_contract_hot] 等待目标分钟 {target_min:%H:%M} 发布"
+                f"（第 {attempt} 次采集仍缺 {len(missing_syms)}/{len(pending)} 合约，"
+                f"2s 后重试）", flush=True)
+            _time.sleep(2.0)
+            want = set(missing_syms)
+            pending = [c for c in contracts if c["symbol"] in want]
+        stats = {
+            "contracts": len(contracts),
+            "ok": agg.get("ok", 0),
+            "failed": agg.get("failed", 0),
+            "rows": agg.get("rows", 0),
+            "submitted": agg.get("submitted", 0),
+            "rows_fetched": agg.get("rows_fetched", 0),
+            "rows_skipped": agg.get("rows_skipped", 0),
+            "n_skipped_cross_src": agg.get("n_skipped_cross_src", 0),
+            "guard_failed": bool(agg.get("guard_failed")),
+            "incremental": bool(agg.get("incremental")),
+            "watermarks": agg.get("watermarks", 0),
+            "seconds": agg.get("seconds", 0),
+            "errors": list(agg.get("errors") or [])[:20],
+            "attempts": attempts,
+            "missing_target": len(all_missing),
+            "target_minute": f"{target_min:%Y-%m-%d %H:%M}",
+        }
+        stats.update({
+            "mode": "hot", "dry_run": args.dry_run, "gated": False,
+            "force": bool(args.force), "diag": diag,
+        })
+        print("[fetch_contract_hot] " + json.dumps(stats, ensure_ascii=False, default=str),
+              flush=True)
+        from app.ingest.l0_write_guard import record_ingest_audit
+
+        record_ingest_audit(
+            "contract",
+            {
+                "n_symbols": stats.get("contracts", 0),
+                "n_candidates": stats.get("rows_fetched", 0),
+                "n_written": stats.get("submitted", 0),
+                "n_skipped_cross_src": stats.get("n_skipped_cross_src", 0),
+                "max_lookback_bars": 0, "min_ts": None, "max_ts": None,
+            },
+            {
+                "guard_failed": bool(stats.get("guard_failed")),
+                "incremental": bool(stats.get("incremental")),
+                "dry_run": bool(args.dry_run),
+                "mode": "hot",
+                "attempts": attempts,
+                "missing_target": len(all_missing),
+                "missing_varieties": diag.get("missing_varieties", []),
+            },
+        )
+        return 0 if stats["ok"] > 0 else 1
+
+
+def _run_cold_index() -> None:
+    """冷层：扩展 XXXX8888 指数层分钟 → 增量合成 L1（含 index 层）。
+
+    原在 minute_and_bars 热路径内每轮跑（≈33s，且依赖全市场合约层）；移入冷层
+    后只在休盘窗口执行：先由同一轮冷层全市场合约抓取把合约分钟补齐，再扩展
+    指数层并合成四张 bar 表。整段（extend + purge + synth）持同一把
+    ``minute_pipeline_lock``，与 minute_and_bars / 其它合成就串行，避免扩展只写了
+    一半 index 分钟时合成读到半截数据（02:30 边界与夜盘尾轮重叠时尤其重要）。
+    """
+    import subprocess
+
+    from app.data.tradable_scope import load_scope
+    from app.ingest.synthesizer import (
+        minute_pipeline_lock, purge_recent_buckets, resolve_synth_window,
+        synthesize_bars_incremental,
+    )
+
+    repo = Path(__file__).resolve().parents[1]
+    with minute_pipeline_lock():
+        try:
+            p = subprocess.run(
+                [sys.executable, "scripts/ops/extend_index_8888.py"],
+                cwd=str(repo), capture_output=True, text=True, timeout=1800,
+            )
+            tail = (p.stdout or "").strip().splitlines()[-3:]
+            print(f"[cold_index] extend_index_8888 rc={p.returncode} "
+                  f"{' | '.join(tail)}", flush=True)
+            if p.returncode not in (0, 2):
+                logger.error(f"[cold_index] extend_index_8888 失败 rc={p.returncode}: "
+                             f"{(p.stderr or '')[-400:]}")
+                print(f"[cold_index] stderr={(p.stderr or '')[-400:]}", flush=True)
+        except Exception as exc:  # noqa: BLE001 —— 失败不阻断后续合成，但必须打印留痕
+            logger.error(f"[cold_index] extend_index_8888 异常：{type(exc).__name__}: {exc}")
+            print(f"[cold_index] extend_exc={type(exc).__name__}: {exc}", flush=True)
+
+        with session_scope() as s:
+            scope = load_scope(s)
+            since_sess, wm_src = resolve_synth_window(s, days_back=3)
+            purge_recent_buckets(s, days_back=4, scope=scope,
+                                 since_session=since_sess)
+            stats = synthesize_bars_incremental(
+                s, days_back=3, scope=scope, since_session=since_sess)
+    print(f"[cold_index] synth done since={since_sess:%F %H:%M}({wm_src}) "
+          f"stats={stats}", flush=True)
 
 
 def _gate_enabled(args: argparse.Namespace) -> bool:
@@ -96,10 +289,31 @@ def main() -> int:
                     help="只跳过水位线过滤，保留门控（等价于全量提交）")
     ap.add_argument("--watermark-lookback-days", type=int, default=0,
                     help="水位线查询回看天数（0=读配置，默认 8）")
+    # ---- CL-20261215-10 热/冷分层 ----
+    ap.add_argument("--hot", action="store_true",
+                    help="热路径：仅采 S2∪默认池当前主力真实合约 + 开放离场计划 real_symbol")
+    ap.add_argument("--hot-delay-sec", type=float, default=4.0,
+                    help="热路径在 5m 边界后延迟多少秒再抓（等源发布边界分钟，默认 4）")
+    ap.add_argument("--cold-only", action="store_true",
+                    help="冷路径：仅在休盘冷层窗口（02:30-08:50 / 12:00-13:00 / 16:00-20:00）跑全市场")
+    ap.add_argument("--with-index", action="store_true",
+                    help="冷路径采集后追加 extend_index_8888 + L1 增量合成")
     args = ap.parse_args()
 
-    # 1) 交易时段门控：必须放在任何网络/DB 操作之前
-    if _gate_enabled(args) and not is_collection_window():
+    if args.hot:
+        return _run_hot(args)
+
+    # 1) 门控：必须放在任何网络/DB 操作之前
+    if args.cold_only:
+        now_chk = datetime.now(_SH_TZ)
+        if not is_cold_layer_window(now_chk):
+            print("[fetch_1min] " + json.dumps({
+                "gated": True, "cold_only": True,
+                "reason": "非冷层窗口（02:30-08:50 / 12:00-13:00 / 16:00-20:00）",
+                "now": describe(now_chk),
+            }, ensure_ascii=False), flush=True)
+            return 0
+    elif _gate_enabled(args) and not is_collection_window():
         msg = {
             "gated": True,
             "reason": "非交易时段（见 app/ingest/trading_window.py）",
@@ -168,10 +382,16 @@ def main() -> int:
                 "guard_failed": bool(stats.get("guard_failed")),
                 "incremental": bool(stats.get("incremental")),
                 "dry_run": bool(args.dry_run),
+                # CL-20261215-10：冷层全市场采集标记（守卫按 mode=hot 校验热心跳）
+                "mode": "cold" if args.cold_only else "full",
+                "cold_index": bool(args.with_index and args.cold_only),
             },
         )
         # 单合约失败属常态（退市/无成交/接口空），只有「全部失败」才判非零
-        return 0 if stats["ok"] > 0 else 1
+        rc = 0 if stats["ok"] > 0 else 1
+    if args.with_index and rc == 0:
+        _run_cold_index()
+    return rc
 
 
 if __name__ == "__main__":

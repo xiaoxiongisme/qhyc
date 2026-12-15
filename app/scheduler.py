@@ -1788,6 +1788,27 @@ def _five_min_s2_scan_job() -> None:
         logger.debug(f"[scheduler] 5m S2 sim scan {now:%m-%d %H:%M} 非白盘时段，跳过")
         return
 
+    # CL-20261215-10：只在会话 5m 闭合桶时点评估，并先等本轮合成水位就绪。
+    # 原实现与 minute_and_bars 同在 */5 整点同秒触发：扫描读到的是上一桶/在途桶，
+    # 被新鲜度门整池阻断（实测日 2231 条阻断、14 次整池空扫）。
+    from app.data.bar5m_gate import floor_5m, wait_closed_bucket_ready
+    from app.ingest.trading_window import is_bucket_close_boundary
+
+    if not is_bucket_close_boundary(now):
+        logger.debug(f"[scheduler] 5m S2 sim scan {now:%m-%d %H:%M} 非 5m 闭合桶时点，跳过")
+        return
+    target_bucket = floor_5m(now)
+    wait_state, covered = wait_closed_bucket_ready(target_bucket, timeout_sec=75.0)
+    if wait_state == "round_done":
+        logger.info(
+            f"[scheduler] 5m S2 sim scan {target_bucket:%m-%d %H:%M} 本轮无新闭合桶"
+            f"（水位 {covered}，数据源缺分钟）→ 跳过本轮")
+        return
+    if wait_state != "ready":
+        raise RuntimeError(
+            f"[fail-loud] 5m S2 sim scan 等待闭合桶 {target_bucket:%m-%d %H:%M} 水位就绪超时"
+            f"（covered={covered}）")
+
     n_ready = n_ordered = n_blocked = 0
     # CL-20261129-16 · 接近预警：scan_once 顺带产出条件态（复用已算指标，不额外取数）
     watch: list[dict] = []
@@ -1910,11 +1931,12 @@ def _five_min_exit_job() -> None:
     from app.api.routers.execution import SubmitOrderReq, submit_sim_order
     from app.data import barstore
     from app.data.bar5m_gate import (
-        _norm_ts, floor_5m, load_bar5m_max, load_minute_max, require_fresh_safe,
+        _norm_ts, complete_bucket, floor_5m, load_bar5m_max, load_minute_max,
+        require_fresh_safe, wait_closed_bucket_ready,
     )
     from app.data.contract_price import load_contract_5m_close
     from app.data.cost import fee_yuan_per_lot
-    from app.ingest.trading_window import is_hourly_collection_allowed
+    from app.ingest.trading_window import is_bucket_close_boundary, is_hourly_collection_allowed
     from app.strategies.five_min import exit_executor
     from app.strategies.five_min.indicators import beijing_naive
 
@@ -1922,6 +1944,24 @@ def _five_min_exit_job() -> None:
     if not is_hourly_collection_allowed(now):
         logger.info(f"[scheduler] 5m exit scan {now:%m-%d %H:%M} 非交易时段，跳过")
         return
+
+    # CL-20261215-10：只在会话 5m 闭合桶时点评估 + 等本轮合成水位就绪（同 S2 扫描）。
+    if not is_bucket_close_boundary(now):
+        logger.debug(f"[scheduler] 5m exit scan {now:%m-%d %H:%M} 非 5m 闭合桶时点，跳过")
+        return {"exit_plan_failed": 0, "exit_plan_ok": 0, "exit_plan_eval": 0,
+                "exit_plan_failed_detail": [], "skipped": "not_bucket_close_boundary"}
+    target_bucket = floor_5m(now)
+    wait_state, covered = wait_closed_bucket_ready(target_bucket, timeout_sec=75.0)
+    if wait_state == "round_done":
+        logger.info(
+            f"[scheduler] 5m exit scan {target_bucket:%m-%d %H:%M} 本轮无新闭合桶"
+            f"（水位 {covered}，数据源缺分钟）→ 跳过本轮")
+        return {"exit_plan_failed": 0, "exit_plan_ok": 0, "exit_plan_eval": 0,
+                "exit_plan_failed_detail": [], "skipped": "round_done"}
+    if wait_state != "ready":
+        raise RuntimeError(
+            f"[fail-loud] 5m exit scan 等待闭合桶 {target_bucket:%m-%d %H:%M} 水位就绪超时"
+            f"（covered={covered}）")
 
     n_eval = n_exit = 0
     # ★ 2026-12-15（CL-20261215-09）：单计划失败原来只留 ERROR 日志后
@@ -1963,11 +2003,12 @@ def _five_min_exit_job() -> None:
                 with session_scope() as s:
                     mm = load_minute_max(s, [sym])
                     bm = load_bar5m_max(s, [sym])
-                    fresh, _ = require_fresh_safe(
+                    fresh, _gate_rows = require_fresh_safe(
                         [sym], mm, bm, now=now, max_age_min=90, session=s)
                 if sym not in fresh:
                     logger.warning(f"[scheduler] 5m exit data gate blocked {sym}")
                     continue
+                closed = complete_bucket(mm.get(sym))
                 bars = barstore.load(sym, freq="5m", caliber="continuous", limit=400)
                 # CL-20261213-01: barstore.load 返回列名为 ts，runner.py/brief.py 均显式
                 # rename(ts->dt)；本离场作业 a640f4f 引入时遗漏，导致 "dt" not in bars
@@ -1982,12 +2023,18 @@ def _five_min_exit_job() -> None:
                 # 收盘 1486/1489 连续越过初损未触发 HARD_STOP。与入场链同源归一。
                 if not bars.empty:
                     bars["dt"] = beijing_naive(bars["dt"])
+                    # CL-20261215-10：截掉在途桶（bar_5m 最新桶可能领先闭合桶一格），
+                    # 只按期望闭合桶评估；原实现拿在途桶与 bm 比恒不等而 skip。
+                    if closed is not None:
+                        bars = bars.loc[bars["dt"] <= closed].reset_index(drop=True)
                 if bars.empty or "close" not in bars or "dt" not in bars:
                     logger.warning(f"[scheduler] 5m exit no price for {sym}, skip")
                     continue
                 latest_dt = bars["dt"].iloc[-1]
-                if floor_5m(_norm_ts(latest_dt, bm[sym])) != floor_5m(bm[sym]):
-                    logger.warning(f"[scheduler] 5m exit loaded bar != expected for {sym}, skip")
+                if closed is None or floor_5m(_norm_ts(latest_dt, closed)) != closed:
+                    logger.warning(
+                        f"[scheduler] 5m exit loaded bar != closed bucket for {sym} "
+                        f"(bar={latest_dt}, closed={closed}), skip")
                     continue
                 last_price = float(bars["close"].iloc[-1])
                 entry_ts = plan.get("entry_bar_ts")
@@ -2025,7 +2072,10 @@ def _five_min_exit_job() -> None:
                 # 回看至多 2 桶（10 分钟）取最近一个完整合约桶收盘作参考价；
                 # 三桶皆缺仍 fail-loud 拒绝盲价平仓（完整性门不放松）。
                 order_price = None
-                for back in range(3):
+                # CL-20261215-10：合约层热路径改为每 5 分钟只采主力合约后，取价回看
+                # 窗口从 3 桶(15 分钟) 扩到 6 桶(30 分钟)——覆盖源侧缺分钟(如 13:41-13:45)
+                # 导致整桶不完整的情形；仍只取**完整 5/5** 桶，不放松完整性门。
+                for back in range(6):
                     try:
                         with session_scope() as s:
                             order_price = load_contract_5m_close(
@@ -2040,7 +2090,7 @@ def _five_min_exit_job() -> None:
                         continue
                 if order_price is None:
                     raise RuntimeError(
-                        f"[fail-loud] {plan['real_symbol']} 近 3 个合约 5m 桶均不完整，拒绝盲价平仓")
+                        f"[fail-loud] {plan['real_symbol']} 近 6 个合约 5m 桶均不完整，拒绝盲价平仓")
                 spec = barstore.variety_spec(plan["real_symbol"])
                 tick = float(spec["tick_size"])
                 entry_date = entry_ts.date() if hasattr(entry_ts, "date") else date.today()
@@ -3034,7 +3084,7 @@ def _build_scheduler() -> BlockingScheduler:
     # 单轮实测：采集 15s + 合成 10s ≈ 25s（指数层已拆到 :00/:30 两轮，见作业内注释），
     # 25s < 300s，*/5 有余量。
     logger.info("[scheduler] registered minute_and_bars every 5min "
-                "(minute-first pipeline; index layer every 30min)")
+                "(minute-first hot pipeline; index layer moved to cold window)")
 
     # ★ CL-20261112-09：L0 全天分钟校验补缺（日盘收盘 +20 分钟）。
     # 实时链路已裁成最近 120 根，超过窗口的长缺口不再靠重放补，由此作业用
@@ -4308,11 +4358,22 @@ def _minute_and_bars_job() -> None:
         # 占住 V5X 状态机上一根的位置，全程不报错。
         # 与 cron_fetch_1min 用同一个 is_collection_window（它早已正确排除周一凌晨）。
         # 采集器内部另有逐根判定做第二道防线，防其他调用方绕过本门。
-        from app.ingest.trading_window import is_collection_window
+        from app.ingest.trading_window import (
+            is_bucket_close_boundary, is_collection_window,
+        )
 
         if not is_collection_window():
             logger.info("[scheduler] minute_and_bars 跳过：非采集窗口（休市期无新 bar）")
             return
+        # CL-20261215-10：只在会话 5m 闭合桶时点合成。午休(11:35-13:30)、小节休息
+        # (10:20-10:30)、开盘瞬间(09:00/13:30/21:00) 没有新桶收盘，继续跑只会：
+        #   ① 把在途分钟合成半截桶；② 采集重试空转；③ 与冷层任务抢锁/抢 CPU。
+        now = datetime.now(_SH_TZ)
+        if not is_bucket_close_boundary(now):
+            logger.debug(
+                f"[scheduler] minute_and_bars 跳过：{now:%H:%M} 非 5m 闭合桶时点")
+            return
+        target_min = now.replace(second=0, microsecond=0)  # 刚闭合桶的终点分钟标签
         # 注意：IngestConfig 挂在 YamlConfig 下（Settings 只有 env/yaml 两个顶层字段），
         # 必须走 .yaml.ingest；写成 .ingest 会在本作业首次触发时抛 AttributeError，
         # 被外层 except 吞掉后表现为「作业静默不干活」，正是本次要根治的那类故障。
@@ -4322,8 +4383,29 @@ def _minute_and_bars_job() -> None:
             from app.ingest.synthesizer import minute_pipeline_lock
 
             with minute_pipeline_lock():   # 2026-10-08 起锁走独立连接（PR review I1）
+                # CL-20261215-10：热路径只做「并发采集 + 合成」。
+                # 原实现串行采集 53 品种(≈37s) + extend_index_8888 子进程(≈33s) +
+                # 合成(≈10s) ≈ 60-80s，且与扫描同在 */5 整点同秒触发 → 扫描必然读到
+                # 上一桶或在途桶。现在采集 6 并发(≈7s)，且以「目标闭合桶的最后一分钟
+                # 已从源到达」为完成条件短重试，保证合成输入是完整桶而不是 4/5 残桶。
                 mc = MinuteCollector(s)
-                m_stats = mc.collect_all()
+                m_stats: list[dict] = []
+                attempts = 0
+                while True:
+                    attempts += 1
+                    m_stats = mc.collect_all(workers=6)
+                    got = mc.collected_max_ts()
+                    if got is not None and got >= target_min:
+                        break
+                    if attempts >= 3:
+                        logger.warning(
+                            f"[scheduler] minute_and_bars 目标分钟 {target_min:%m-%d %H:%M} "
+                            f"未在源到达（max_ts={got}，已重试 {attempts} 次）→ 按现有数据合成")
+                        break
+                    logger.info(
+                        f"[scheduler] minute_and_bars 等待目标分钟 {target_min:%H:%M} "
+                        f"（当前 max_ts={got}，第 {attempts} 次采集）")
+                    time.sleep(2.0)
                 m_ok = sum(1 for r in m_stats if "error" not in r)
                 # 2026-10-09 起改用健壮的块化 procedure 兜底 L1 聚合：
                 # sp_build_l1_from_minute 增量起点 = target.max(bucket)+interval，
@@ -4366,8 +4448,13 @@ def _minute_and_bars_job() -> None:
                     #   incr_synth_8888），30 分钟节奏导致盘中滞后 12~27 分钟，
                     #   5m 新鲜度门对指数符号周期性误报 NO_MINUTE，换月 ratio 门
                     #   输入也随之陈旧。脚本幂等，多跑只补实变行。
-                    _extend_index_8888()
-                    # CL-20261125-04：purge 与 synth 共用同一会话对齐窗口。
+                    # ★ CL-20261215-10：原在此处的 _extend_index_8888()（≈33s、
+                    #   依赖全市场合约分钟）移出热路径 → 改由冷层维护
+                    #   scripts/fetch_contract_1min.py --cold-only --with-index
+                    #   在休盘窗口（02:30-08:50 / 12:00-13:00 / 16:00-20:00）执行。
+                    #   热路径只保留采集+合成（实测 ≈20s），保证闭合桶 ≤90s 可用于
+                    #   决策且不被 33s 指数扩展拖到越过扫描窗口。
+                    #   CL-20261125-04：purge 与 synth 共用同一会话对齐窗口。
                     # 有水位→窗口收缩到 overlap(1.5天)；无水位→逐位回退旧的 4/3 天口径。
                     since_sess, wm_src = resolve_synth_window(s, days_back=3)
                     logger.info(f"[scheduler] L1 合成窗口起点 {since_sess:%Y-%m-%d %H:%M}（{wm_src}）")

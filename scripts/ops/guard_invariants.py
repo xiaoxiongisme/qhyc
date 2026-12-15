@@ -10277,6 +10277,36 @@ def _repo_src(*parts: str) -> str:
     return p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
 
 
+def _5m_fn(src: str, name: str) -> str:
+    """从源码文本截取顶层函数体（到下一个顶层 def 为止），供定点接线断言。"""
+    i = src.find(f"def {name}(")
+    if i < 0:
+        return ""
+    j = src.find("\ndef ", i + 1)
+    return src[i:j if j > 0 else len(src)]
+
+
+def _5m_calls(src: str, func_name: str, callee: str) -> bool | None:
+    """AST 判定：顶层函数 ``func_name`` 内是否有对 ``callee`` 的真实调用（忽略注释）。
+
+    找不到函数返回 None（调用方按失败处理）；无调用返回 False。
+    """
+    try:
+        tree = ast.parse(src)
+    except Exception:  # noqa: BLE001
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) \
+                and node.name == func_name:
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    fn = getattr(sub.func, "id", None) or getattr(sub.func, "attr", None)
+                    if fn == callee:
+                        return True
+            return False
+    return None
+
+
 def _c_synth_watermark_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261125-04：L1 增量水位表必须「建了且真有人读、真有人写」。
 
@@ -11302,10 +11332,12 @@ def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
       1. 代码 ``minute_and_bars`` 的 ``CronTrigger(minute="*/5")``；
       2. 字典 ``ops.scheduled_task.minute_and_bars.schedule='*/5 * * * *'``
          （resync 每 30 分钟用字典覆盖代码）；
-      3. 指数层 ``_extend_index_8888``：CL-20261129-16 曾限到 30 分钟一次
-        （``minute % 30 == 0``），因当时 subprocess ≈110s 会让单轮 140s 逼近 300s。
-        CL-20261208-04 已压到 ≈33s，前提消失；CL-20261209-02 恢复每轮补。
-        断言改为「每轮调用且无 30 分钟门」，防旧限频被无意识改回。
+      3. 指数层 ``_extend_index_8888``：CL-20261129-16 曾限到 30 分钟一次，
+        CL-20261209-02 恢复每轮；CL-20261215-10 因热路径必须无阻塞，把指数层
+        扩展（≈33s、依赖全市场合约分钟）移出 */5 热路径，改由冷层窗口
+        （02:30-08:50 / 12:00-13:00 / 16:00-20:00）的
+        ``fetch_contract_1min.py --cold-only --with-index`` 执行。
+        本守卫钉死「热路径无内联调用 + 冷脚本已接线」。
 
     另附：S2 扫描作业同频（*/5），否则「信号在下一轮被消费」不成立。
     """
@@ -11317,13 +11349,19 @@ def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
 
     mb = _block("minute_and_bars")
     s2 = _block("five_min_s2_scan")
+    fetch = _5m_src("scripts", "fetch_contract_1min.py")
+    mb_job = _5m_fn(sched, "_minute_and_bars_job")
     checks = {
         "mb_cron_every5": 'CronTrigger(minute="*/5"' in mb,
         "mb_no_30min": 'minute="7,37"' not in mb,
-        # CL-20261209-02：33s/轮下每轮补才对；旧 30 分钟门会重新引入 12~27 分钟
-        # 指数层滞后（5m 门误报 NO_MINUTE + 换月 ratio 门输入陈旧）。
-        "index_layer_every_cycle": ("_extend_index_8888()" in sched
-                                     and "minute % 30 == 0" not in sched),
+        # CL-20261215-10：指数层扩展（≈33s，依赖全市场合约分钟）已移出 5 分钟热路径，
+        # 改由冷层窗口（02:30-08:50 / 12:00-13:00 / 16:00-20:00）的
+        # fetch_contract_1min.py --cold-only --with-index 执行。热路径只留采集+合成。
+        "hot_no_index_extend": (
+            _5m_calls(sched, "_minute_and_bars_job", "_extend_index_8888") is False),
+        "mb_hot_fast_collect": "workers=6" in mb_job and "collected_max_ts" in mb_job,
+        "cold_index_wired": ("--cold-only" in fetch and "--with-index" in fetch
+                             and "extend_index_8888.py" in fetch),
         "s2_cron_every5": 'CronTrigger(minute="*/5"' in s2,
         "s2_no_30min": 'minute="5,35"' not in s2,
         "db_mb_every5": False,
@@ -11339,8 +11377,301 @@ def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
         pass
     bad = [k for k, v in checks.items() if not v]
     obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
-    return not bad, "数据刷新与 5m 决策同频（*/5），指数层退回 30 分钟", obs, \
+    return not bad, "数据刷新与 5m 决策同频（*/5），指数层转冷层窗口", obs, \
         ("漂移：" + ",".join(bad) if bad else "")
+
+
+def _c_5m_closed_bar_lag(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261215-10：策略池 bar_5m 必须在闭合桶后 90s 内追平分钟层最后一根收完桶。
+
+    ``minute_and_bars`` 改为「闭合桶时点采集 + 6 并发 + 目标分钟短重试」后，正常
+    一轮应在桶收盘后 60-90s 内完成；扫描作业另等水位就绪再评估。本守卫独立于
+    5M-BAR-FRESH（30 分钟容差，防旧作业节奏假红），把「热路径不阻塞」变成数据断言：
+      * 期望桶 = 该品种 minute_max 推得的最后一根已收完桶（complete_bucket）；
+      * 距期望桶收盘已 >90s 而 bar_5m 仍落后 → FAIL（合成/等待链路停摆）；
+      * bar 领先期望桶 1 格（在途桶）只计入 in_progress 观测；领先 >=2 格 FAIL。
+    非采集时段跳过（休市不产 bar，避免午休/收盘后误判）。
+    """
+    try:
+        from app.ingest.trading_window import is_collection_window  # noqa: PLC0415
+        in_window = bool(is_collection_window())
+    except Exception:  # noqa: BLE001  取不到时段判据时不跳过，按 DB 实况判
+        in_window = True
+    label = "策略池闭合桶 90s 内合成追平（热路径不阻塞）"
+    if not in_window:
+        return True, label, "非采集时段，跳过", ""
+    try:
+        rows = c.rows("""
+            WITH p(symbol) AS (VALUES """ + ",".join(f"('{s}')" for s in FIVE_MIN_POOL) + """),
+            m AS (SELECT p.symbol, max(b.ts) AS ts FROM p
+                  LEFT JOIN public.minute_bar b ON b.symbol = p.symbol
+                      AND b.ts >= now() - interval '3 days' GROUP BY 1),
+            k AS (SELECT p.symbol, max(b.bucket) AS bk FROM p
+                  LEFT JOIN l1_mkt.bar_5m b ON b.symbol = p.symbol
+                      AND b.bucket >= now() - interval '3 days' GROUP BY 1)
+            SELECT p.symbol, m.ts, k.bk
+            FROM p JOIN m USING(symbol) JOIN k USING(symbol)
+            ORDER BY 1
+        """)
+        now_db = c.scalar("SELECT now() AT TIME ZONE 'Asia/Shanghai'")
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:160]}"
+    if not rows:
+        return False, label, "查询空结果", "策略池查询返回 0 行"
+    from datetime import datetime as _dtm, timedelta as _td, timezone as _tz
+    from zoneinfo import ZoneInfo as _ZI
+
+    _sh = _ZI("Asia/Shanghai")
+
+    def _naive(dt):
+        if dt is None:
+            return None
+        if getattr(dt, "tzinfo", None) is not None:
+            return dt.astimezone(_sh).replace(tzinfo=None)
+        return dt
+
+    def _floor5(dt):
+        return dt.replace(minute=(dt.minute // 5) * 5, second=0, microsecond=0)
+
+    now_sh = _naive(now_db) or _dtm.now(_sh).replace(tzinfo=None)
+    bad: list[str] = []
+    in_prog = 0
+    ok_n = 0
+    max_lat = 0.0
+    for r in rows:
+        sym, mts, bk = str(r[0]), _naive(r[1]), _naive(r[2])
+        if mts is None or bk is None:
+            bad.append(f"{sym}(无分钟/bar)")
+            continue
+        exp = _floor5(mts)
+        bkf = _floor5(bk)
+        lat = (now_sh - exp).total_seconds()
+        if bkf < exp:
+            max_lat = max(max_lat, lat)
+            if lat > 90.0:
+                bad.append(
+                    f"{sym}(bar={bkf:%H:%M} 落后收完桶 {exp:%H:%M} {lat:.0f}s>90s)")
+            continue
+        if bkf == exp:
+            ok_n += 1
+            continue
+        if bkf == exp + _td(minutes=5):
+            ok_n += 1
+            in_prog += 1
+            continue
+        bad.append(f"{sym}(bar={bkf:%H:%M} 领先期望 {exp:%H:%M} ≥2 格)")
+    obs = f"追平={ok_n}/{len(rows)} 在途={in_prog} 最大落后={max_lat:.0f}s"
+    if bad:
+        return False, label, obs, "；".join(bad[:6])
+    return True, label, obs, ""
+
+
+def _c_5m_hot_contract_fresh(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261215-10：热路径合约分钟必须每 5 分钟跟上（主力+离场计划 real_symbol）。
+
+    合约抓取全市场 629 合约（70-150s/轮）移冷层后，热路径只采 S2∪默认池当前
+    主力合约 + 开放离场计划 ``real_symbol``（约 50 个）。本守卫防「热层漏接导致
+    离场取价/换月推断读到隔夜合约分钟」：
+      1. 采集时段内，每个热品种当前主力合约的 contract 最新分钟，与同品种
+         continuous 最新分钟差距 ≤15 分钟（continuous 本身停更的品种跳过）；
+      2. 最近一个 5m 闭合桶时点之后，``ops.l0_ingest_audit`` 必须有 ``mode=hot``
+         的新记录（本轮进行中留 120s 宽限；开盘首 20 分钟宽限）；
+      3. 最近一次热抓取 ``diag.missing_varieties`` 必须为空（有品种解析不到主力）。
+    非采集时段跳过（休市无新分钟，cold 层负责补齐）。
+    """
+    label = "热路径合约分钟 5m 新鲜（主力+离场计划）"
+    try:
+        from app.ingest.trading_window import (
+            is_bucket_close_boundary, is_collection_window,
+        )
+        from app.ingest.contract_hot import hot_varieties
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "导入失败", f"{type(exc).__name__}: {exc}"
+    from datetime import datetime as _dtm, timedelta as _td, timezone as _tz
+    from zoneinfo import ZoneInfo as _ZI
+
+    _sh = _ZI("Asia/Shanghai")
+    now_sh = _dtm.now(_sh)
+    if not is_collection_window(now_sh):
+        return True, label, "非采集时段，跳过", ""
+
+    def _aware(dt):
+        if dt is None:
+            return None
+        if getattr(dt, "tzinfo", None) is None:
+            return dt.replace(tzinfo=_tz.utc).astimezone(_sh)
+        return dt.astimezone(_sh)
+
+    vs = list(hot_varieties())
+    try:
+        irows = c.rows("""
+            SELECT DISTINCT ON (variety_code) variety_code, inferred_symbol
+            FROM l3_ref.dim_main_contract_inferred
+            WHERE trade_date <= (now() AT TIME ZONE 'Asia/Shanghai')::date
+              AND upper(variety_code) = ANY(:vs)
+            ORDER BY variety_code, trade_date DESC
+        """, vs=vs)
+        inf = {str(v).upper(): str(s).strip().upper() for v, s in irows if s}
+        missing_inf = sorted(set(vs) - set(inf))
+        cont_syms = [f"{v}888" for v in inf]
+        krow = c.rows(
+            "SELECT symbol, max(ts) FROM l0_raw.minute_bar "
+            "WHERE layer='contract' AND symbol = ANY(:syms) "
+            "AND ts >= now() - interval '2 days' GROUP BY symbol",
+            syms=sorted(set(inf.values())))
+        km = {str(s).upper(): _aware(t) for s, t in krow if t is not None}
+        crow = c.rows(
+            "SELECT symbol, max(ts) FROM public.minute_bar "
+            "WHERE symbol = ANY(:syms) AND ts >= now() - interval '2 days' "
+            "GROUP BY symbol", syms=cont_syms)
+        cm = {str(s)[:-3].upper(): _aware(t) for s, t in crow if t is not None}
+        hot_last = c.rows("""
+            SELECT run_at, coalesce(extra->>'missing_varieties', '[]')
+            FROM ops.l0_ingest_audit
+            WHERE chain = 'contract' AND extra->>'mode' = 'hot'
+            ORDER BY run_at DESC LIMIT 1
+        """)
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:160]}"
+
+    bad: list[str] = []
+    if missing_inf:
+        bad.append(f"缺主力推断 {len(missing_inf)} 品种：{','.join(missing_inf[:8])}")
+    fresh_n = recent_n = 0
+    max_gap = 0.0
+    for v, csym in inf.items():
+        cont = cm.get(v)
+        if cont is None:
+            continue
+        if (now_sh - cont).total_seconds() > 20 * 60:
+            continue  # 该品种自身已收盘/停牌（非交易时段），不做热新鲜要求
+        recent_n += 1
+        con = km.get(csym)
+        if con is None:
+            bad.append(f"{v}/{csym} 无 contract 分钟")
+            continue
+        gap = (cont - con).total_seconds() / 60.0
+        max_gap = max(max_gap, gap)
+        if gap > 15.0:
+            bad.append(f"{v}/{csym} contract 落后 continuous {gap:.0f}min")
+        else:
+            fresh_n += 1
+
+    hm = now_sh.hour * 60 + now_sh.minute
+    grace = (530 <= hm < 550) or (1250 <= hm < 1270)  # 08:50-09:10 / 20:50-21:10
+    lb = now_sh.replace(second=0, microsecond=0)
+    for _ in range(288):
+        if is_bucket_close_boundary(lb):
+            break
+        lb -= _td(minutes=5)
+    else:
+        lb = None
+    heartbeat = "skip"
+    if not grace and lb is not None and (now_sh - lb).total_seconds() >= 120:
+        if not hot_last:
+            bad.append("ops.l0_ingest_audit 无 mode=hot 采集记录")
+            heartbeat = "missing"
+        else:
+            audit_at = _aware(hot_last[0][0])
+            miss_txt = str(hot_last[0][1] or "").strip()
+            heartbeat = "ok"
+            if audit_at is not None and audit_at < lb - _td(seconds=30):
+                bad.append(
+                    f"最近热抓取 {audit_at:%H:%M:%S} 早于最近闭合桶 {lb:%H:%M}")
+                heartbeat = "stale"
+            if miss_txt not in ("", "[]", "null"):
+                bad.append(f"热抓取 missing_varieties={miss_txt[:120]}")
+                heartbeat = "missing_var"
+    elif grace:
+        heartbeat = "grace"
+
+    obs = (f"热品种={len(vs)} 活跃中={recent_n} 新鲜={fresh_n} "
+           f"最大落后={max_gap:.0f}min 心跳={heartbeat}")
+    if bad:
+        return False, label, obs, "；".join(bad[:8])
+    return True, label, obs, ""
+
+
+def _c_5m_scan_timing_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261215-10：热路径（5m 扫描/离场/采集/合成）必须无阻碍、无错位接线。
+
+    实证 2026-12-15：``minute_and_bars`` 每轮 60-80s（串行采集 53 品种 37s +
+    extend_index 33s），与 ``five_min_s2_scan`` / ``five_min_exit_scan`` 同在
+    ``*/5`` 整点同秒触发 → 扫描读上一桶/在途桶，14 次整池空扫（67-72/76 品种被
+    IN_PROGRESS 跳过）。本守卫钉死修复的真实接线：
+      1. 闭合桶门 + 合成水位等待存在，且在 ``scan_once`` 之前（S2 与离场都接）；
+      2. 等不到水位超时 fail-loud（raise），``round_done`` 干净跳过；
+      3. 采集 6 并发 + 目标分钟到达短重试（``collected_max_ts``）；
+      4. 热路径不再内联调 ``_extend_index_8888()``（移冷层）；
+      5. 离场合约价按 ``complete_bucket`` 截断 + 回看 6 桶；
+      6. 合约采集 CLI 具备 ``--hot`` / ``--cold-only`` / ``--with-index`` 与
+         ``contract_hot`` 模块；
+      7. 字典 ``cron_fetch_contract_hot`` 存在且 ``*/5`` 启用；
+         ``cron_fetch_1min`` 冷层命令含 ``--cold-only --with-index`` 且启用。
+    """
+    label = "5m 热路径闭合桶定时/采集/等待/离场接线完整"
+    sched = _5m_src("app", "scheduler.py")
+    gate = _5m_src("app", "data", "bar5m_gate.py")
+    runner = _5m_src("app", "strategies", "five_min", "runner.py")
+    fetch = _5m_src("scripts", "fetch_contract_1min.py")
+    hot = _5m_src("app", "ingest", "contract_hot.py")
+    tw = _5m_src("app", "ingest", "trading_window.py")
+    mc = _5m_src("app", "ingest", "minute_collector.py")
+    s2_body = _5m_fn(sched, "_five_min_s2_scan_job")
+    exit_body = _5m_fn(sched, "_five_min_exit_job")
+    mb_body = _5m_fn(sched, "_minute_and_bars_job")
+    wait_pos = s2_body.find("wait_closed_bucket_ready(")
+    scan_pos = s2_body.find("scan_once(")
+    checks = {
+        "boundary_fn": "def is_bucket_close_boundary(" in tw,
+        "cold_window_fn": "def is_cold_layer_window(" in tw,
+        "wait_fn": "def wait_closed_bucket_ready(" in gate,
+        "s2_gate_wired": ("is_bucket_close_boundary(" in s2_body
+                          and wait_pos >= 0 and scan_pos >= 0 and wait_pos < scan_pos),
+        "s2_fail_loud": "round_done" in s2_body and "fail-loud" in s2_body,
+        "exit_gate_wired": ("is_bucket_close_boundary(" in exit_body
+                            and "wait_closed_bucket_ready(" in exit_body
+                            and "complete_bucket(" in exit_body
+                            and "range(6)" in exit_body
+                            and "fail-loud" in exit_body),
+        "mb_gate_wired": ("is_bucket_close_boundary(" in mb_body
+                          and "workers=6" in mb_body
+                          and "collected_max_ts" in mb_body),
+        "mb_fast_retry": "attempts >= 3" in mb_body and "time.sleep(2.0)" in mb_body,
+        "mb_no_inline_extend": (
+            _5m_calls(sched, "_minute_and_bars_job", "_extend_index_8888") is False),
+        "runner_closed_truncate": ("complete_bucket(" in runner
+                                   and "beijing_naive" in runner),
+        "collector_max_ts": "def collected_max_ts(" in mc,
+        "hot_contract_module": ("def resolve_hot_contracts(" in hot
+                                and "def hot_varieties(" in hot),
+        "cli_hot_cold": all(x in fetch for x in (
+            "--hot", "--cold-only", "--with-index", "extend_index_8888.py",
+            "resolve_hot_contracts")),
+        "gate_in_progress_pass": ("session is not None" in gate
+                                  and "IN_PROGRESS" in gate),
+        "db_hot_task": False,
+        "db_cold_task": False,
+    }
+    try:
+        rows = c.rows(
+            "SELECT task_id, schedule, enabled, coalesce(target,'') "
+            "FROM ops.scheduled_task "
+            "WHERE task_id IN ('cron_fetch_contract_hot','cron_fetch_1min')")
+        d = {str(r[0]): (str(r[1] or "").strip(), bool(r[2]), str(r[3] or ""))
+             for r in rows}
+        hot_row = d.get("cron_fetch_contract_hot", ("", False, ""))
+        cold_row = d.get("cron_fetch_1min", ("", False, ""))
+        checks["db_hot_task"] = bool(
+            hot_row[0] == "*/5 * * * *" and hot_row[1] and "--hot" in hot_row[2])
+        checks["db_cold_task"] = bool(
+            cold_row[1] and "--cold-only" in cold_row[2]
+            and "--with-index" in cold_row[2])
+    except Exception:  # noqa: BLE001
+        pass
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items())
+    return not bad, label, obs, ("缺失：" + ",".join(bad) if bad else "")
 
 
 def _c_5m_orphan_plan_free(c: Ctx) -> tuple[bool, str, str, str]:
@@ -13424,7 +13755,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261129-17：清理旧白盘池孤儿持仓 + 信号时效门（防「建了没人管」复发）。
     ("5M-ORPHAN-PLAN-FREE", "无无人托管的离场计划残留（旧白盘池清空/无僵尸计划）", "block", _c_5m_orphan_plan_free),
     ("5M-PUSH-WIRED", "5m S2 四段推送真接线（08:45/接近/成交/14:45）且开关注册", "block", _c_5m_push_wired),
-    ("5M-DATA-CADENCE", "bar_5m 刷新与 5m 决策作业同为 5 分钟，指数层退回 30 分钟", "block", _c_5m_data_cadence),
+    ("5M-DATA-CADENCE", "bar_5m 刷新与 5m 决策作业同为 5 分钟，指数层转冷层窗口", "block", _c_5m_data_cadence),
+    # CL-20261215-10：热/冷分层（热路径闭合桶定时+合约 5m 采集+不阻塞扫描）
+    ("5M-CLOSED-BAR-LAG", "策略池闭合桶 90s 内合成追平（热路径不阻塞）", "block", _c_5m_closed_bar_lag),
+    ("5M-HOT-CONTRACT-FRESH", "热路径合约分钟 5m 新鲜（主力+离场计划）", "block", _c_5m_hot_contract_fresh),
+    ("5M-SCAN-TIMING-WIRED", "5m 热路径闭合桶定时/采集/等待/离场接线完整", "block", _c_5m_scan_timing_wired),
     ("5M-LIMIT-ORDER", "限价单 price_type 全链路（API/DB/payload）", "block", _c_5m_limit_order),
     ("5M-EXEC-GATE", "启用时 EXECUTION_ENABLED=1 且 broker 非 sim", "block", _c_5m_exec_gate),
     ("5M-SCHEDULE-PARITY", "5m 扫描作业 DB/代码/函数三处一致", "block", _c_5m_schedule_parity),
