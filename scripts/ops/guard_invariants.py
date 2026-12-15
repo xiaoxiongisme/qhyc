@@ -2699,8 +2699,9 @@ def _c_daily_refresh_wired(c: Ctx) -> tuple[bool, str, str, str]:
     # 再用「历史出现过」永久豁免 OI 推断。并做逐品种新鲜度断言：凡 contract_daily
     # 近 7 天仍有更新的品种，main_contract_map 最新日不得落后全局最新日 7 天以上。
     mcm_src = mcm.read_text(encoding="utf-8", errors="ignore") if mcm.is_file() else ""
-    if "fresh_existing" not in mcm_src or "| existing" in mcm_src:
-        bad.append("refresh_main_contract_map 仍按历史 existing 永久排除 OI 推断")
+    if ("fresh_existing" in mcm_src or "| existing" in mcm_src
+            or "spot_covered" not in mcm_src or "covered = spot_covered" not in mcm_src):
+        bad.append("refresh_main_contract_map 的 covered 不是仅按近期 spot_basis 覆盖判定")
     cb_path = root / "app" / "ingest" / "contract_bars.py"
     cb_src = cb_path.read_text(encoding="utf-8", errors="ignore") if cb_path.is_file() else ""
     if "l3_ref.contract_universe" not in cb_src:
