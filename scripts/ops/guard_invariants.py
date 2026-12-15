@@ -9774,7 +9774,8 @@ def _c_main_contract_infer_fresh(c: Ctx) -> tuple[bool, str, str, str]:
             encoding="utf-8", errors="ignore")
         if ("dim_main_contract_inferred" not in rp
                 or "inferred_symbol" not in rp
-                or rp.count("_resolve_inferred(") < 2):
+                or (rp.count("_resolve_inferred(")
+                    + rp.count("_resolve_inferred_with_date(")) < 2):
             bad.append("roll_policy.py 不再真实读取反推字典（表建了没人读）")
         else:
             obs.append("roll_policy 真实引用")
