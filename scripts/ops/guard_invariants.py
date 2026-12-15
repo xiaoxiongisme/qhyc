@@ -2693,9 +2693,41 @@ def _c_daily_refresh_wired(c: Ctx) -> tuple[bool, str, str, str]:
         got = c.scalar(f"SELECT max({col}) FROM {tbl}")
         if exp is None or got is None or got < exp:
             bad.append(f"{tbl} 最新 {got} < 期望交易日 {exp}")
-    return not bad, "日频刷新链接通 / 失败冒泡 / 两表当日有数", (
+
+    # CL-20261215-12：AO/AP/PK/CJ/LU/SC 不在 spot_basis（akshare 基差只有 50 品种），
+    # 必须由 contract_universe 兜底保持 contract_daily 日更；且 main_contract_map 不能
+    # 再用「历史出现过」永久豁免 OI 推断。并做逐品种新鲜度断言：凡 contract_daily
+    # 近 7 天仍有更新的品种，main_contract_map 最新日不得落后全局最新日 7 天以上。
+    mcm_src = mcm.read_text(encoding="utf-8", errors="ignore") if mcm.is_file() else ""
+    if "fresh_existing" not in mcm_src or "| existing" in mcm_src:
+        bad.append("refresh_main_contract_map 仍按历史 existing 永久排除 OI 推断")
+    cb_path = root / "app" / "ingest" / "contract_bars.py"
+    cb_src = cb_path.read_text(encoding="utf-8", errors="ignore") if cb_path.is_file() else ""
+    if "l3_ref.contract_universe" not in cb_src:
+        bad.append("contract_bars 缺 spot_basis 未覆盖品种的 universe 合约兜底")
+    try:
+        stale = c.rows("""
+            WITH cd AS (
+              SELECT upper(product) AS product, max(trade_date) AS d
+              FROM contract_daily WHERE product IS NOT NULL GROUP BY 1),
+            mm AS (
+              SELECT upper(product) AS product, max(trade_date) AS d
+              FROM main_contract_map GROUP BY 1),
+            g AS (SELECT max(trade_date) AS d FROM main_contract_map)
+            SELECT cd.product, mm.d, cd.d
+            FROM cd LEFT JOIN mm USING (product) CROSS JOIN g
+            WHERE cd.d >= g.d - 7 AND (mm.d IS NULL OR mm.d < g.d - 7)
+            ORDER BY 1
+        """)
+        if stale:
+            bad.append("contract_daily 在更而 main_contract_map 停更: "
+                       + ",".join(f"{r[0]}={r[1]}/{r[2]}" for r in stale[:8]))
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"逐品种新鲜度查询失败 {type(exc).__name__}: {str(exc)[:120]}")
+    return not bad, "日频刷新链接通 / 失败冒泡 / 两表当日有数 / 缺基差品种不断更", (
         f"期望交易日 {exp}，模块存在={mcm.is_file()}，失败冒泡="
-        f"{'raise RuntimeError' in refresh_src}，违规 {len(bad)} 项"), (
+        f"{'raise RuntimeError' in refresh_src}，universe兜底={'l3_ref.contract_universe' in cb_src}，"
+        f"违规 {len(bad)} 项"), (
         "; ".join(bad) if bad else "")
 
 
@@ -11336,7 +11368,7 @@ def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
       3. 指数层 ``_extend_index_8888``：CL-20261129-16 曾限到 30 分钟一次，
         CL-20261209-02 恢复每轮；CL-20261215-10 因热路径必须无阻塞，把指数层
         扩展（≈33s、依赖全市场合约分钟）移出 */5 热路径，改由冷层窗口
-        （02:30-08:50 / 12:00-13:00 / 16:00-20:00）的
+        （02:45-08:50 / 12:00-13:00 / 16:00-20:00）的
         ``fetch_contract_1min.py --cold-only --with-index`` 执行。
         本守卫钉死「热路径无内联调用 + 冷脚本已接线」。
 
@@ -11356,7 +11388,7 @@ def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
         "mb_cron_every5": 'CronTrigger(minute="*/5"' in mb,
         "mb_no_30min": 'minute="7,37"' not in mb,
         # CL-20261215-10：指数层扩展（≈33s，依赖全市场合约分钟）已移出 5 分钟热路径，
-        # 改由冷层窗口（02:30-08:50 / 12:00-13:00 / 16:00-20:00）的
+        # 改由冷层窗口（02:45-08:50 / 12:00-13:00 / 16:00-20:00）的
         # fetch_contract_1min.py --cold-only --with-index 执行。热路径只留采集+合成。
         "hot_no_index_extend": (
             _5m_calls(sched, "_minute_and_bars_job", "_extend_index_8888") is False),
@@ -11632,6 +11664,7 @@ def _c_5m_scan_timing_wired(c: Ctx) -> tuple[bool, str, str, str]:
     checks = {
         "boundary_fn": "def is_bucket_close_boundary(" in tw,
         "cold_window_fn": "def is_cold_layer_window(" in tw,
+        "cold_window_0245": "165 <= hm < 530" in tw,
         "wait_fn": "def wait_closed_bucket_ready(" in gate,
         "s2_gate_wired": ("is_bucket_close_boundary(" in s2_body
                           and wait_pos >= 0 and scan_pos >= 0 and wait_pos < scan_pos),

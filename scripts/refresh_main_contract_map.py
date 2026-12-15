@@ -28,7 +28,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy import text
 
@@ -208,10 +208,25 @@ def derive_rows(session, since: date | None, output_all: bool = False) -> list[d
         if p not in ex_map:
             ex_map[p] = (ex, 9)
 
-    # 已被 spot_basis 覆盖、或已存在于 main_contract_map 的品种不再走 OI 重算（增量省成本）
-    existing = {str(r[0]).upper() for r in session.execute(
-        text("SELECT DISTINCT product FROM main_contract_map")).fetchall()}
-    covered = set(str(p).upper() for p in by_prod) | existing
+    # 仅「近期仍被 spot_basis 覆盖」或「近期已有 main_contract_map 行」的品种跳过 OI 推断；
+    # 旧口径把 existing（历史上出现过即永久排除）算进 covered：AO/AP/PK 从未进 spot_basis
+    # （akshare 基差接口只覆盖 50 品种），map 停在 2026-09-30；一旦有过历史行就被永久免除
+    # OI 推断，即使上游 contract_daily 恢复也无法续更（CL-20261215-12 复检发现）。
+    spot_covered = {str(p).upper() for p in by_prod}
+    existing_max = {
+        str(p).upper(): d for p, d in session.execute(text(
+            "SELECT product, max(trade_date) FROM main_contract_map GROUP BY product"
+        )).fetchall()
+    }
+    latest_existing = max((d for d in existing_max.values() if d is not None), default=None)
+    fresh_existing: set[str] = set()
+    if latest_existing is not None:
+        fresh_cutoff = latest_existing - timedelta(days=7)
+        fresh_existing = {
+            p for p, d in existing_max.items()
+            if d is not None and d >= fresh_cutoff
+        }
+    covered = spot_covered | fresh_existing
 
     out: list[dict] = []
     skipped_exchange = set()

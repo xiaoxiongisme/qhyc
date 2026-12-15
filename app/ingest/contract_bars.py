@@ -205,7 +205,10 @@ def collect_contract_bars(
 ) -> dict[str, Any]:
     """按品种采集主力+近月合约日线
 
-    活跃合约清单取自 spot_basis 最新一日（M6a 每日维护）。
+    活跃合约清单：spot_basis 最新一日的 near/dominant（M6a 每日维护）；
+    spot_basis 未覆盖的品种（AO/AP/PK/CJ/LU/SC 等，akshare 基差接口只有 50 品种）
+    改用 l3_ref.contract_universe 当前 active 的全部上市合约（CL-20261215-12：
+    这 6 个品种的 contract_daily 自 2026-09-30 断供，主力映射/反推随之停更）。
     数据源按 CARRY_SOURCES 矩阵：统一 akshare sina（C9 去天勤后 CZCE 亦走 sina）。
     """
     from sqlalchemy import text
@@ -229,20 +232,46 @@ def collect_contract_bars(
         ).all()
     }
 
-    stats: dict[str, Any] = {"contracts": 0, "rows": 0, "by_source": {}, "errors": []}
+    targets: dict[str, set[str]] = {}
     for product, near_c, dom_c in rows:
-        if is_blocked(product):
+        p = str(product).upper()
+        if is_blocked(p):
             continue
-        contracts = {c for c in (near_c, dom_c) if c}
+        cs = {str(c).strip().upper() for c in (near_c, dom_c) if c}
+        if cs:
+            targets.setdefault(p, set()).update(cs)
+
+    # spot_basis 未覆盖的品种：用 l3_ref.contract_universe active 合约补全（见模块 docstring）
+    spotted = {str(r[0]).upper() for r in rows}
+    try:
+        urows = session.execute(text(
+            "SELECT upper(variety_code), symbol FROM l3_ref.contract_universe "
+            "WHERE is_active ORDER BY variety_code, symbol")).all()
+        for v, sym in urows:
+            vv = str(v or "").upper()
+            ss = str(sym or "").strip().upper()
+            if not vv or not ss or vv in spotted or vv not in ex_map or is_blocked(vv):
+                continue
+            targets.setdefault(vv, set()).add(ss)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[contract_bars] contract_universe 读取失败（仅影响未覆盖品种）: {e}")
+
+    if products:
+        want = {p.upper() for p in products}
+        targets = {p: cs for p, cs in targets.items() if p in want}
+
+    stats: dict[str, Any] = {"contracts": 0, "rows": 0, "by_source": {}, "errors": []}
+    for product in sorted(targets):
+        contracts = targets[product]
         if not contracts:
             continue
         # exchange：优先 spot_basis 无 exchange 字段 → futures_symbol 映射 → 启发式
-        exchange = ex_map.get(product.upper(), "")
+        exchange = ex_map.get(product, "")
         if not exchange:
             stats["errors"].append(f"{product}: exchange 未知，跳过")
             continue
         src_cfg = CARRY_SOURCES.get(exchange, {})
-        for c in contracts:
+        for c in sorted(contracts):
             try:
                 if src_cfg.get("sina"):
                     r = fetch_sina_contract_daily(c, days=days, exchange=exchange)
@@ -251,13 +280,14 @@ def collect_contract_bars(
                     continue
                 # 补 product/exchange 字段
                 for row in r:
-                    row["product"] = product.upper()
+                    row["product"] = product
                     row["exchange"] = exchange
-                n = upsert_contract_daily(session, r)
-                session.commit()
+                if r:
+                    n = upsert_contract_daily(session, r)
+                    session.commit()
+                    stats["rows"] += n
+                    stats["by_source"]["sina"] = stats["by_source"].get("sina", 0) + n
                 stats["contracts"] += 1
-                stats["rows"] += n
-                stats["by_source"]["sina"] = stats["by_source"].get("sina", 0) + n
             except Exception as e:
                 session.rollback()
                 stats["errors"].append(f"{product}/{c}: {e}")

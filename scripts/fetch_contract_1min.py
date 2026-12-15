@@ -295,7 +295,7 @@ def main() -> int:
     ap.add_argument("--hot-delay-sec", type=float, default=4.0,
                     help="热路径在 5m 边界后延迟多少秒再抓（等源发布边界分钟，默认 4）")
     ap.add_argument("--cold-only", action="store_true",
-                    help="冷路径：仅在休盘冷层窗口（02:30-08:50 / 12:00-13:00 / 16:00-20:00）跑全市场")
+                    help="冷路径：仅在休盘冷层窗口（02:45-08:50 / 12:00-13:00 / 16:00-20:00）跑全市场")
     ap.add_argument("--with-index", action="store_true",
                     help="冷路径采集后追加 extend_index_8888 + L1 增量合成")
     args = ap.parse_args()
@@ -309,7 +309,7 @@ def main() -> int:
         if not is_cold_layer_window(now_chk):
             print("[fetch_1min] " + json.dumps({
                 "gated": True, "cold_only": True,
-                "reason": "非冷层窗口（02:30-08:50 / 12:00-13:00 / 16:00-20:00）",
+                "reason": "非冷层窗口（02:45-08:50 / 12:00-13:00 / 16:00-20:00）",
                 "now": describe(now_chk),
             }, ensure_ascii=False), flush=True)
             return 0

@@ -17,8 +17,11 @@ def _bj(y, mo, d, h, mi, s=0):
 
 
 def test_cold_layer_window_three_windows():
+    # 02:30 夜盘最后闭合桶仍热路径；冷层 02:45 起（与热桶错开）
     assert not tw.is_cold_layer_window(_bj(2026, 12, 15, 2, 29))
-    assert tw.is_cold_layer_window(_bj(2026, 12, 15, 2, 30))
+    assert not tw.is_cold_layer_window(_bj(2026, 12, 15, 2, 30))
+    assert not tw.is_cold_layer_window(_bj(2026, 12, 15, 2, 44))
+    assert tw.is_cold_layer_window(_bj(2026, 12, 15, 2, 45))
     assert tw.is_cold_layer_window(_bj(2026, 12, 15, 8, 49))
     assert not tw.is_cold_layer_window(_bj(2026, 12, 15, 8, 50))
     assert not tw.is_cold_layer_window(_bj(2026, 12, 15, 11, 59))

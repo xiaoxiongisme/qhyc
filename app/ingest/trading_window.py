@@ -81,10 +81,13 @@ def is_cold_layer_window(now: datetime | None = None) -> bool:
     """冷层维护窗口（CL-20261215-10）：只在休盘时段跑全市场合约抓取/指数扩展等重任务。
 
     用户拍板的三段（Asia/Shanghai，按墙钟，接受跨周末）：
-      * 02:30 <= t < 08:50 —— 夜盘（最晚 02:30）收盘后、日盘开盘前；
+      * 02:45 <= t < 08:50 —— 夜盘（最晚 02:30）收盘后、日盘开盘前；
       * 12:00 <= t < 13:00 —— 午休中段；
       * 16:00 <= t < 20:00 —— 日盘收盘后、夜盘开盘前。
-    不按交易日历过滤：周五夜盘延续到周六 02:30，02:30 后这一轮必须能采到
+    起点取 02:45（非 02:30）：02:30 恰为夜盘最后闭合桶时刻，热路径需采集/合成/扫描；
+    冷层全市场抓取若同秒启动会争用请求与 CPU，把 75s 水位等待拖超。错开 15 分钟，
+    02:30 冷层轮 gated 跳过，02:45 首轮时尾桶已落定。
+    不按交易日历过滤：周五夜盘延续到周六 02:30，02:45 后这一轮必须能采到
     周五夜盘尾段数据（否则周末前最后一批合约分钟缺失）。
     """
     if now is None:
@@ -93,7 +96,7 @@ def is_cold_layer_window(now: datetime | None = None) -> bool:
         now = now.replace(tzinfo=_SH_TZ)
     n = now.astimezone(_SH_TZ)
     hm = n.hour * 60 + n.minute
-    return (150 <= hm < 530) or (720 <= hm < 780) or (960 <= hm < 1200)
+    return (165 <= hm < 530) or (720 <= hm < 780) or (960 <= hm < 1200)
 
 
 def is_bucket_close_boundary(now: datetime | None = None) -> bool:
