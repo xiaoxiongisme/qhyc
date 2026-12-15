@@ -10457,19 +10457,22 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
             "合成水位缺失", "ops.bar_synth_watermark 无 l1_bar_synth 行 → 合成作业异常"
     w_rows = _aware(water)
-    # 合成水位停滞只在**交易时段**判定：午间休市（11:30-13:30）与非交易时段
-    # 本来就不产 bar，水位不前进是正常的（2026-12-15 12:46 实测误判「停滞 73 分钟」）。
-    # 交易时段内合成作业每 30 分钟一轮（:07/:37），故容忍 2.5 轮＝75 分钟。
+    # 「合成水位停滞」改用**与日历无关**的双锚判定（CL-20261215-07 修正）：
+    #   A. 水位落后于**已实际产出**的 bar 超过 10 分钟 → 水位记账滞后（FAIL）；
+    #   B. 某品种的**分钟层**领先水位超过 75 分钟 → 合成作业停摆（FAIL）。
+    # 为什么不按"距今多少分钟"判：午间休市（11:30-13:30）与非交易时段本来就不产
+    # bar，水位不前进是正常的（2026-12-15 12:46/12:50 实测误判「停滞 73/78 分钟」）；
+    # 而 is_hourly_collection_allowed 是小时线采集窗口，不含午休语义，不可直接用。
     try:
-        _SH = _tz(_td(hours=8))
-        from app.ingest.trading_window import is_hourly_collection_allowed
-        _in_session = bool(is_hourly_collection_allowed(now.astimezone(_SH)))
+        max_bar = c.scalar("SELECT max(bucket) FROM l1_mkt.bar_5m")
     except Exception:  # noqa: BLE001
-        _in_session = False
-    if _in_session and now - w_rows > _td(minutes=75):
-        return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
-            f"合成水位停滞 {(now - w_rows).total_seconds() / 60:.0f} 分钟", \
-            f"covered_until={w_rows:%Y-%m-%d %H:%M} 落后 >75min → 合成作业(minute_and_bars)异常"
+        max_bar = None
+    if max_bar is not None:
+        mb = _aware(max_bar)
+        if _floor5(mb) - w_rows > _td(minutes=10):
+            return False, "策略池 10 品种 bar_5m 逐品种追平已收完桶", \
+                "合成水位落后于已产出的 bar", \
+                f"bar_5m 最新={mb:%Y-%m-%d %H:%M} 而水位 covered_until={w_rows:%Y-%m-%d %H:%M}（差>10min）→ 水位记账滞后"
     # CL-20261124-02：合成器 DO UPDATE 写在途桶（bar 领先已收完桶）属正常中间态：
     # 不可出信号，但不算 block 故障。扫描器已由 require_fresh_safe 跳过这类品种。
     in_progress = []
@@ -10482,6 +10485,11 @@ def _c_5m_bar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         m_rows = _aware(mts)
         exp = min(_floor5(m_rows), _floor5(w_rows))
         bk_f = _floor5(bk)
+        # 合成停摆双锚 B：分钟层已领先水位 75 分钟以上 → 水位根本没跟着分钟走
+        # （必须在"追平判定"之前独立评估，否则会被 continue 跳过）
+        if _floor5(m_rows) - w_rows > _td(minutes=75):
+            hard_bad.append((sym, mts, bk, f"分钟层 {_floor5(m_rows):%m-%d %H:%M} 领先水位 75min+"))
+            continue
         if bk_f >= exp:
             continue
         if bk_f == exp - _td(minutes=5):
