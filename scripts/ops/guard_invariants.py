@@ -9348,7 +9348,9 @@ def _c_l0_src_audit(c: Ctx) -> tuple[bool, str, str, str]:
       ① 行为探针：TEMP 表挂 ops.fn_log_l0_src_conflict，同键不同 src 冲突
          必须留痕、同 src 重跑不得重复；独立事务 ROLLBACK，零副作用；
       ② 真接线：BEFORE INSERT 触发器覆盖全部 chunk、函数按 TG_RELID 查旧行；
-         常态采集路径确实使用 DO NOTHING（探针前提）；
+         CL-20261215-17 起两条采集链对**同源近期修订值**改 DO UPDATE，但仍必须
+         保留跨源 keep-first 前提：入库前 filter_cross_src_occupied + UPDATE
+         WHERE src 相同；跨源冲突仍不产生 UPDATE，探针前提成立；
       ③ 审计表当前行数（仅观测，不拿历史流水凑 PASS）。
     """
     label = "L0 跨源冲突真可审计（行为探针 + 写入路径真接线）"
@@ -9418,15 +9420,18 @@ def _c_l0_src_audit(c: Ctx) -> tuple[bool, str, str, str]:
         root = Path(__file__).resolve().parents[2]
         for rel, tokens in (
             ("app/ingest/minute_collector.py",
-             ("on_conflict_do_nothing", "index_elements")),
+             ("on_conflict_do_update", "filter_cross_src_occupied",
+              "_MINUTE_BAR.c.src == ex.src")),
             ("app/ingest/contract_minute_collector.py",
-             ("ON CONFLICT", "DO NOTHING")),
+             ("DO UPDATE", "filter_cross_src_occupied",
+              "mb.src = EXCLUDED.src")),
         ):
             src = (root / rel).read_text(encoding="utf-8", errors="ignore")
             if not all(t in src for t in tokens):
-                bad.append(f"{rel} 常态写入不再是 DO NOTHING（探针前提失效）")
+                bad.append(f"{rel} 同源修订更新丢了跨源 keep-first 前提"
+                           "（src 匹配 / 跨源预过滤缺失）")
             else:
-                obs.append(f"{rel.split('/')[-1]} 真 DO NOTHING")
+                obs.append(f"{rel.split('/')[-1]} 同源修订+跨源keep-first")
     except Exception as exc:  # noqa: BLE001
         bad.append(f"接线查询失败 {type(exc).__name__}: {str(exc)[:140]}")
 
@@ -11632,6 +11637,59 @@ def _c_5m_hot_contract_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     return True, label, obs, ""
 
 
+def _c_5m_minute_value_settled(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261215-17：源分钟非落定值必须被拦/修订，且热路径等值落定再合成。
+
+    事故根因（2026-12-15）：新浪 ``futures_zh_minute_sina(period='1')`` 返回的
+    分钟是**非落定数据**：
+      1. 在途/未来分钟（实测 22:35:34 已返回 22:36 行，volume 仅 8/590）被旧
+         ``_valid_minute_row``（允许 now+2min）放行；
+      2. 边界分钟首次返回残值，后续几十秒~几分钟仍修订 volume/OHLC；
+      3. 两链路 ``ON CONFLICT DO NOTHING`` 把首写残值永久冻结 → 日盘逐品种
+         36-73/225 根分钟与源最终值不一致，bar_5m / 5m 信号失真。
+    本守卫钉死修复接线：
+      * 两条采集器都存在同源近期 ``DO UPDATE``（带上值差异 WHERE，跨源 keep-first）；
+      * 连续采集器暴露 ``collected_symbol_ohlc``；
+      * ``minute_and_bars`` 用目标分钟 OHLC 连续两轮一致判定落定（5 轮/45s 上限）；
+      * 合约热路径就绪判据为 5/5 分钟齐全 + 目标 OHLC 连续两轮一致；
+      * 运行时 ``minute_bar`` 不得出现未来戳行（在途行过滤真生效）。
+    """
+    label = "5m 分钟值落定（在途丢弃/同源修订/热路径两轮一致）"
+    mc = _5m_src("app", "ingest", "minute_collector.py")
+    cc = _5m_src("app", "ingest", "contract_minute_collector.py")
+    sched = _5m_src("app", "scheduler.py")
+    fetch = _5m_src("scripts", "fetch_contract_1min.py")
+    mb_body = _5m_fn(sched, "_minute_and_bars_job")
+    hot_body = _5m_fn(fetch, "_run_hot")
+    checks = {
+        "mc_drop_inprogress": "now_floor" in mc and "on_conflict_do_update" in mc,
+        "mc_ohlc_exposed": "def collected_symbol_ohlc(" in mc,
+        "mc_update_diff_guard": "is_distinct_from" in mc,
+        "cc_update_diff_guard": ("DO UPDATE" in cc and "REVISION_WINDOW" in cc
+                                 and "IS DISTINCT FROM EXCLUDED" in cc),
+        "mb_settle_gate": ("collected_symbol_ohlc" in mb_body
+                           and "settled_syms" in mb_body
+                           and "attempts >= 5" in mb_body
+                           and "time.sleep(2.0)" in mb_body),
+        "hot_settle_gate": ("prev_target_ohlc" in hot_body
+                            and "expected.issubset" in hot_body),
+        "hot_retry_5": "range(1, 6)" in hot_body,
+        "no_future_rows": False,
+    }
+    obs_f = "future_rows=?"
+    try:
+        r = c.rows("SELECT count(*) FROM l0_raw.minute_bar "
+                   "WHERE ts > now() + interval '5 seconds'")
+        n_future = int(r[0][0] or 0) if r else 0
+        checks["no_future_rows"] = n_future == 0
+        obs_f = f"future_rows={n_future}"
+    except Exception:  # noqa: BLE001
+        pass
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()) + f" {obs_f}"
+    return not bad, label, obs, ("缺失：" + ",".join(bad) if bad else "")
+
+
 def _c_5m_scan_timing_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261215-10：热路径（5m 扫描/离场/采集/合成）必须无阻碍、无错位接线。
 
@@ -11678,7 +11736,7 @@ def _c_5m_scan_timing_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "mb_gate_wired": ("is_bucket_close_boundary(" in mb_body
                           and "workers=6" in mb_body
                           and "collected_max_ts" in mb_body),
-        "mb_fast_retry": "attempts >= 3" in mb_body and "time.sleep(2.0)" in mb_body,
+        "mb_fast_retry": "attempts >= 5" in mb_body and "time.sleep(2.0)" in mb_body,
         "mb_no_inline_extend": (
             _5m_calls(sched, "_minute_and_bars_job", "_extend_index_8888") is False),
         "runner_closed_truncate": ("complete_bucket(" in runner
@@ -13801,6 +13859,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("5M-CLOSED-BAR-LAG", "策略池闭合桶 90s 内合成追平（热路径不阻塞）", "block", _c_5m_closed_bar_lag),
     ("5M-HOT-CONTRACT-FRESH", "热路径合约分钟 5m 新鲜（主力+离场计划）", "block", _c_5m_hot_contract_fresh),
     ("5M-SCAN-TIMING-WIRED", "5m 热路径闭合桶定时/采集/等待/离场接线完整", "block", _c_5m_scan_timing_wired),
+    # CL-20261215-17：源分钟非落定（在途行/首写残值）导致合成与信号失真
+    ("5M-MINUTE-VALUE-SETTLED", "5m 分钟值落定（在途丢弃/同源修订/热路径两轮一致）", "block", _c_5m_minute_value_settled),
     ("5M-LIMIT-ORDER", "限价单 price_type 全链路（API/DB/payload）", "block", _c_5m_limit_order),
     ("5M-EXEC-GATE", "启用时 EXECUTION_ENABLED=1 且 broker 非 sim", "block", _c_5m_exec_gate),
     ("5M-SCHEDULE-PARITY", "5m 扫描作业 DB/代码/函数三处一致", "block", _c_5m_schedule_parity),

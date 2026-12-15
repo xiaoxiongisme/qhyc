@@ -10,14 +10,23 @@
   越浅。1 分钟只够约 **3 个交易日**（2026-11-09 实测 BR0 回到 11-05 09:13；
   此前注释写「约 6 个交易日」是按 172 根/日估的，实际 345 根/日，估错了）。
   故本采集器仅能刷新最近 ~3 个交易日的实时分钟；更长的 1 分钟历史
-  **该源取不回**（local_csv 快照止于 2026-10-30），upsert 按 (symbol, ts)
-  DO NOTHING 不会覆盖旧历史。
+  **该源取不回**（local_csv 快照止于 2026-10-30），CL-20261215-17 起同源
+  仅回写近 7 天值变化行，更早旧历史不会被覆盖。
   ★ 但 5 分钟及以上能取回得多得多（period=5 约 15 个交易日、period=60 约 8.5 个月），
   缺口日用 ``scripts/ops/backfill_bars_from_5m.py`` 以 period=5 为唯一源重建即可，
   详见 _fetch_akshare 的实测表（CL-20261109-20）。
 - 不强行对齐交易时段整点（那会丢分钟），仅剔除 NaN 价 / 1970 脏戳 / 未来戳，
   以及**时间戳落在非交易时段的合成 bar**（CL-20261109-04，见 _fetch_akshare 内注释）。
-- 写入幂等：ON CONFLICT (symbol, ts) DO NOTHING，重复跑安全。
+- 写入幂等：ON CONFLICT 主键，重复跑安全（CL-20261215-17 起同源近期值变化时 UPDATE，见下）。
+  ★ CL-20261215-17：新浪 1 分钟是**非落定数据**——同一分钟会被后续拉取修订
+  （边界分钟首次返回残值/在途 volume，之后几十秒到几分钟仍会改 OHLC/volume）。
+  旧实现有两处缺陷叠成脏数据：① ``_valid_minute_row`` 允许 now+2min，在途分钟
+  （标签为下一分钟）被当正式 bar 写入；② ``DO NOTHING`` 把首次见到的残值永久
+  冻结，后续修订全部丢弃。日盘实测每品种 36-73/225 根分钟与源最终值不一致，
+  bar_5m 与 5m 信号随之失真。现改为：丢弃 > 当前分钟 floor 的在途/未来行；
+  同源近 7 天允许 ``ON CONFLICT DO UPDATE``（仅值确实变化才更新，跨源仍 keep-first）。
+  ``collected_symbol_ohlc()`` 暴露本轮逐品种最新行 OHLC，供热路径等待目标分钟
+  连续两轮一致（真正落定）后再合成。
 - ★ CL-20261112-09（2026-11-12）：上面「刷新最近 ~3 个交易日」正是 309 行
   跨源冲突的根因——实时任务每轮重放整段历史窗口，撞上先到的历史源占住的键。
   现由 ``app/ingest/l0_write_guard.py`` 做两件事：入库前把窗口裁成最近 N 根
@@ -31,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import column, table
+from sqlalchemy import and_, column, func, or_, table, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -91,7 +100,13 @@ def _valid_minute_row(dt: datetime | None, o, h, l, c) -> bool:
         return False
     if dt.year <= 1970:
         return False
-    if dt > datetime.now(_SH_TZ) + timedelta(minutes=2):
+    # CL-20261215-17：只接受「已进入当前分钟之前」的行。新浪返回的分钟标签
+    # 是终点标签，且在分钟尚未走完时就会给出下一分钟标签的残 bar（实测
+    # 22:35:34 已返回 22:36 行、volume 仅 8/590）。旧规则允许 now+2min，
+    # 这些在途行一旦写入就被后续 DO NOTHING 冻结。现在 > 当前分钟 floor 一律丢弃；
+    # 当前分钟 floor 本身（终点标签）已收完，保留。
+    now_floor = datetime.now(_SH_TZ).replace(second=0, microsecond=0)
+    if dt > now_floor:
         return False
     for v in (o, h, l, c):
         if v is None:
@@ -120,6 +135,9 @@ class MinuteCollector:
         # CL-20261215-11：逐品种最新分钟（本轮实际抓取到的最大 ts），用于判定
         # 「所有仍在交易的品种」是否都拿到了闭合桶最后一分钟，而不是只看全局 max。
         self._symbol_latest: dict[str, datetime] = {}
+        # CL-20261215-17：逐品种最新分钟 OHLC（(ts, o, h, l, c)），用于判断
+        # 目标分钟的值是否已在源落定（连续两轮采集一致）才允许合成/出信号。
+        self._symbol_ohlc: dict[str, tuple] = {}
 
     def close(self) -> None:
         """释放资源（C9 后无外部连接需关闭，保留接口以兼容调用方）。"""
@@ -136,6 +154,14 @@ class MinuteCollector:
     def collected_symbol_latest(self) -> dict:
         """本轮逐品种最新分钟 ts（CL-20261215-11；供全活跃品种到达校验）。"""
         return dict(self._symbol_latest)
+
+    def collected_symbol_ohlc(self) -> dict:
+        """本轮逐品种最新分钟 OHLC：``{symbol: (ts, open, high, low, close)}``。
+
+        CL-20261215-17：源分钟值会修订，「ts 已到」不等于「值已落定」。热路径
+        连续两轮采到同一组 OHLC 才认为目标分钟落定，供 scheduler 判定合成就绪。
+        """
+        return dict(self._symbol_ohlc)
 
     # ---------- 公开 API ----------
     def collect_symbol(
@@ -161,6 +187,7 @@ class MinuteCollector:
         dry_run: bool = False,
         workers: int = 1,
         symbols: Iterable[str] | None = None,
+        full_window: bool = False,
     ) -> list[dict]:
         """采集全部（或指定）主连的分钟线。
 
@@ -168,8 +195,13 @@ class MinuteCollector:
         收盘即时扫描要在 K 线收盘后十几秒内拿到数据，串行 53 个品种约 37 秒
         （实测 14:07:00→14:07:37），并发 6 路约 7 秒。抓取是纯 HTTP（akshare 新浪
         接口），落库才需要单线程：``Session`` 非线程安全，并发 upsert 还会互相等锁。
+
+        ``full_window=True``（CL-20261215-17）：不做 tail 裁切，拉满接口返回的
+        约 1024 根（≈3 交易日），供一次性修复历史被冻结残值（日终/手工运维）。
+        实时热路径保持默认 False（尾部 120 根）。
         """
         self._symbol_latest = {}
+        self._symbol_ohlc = {}
         specs = get_settings().main_contracts
         if only_products:
             specs = [s for s in specs if s.product in set(only_products)]
@@ -179,12 +211,14 @@ class MinuteCollector:
         results: list[dict] = []
         try:
             if workers and workers > 1:
-                results = self._collect_parallel(specs, int(workers), dry_run)
+                results = self._collect_parallel(
+                    specs, int(workers), dry_run, full_window=full_window)
             else:
                 for spec in specs:
                     try:
                         n = self.collect_symbol(
-                            spec, data_length=data_length, dry_run=dry_run
+                            spec, data_length=data_length, dry_run=dry_run,
+                            full_window=full_window,
                         )
                         results.append({"symbol": spec.symbol, "rows": n})
                     except Exception as e:
@@ -209,14 +243,16 @@ class MinuteCollector:
         return results
 
     def _collect_parallel(
-        self, specs: list, workers: int, dry_run: bool
+        self, specs: list, workers: int, dry_run: bool, full_window: bool = False,
     ) -> list[dict]:
         """并发抓取 + 串行落库（见 :meth:`collect_all` 的 workers 说明）。"""
         from concurrent.futures import ThreadPoolExecutor
 
+        bars = 0 if full_window else None
+
         def _fetch(spec):
             try:
-                return spec, self._fetch_akshare(spec), None
+                return spec, self._fetch_akshare(spec, bars=bars), None
             except Exception as e:  # noqa: BLE001 —— 单品种失败不能拖垮整轮
                 return spec, None, e
 
@@ -345,11 +381,30 @@ class MinuteCollector:
             return 0
         # PostgreSQL 单条 INSERT 参数上限 65535；minute_bar 每行 15 列，
         # 单品种 data_length=5000 行会超限，故按 ~4000 行分块执行。
+        # CL-20261215-17：同源近 7 天允许 UPDATE 修订值（仅当 OHLC/量确实变化），
+        # 跨源仍 keep-first（filter_cross_src_occupied + WHERE src = excluded.src）。
+        update_cols = (
+            "open", "high", "low", "close", "volume", "amount", "open_interest",
+            "high_limit", "low_limit", "pre_close", "settle_price", "contract",
+        )
         n = 0
         for i in range(0, len(kept), 4000):
             batch = kept[i:i + 4000]
-            stmt = insert(_MINUTE_BAR).values(batch).on_conflict_do_nothing(
-                index_elements=["symbol", "ts"]
+            ins = insert(_MINUTE_BAR).values(batch)
+            ex = ins.excluded
+            diff = or_(*[
+                _MINUTE_BAR.c[name].is_distinct_from(ex[name])
+                for name in ("open", "high", "low", "close", "volume",
+                             "amount", "open_interest")
+            ])
+            stmt = ins.on_conflict_do_update(
+                index_elements=["symbol", "ts"],
+                set_={name: getattr(ex, name) for name in update_cols},
+                where=and_(
+                    _MINUTE_BAR.c.src == ex.src,
+                    _MINUTE_BAR.c.ts >= func.now() - text("INTERVAL '7 days'"),
+                    diff,
+                ),
             )
             self.session.execute(stmt)
             n += len(batch)
@@ -377,6 +432,12 @@ class MinuteCollector:
             prev = self._symbol_latest.get(sym)
             if prev is None or hi > prev:
                 self._symbol_latest[sym] = hi
+            # CL-20261215-17：记录最新分钟 OHLC，供热路径判断值是否落定。
+            newest = max(rows, key=lambda r: r["ts"])
+            self._symbol_ohlc[sym] = (
+                newest["ts"], float(newest["open"]), float(newest["high"]),
+                float(newest["low"]), float(newest["close"]),
+            )
         if g["min_ts"] is None or lo < g["min_ts"]:
             g["min_ts"] = lo
         if g["max_ts"] is None or hi > g["max_ts"]:
@@ -405,7 +466,7 @@ def _main() -> None:
     说明：
     - akshare futures_zh_minute_sina(period=1) 硬上限约 1024 根（约最近 6 个交易日）；
       1 分钟更长历史由历史 CSV 批量导入维护。
-    - upsert 用 ON CONFLICT (symbol, ts) DO NOTHING，已存在行跳过，可反复跑。
+    - upsert 同源近 7 天值变化才 UPDATE，可反复跑；跨源仍 keep-first。
     - 本入口仅供临时/手动补采；常规实时采集仍由 scheduler._minute_and_bars_job 负责。
     """
     import argparse
@@ -431,6 +492,12 @@ def _main() -> None:
         action="store_true",
         help="只拉取统计、不写库（用于先验证连通与行数）",
     )
+    p.add_argument(
+        "--full-window",
+        action="store_true",
+        help="拉满接口返回窗口（≈3 交易日）并同源修订更新，供修复历史残值",
+    )
+    p.add_argument("--workers", type=int, default=1, help="并发拉取线程数")
     args = p.parse_args()
 
     only = (
@@ -442,7 +509,8 @@ def _main() -> None:
     with session_scope() as s:
         mc = MinuteCollector(s)
         results = mc.collect_all(
-            only_products=only, data_length=args.data_length, dry_run=args.dry_run
+            only_products=only, data_length=args.data_length, dry_run=args.dry_run,
+            workers=args.workers, full_window=args.full_window,
         )
 
     ok = [r for r in results if "error" not in r]

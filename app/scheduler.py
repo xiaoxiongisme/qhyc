@@ -4427,37 +4427,63 @@ def _minute_and_bars_job() -> None:
                 m_stats: list[dict] = []
                 attempts = 0
                 known_latest: dict[str, datetime] = {}
+                # CL-20261215-17：新浪分钟是非落定数据，首次返回的边界分钟可能
+                # 是残值（后续几十秒仍修订 OHLC/volume）。判据从「ts 已到达」升级
+                # 为「ts 已到达 且 逐品种最新分钟 OHLC 连续两轮采集一致」，未落定
+                # 品种 2s 后定向重抓（最多 5 轮，且不超过边界后 45s 的采集时限，
+                # 给合成留足时间、不拖爆扫描的 75s 水位等待）。
+                known_ohlc: dict[str, tuple] = {}
+                settled_syms: set[str] = set()
                 pending_syms: list[str] | None = None
+                collect_deadline = target_min + timedelta(seconds=45)
                 while True:
                     attempts += 1
                     m_stats = mc.collect_all(workers=6, symbols=pending_syms)
                     # CL-20261215-11：全局 max_ts 只证明「至少一个品种到了目标分钟」，
                     # 单品种源延迟/空返回会被其它品种掩盖 → 闭合桶缺最后一分钟。改为
                     # 逐品种校验：本轮活跃（15 分钟内仍有分钟）且未到目标分钟的品种
-                    # 2s 后定向重抓（最多 3 轮）；已收盘品种不拖累重试。
+                    # 2s 后定向重抓（最多 5 轮）；已收盘品种不拖累重试。
                     for _sym, _ts in (mc.collected_symbol_latest() or {}).items():
                         if _ts is not None and (
                                 known_latest.get(_sym) is None or _ts > known_latest[_sym]):
                             known_latest[_sym] = _ts
+                    # CL-20261215-17：目标分钟 OHLC 连续两轮一致才算落定。
+                    for _sym, _row in (mc.collected_symbol_ohlc() or {}).items():
+                        if not _row or _row[0] is None or _row[0] < target_min:
+                            continue
+                        _sample = (_row[0], _row[1], _row[2], _row[3], _row[4])
+                        if known_ohlc.get(_sym) == _sample:
+                            settled_syms.add(_sym)
+                        else:
+                            settled_syms.discard(_sym)
+                        known_ohlc[_sym] = _sample
                     active_floor = target_min - timedelta(minutes=15)
                     active_syms = [k for k, v in known_latest.items()
                                    if v is not None and v >= active_floor]
                     lagging = sorted(k for k in active_syms
                                      if known_latest[k] < target_min)
+                    unsettled = sorted(k for k in active_syms
+                                       if known_latest[k] >= target_min
+                                       and k not in settled_syms)
+                    retry_syms = sorted(set(lagging) | set(unsettled))
                     got = mc.collected_max_ts()
-                    if got is not None and got >= target_min and not lagging:
+                    if got is not None and got >= target_min and not retry_syms:
                         break
-                    if attempts >= 3:
+                    past_deadline = datetime.now(_SH_TZ) >= collect_deadline
+                    if attempts >= 5 or past_deadline:
+                        _bad_syms = sorted(set(lagging) | set(unsettled))
                         logger.warning(
                             f"[scheduler] minute_and_bars 目标分钟 {target_min:%m-%d %H:%M} "
-                            f"未在源到达（max_ts={got}，滞后品种 {len(lagging)}/{len(active_syms)}："
-                            f"{lagging[:6]}，已重试 {attempts} 次）→ 按现有数据合成")
+                            f"未落定（max_ts={got}，滞后 {len(lagging)}，未稳定 "
+                            f"{len(unsettled)}/{len(active_syms)}：{_bad_syms[:6]}，"
+                            f"已重试 {attempts} 次{'（达采集时限）' if past_deadline else ''}）"
+                            f"→ 按现有数据合成")
                         break
                     logger.info(
-                        f"[scheduler] minute_and_bars 等待目标分钟 {target_min:%H:%M} "
-                        f"（当前 max_ts={got}，滞后品种 {len(lagging)}/{len(active_syms)}，"
-                        f"第 {attempts} 次采集）")
-                    pending_syms = lagging or None
+                        f"[scheduler] minute_and_bars 等待目标分钟 {target_min:%H:%M} 落定 "
+                        f"（当前 max_ts={got}，滞后 {len(lagging)}，未稳定 "
+                        f"{len(unsettled)}/{len(active_syms)}，第 {attempts} 次采集）")
+                    pending_syms = retry_syms or None
                     time.sleep(2.0)
                 m_ok = sum(1 for r in m_stats if "error" not in r)
                 # 2026-10-09 起改用健壮的块化 procedure 兜底 L1 聚合：

@@ -20,8 +20,9 @@ src                          akshare_1min                 akshare_1min_contract
    ``synthesizer._session_insert_sql`` 已同步加 ``AND layer='continuous'``。
 2. **时间标签**：akshare ``futures_zh_minute_sina`` 的 datetime 是 end-label，
    与 CSV / 主连同口径，直接按上海本地解析，不做 +1min 平移。
-3. **幂等**：主键 ``(symbol, ts)``，``ON CONFLICT DO NOTHING``，重复跑安全；
-   历史 CSV 已写入的同 symbol+ts 行优先保留，不被 akshare 覆盖。
+3. **幂等与修订**：主键 ``(symbol, ts)``。CL-20261215-17：新浪 1 分钟是非落定
+   数据，同源近 7 天的行允许 ``ON CONFLICT DO UPDATE``（仅 OHLC/量/持仓确实变化
+   才更新）；跨源仍 keep-first（入库前 ``filter_cross_src_occupied`` 剔除）。
 4. **失败隔离**：退市/无成交合约接口会抛 ``ValueError: Length mismatch``，
    单合约失败只记日志，不影响整批。
 
@@ -53,14 +54,33 @@ from app.ingest.minute_collector import _parse_ak_minute_dt, _valid_minute_row
 
 SRC = "akshare_1min_contract"
 
+#: CL-20261215-17：同源近 7 天允许修订值（仅当 OHLC/量/持仓实际变化才更新）；
+#: 跨源由 filter_cross_src_occupied 在入库前剔除，WHERE src = EXCLUDED.src 兜底。
 _INSERT = text(
-    "INSERT INTO l0_raw.minute_bar "
+    "INSERT INTO l0_raw.minute_bar AS mb "
     "(symbol, ts, open, high, low, close, volume, amount, open_interest, "
     " contract, src, layer, exchange, variety_code) "
     "VALUES (:symbol, :ts, :open, :high, :low, :close, :volume, :amount, "
     "        :open_interest, :contract, :src, 'contract', :exchange, :variety_code) "
-    "ON CONFLICT (symbol, ts) DO NOTHING"
+    "ON CONFLICT (symbol, ts) DO UPDATE SET "
+    "  open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low, "
+    "  close=EXCLUDED.close, volume=EXCLUDED.volume, "
+    "  amount=COALESCE(EXCLUDED.amount, mb.amount), "
+    "  open_interest=COALESCE(EXCLUDED.open_interest, mb.open_interest) "
+    "WHERE mb.src = EXCLUDED.src "
+    "  AND mb.ts >= now() - INTERVAL '7 days' "
+    "  AND (mb.open IS DISTINCT FROM EXCLUDED.open "
+    "       OR mb.high IS DISTINCT FROM EXCLUDED.high "
+    "       OR mb.low IS DISTINCT FROM EXCLUDED.low "
+    "       OR mb.close IS DISTINCT FROM EXCLUDED.close "
+    "       OR mb.volume IS DISTINCT FROM EXCLUDED.volume "
+    "       OR mb.open_interest IS DISTINCT FROM EXCLUDED.open_interest)"
 )
+
+#: CL-20261215-17：水位线增量不再只收 ts > wm，而是回看 wm 前 15 分钟重采。
+#: 源分钟在边界后仍会被修订（实测 22:53 的分钟到 23:00:38 仍在改 volume/OHLC），
+#: 只认新 ts 会让修订永远进不来；回看窗口 + 值差异 WHERE 保证旧行不重写。
+REVISION_WINDOW = timedelta(minutes=15)
 
 _WATERMARK_SQL = text(
     "SELECT symbol, max(ts) AS last_ts "
@@ -165,7 +185,10 @@ class ContractMinuteCollector:
                     if incremental and watermarks is not None:
                         wm = watermarks.get(sym)
                         if wm is not None:
-                            rows = [r for r in rows if r["ts"] > wm]
+                            # CL-20261215-17：保留水位前 REVISION_WINDOW 的分钟重采，
+                            # 让源修订（值变化才 UPDATE）能落库。
+                            cutoff = wm - REVISION_WINDOW
+                            rows = [r for r in rows if r["ts"] >= cutoff]
                     fetched.extend(rows)
                 if self.pause_sec:
                     time.sleep(self.pause_sec)

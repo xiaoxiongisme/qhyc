@@ -33,14 +33,14 @@
   最近约 1024 根（跨约 6 个交易日），参数不生效。
 * 每次运行会按 ``--universe-ttl-hours``（默认 12h）判断是否重刷合约清单；
   清单刷新需 86 次接口调用，故不每次都刷。
-* 写入 ``l0_raw.minute_bar`` 的 ``layer='contract'``，``ON CONFLICT DO NOTHING`` 幂等。
+* 写入 ``l0_raw.minute_bar`` 的 ``layer='contract'``：同源近 7 天修订值 ON CONFLICT DO UPDATE（值变化才写），跨源 keep-first；热路径等目标分钟 5/5 齐全且 OHLC 连续两轮一致。
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -94,14 +94,17 @@ def _run_hot(args: argparse.Namespace) -> int:
         if not contracts:
             print("[fetch_contract_hot] 热合约清单为空（fail-loud）", file=sys.stderr)
             return 2
-        # 边界分钟后源发布可能晚 1-5s：首轮若目标分钟尚未到齐，只对缺失合约
-        # 2s 后重试（最多 3 次采集）。不是静默接受 4/5 残桶——残桶会让离场
-        # 取价被迫回退 6 桶，甚至全缺时 fail-loud 拒单。
+        # 边界分钟后源发布可能晚 1-5s，且新浪分钟是非落定数据（CL-20261215-17：
+        # 首次返回的边界分钟可能是残值，后续几十秒仍会修订 volume/OHLC）。故就绪
+        # 判据不是「ts 存在」，而是：① 目标桶 5/5 分钟齐全；② 目标分钟 OHLC 在
+        # 连续两轮采集完全一致（落定）。未就绪合约 2s 后定向重抓，最多 5 轮。
+        # 仍不就绪时保留 missing_target 计数给审计/守卫观测，不盲信残值。
         pending = list(contracts)
         all_missing: list[str] = []
+        prev_target_ohlc: dict[str, tuple | None] = {}
         agg: dict = {}
         attempts = 0
-        for attempt in range(1, 4):
+        for attempt in range(1, 6):
             attempts = attempt
             wm = None
             if incremental:
@@ -125,20 +128,36 @@ def _run_hot(args: argparse.Namespace) -> int:
             if args.dry_run or not pending:
                 all_missing = []
                 break
-            have_rows = s.execute(text(
-                "SELECT DISTINCT symbol FROM l0_raw.minute_bar "
-                "WHERE layer = 'contract' AND ts = :t AND symbol = ANY(:syms)"),
-                {"t": target_min, "syms": [c["symbol"] for c in pending]}).all()
-            have = {str(r[0]) for r in have_rows}
-            missing_syms = sorted(c["symbol"] for c in pending
-                                  if c["symbol"] not in have)
+            syms = [c["symbol"] for c in pending]
+            expected = {target_min - timedelta(minutes=i) for i in range(5)}
+            win_rows = s.execute(text(
+                "SELECT symbol, ts, open, high, low, close "
+                "FROM l0_raw.minute_bar WHERE layer = 'contract' "
+                "AND symbol = ANY(:syms) AND ts > :lo AND ts <= :t"),
+                {"syms": syms, "lo": target_min - timedelta(minutes=5),
+                 "t": target_min}).all()
+            by_sym: dict[str, dict] = {}
+            for _sym, _ts, _o, _h, _l, _c in win_rows:
+                by_sym.setdefault(str(_sym), {})[ _ts ] = (
+                    _o, _h, _l, _c)
+            missing_syms: list[str] = []
+            for c in pending:
+                _sym = c["symbol"]
+                got = by_sym.get(_sym, {})
+                tgt = got.get(target_min)
+                prev = prev_target_ohlc.get(_sym)
+                stable = prev is not None and tgt is not None and prev == tgt
+                prev_target_ohlc[_sym] = tgt
+                if not expected.issubset(set(got)) or not stable:
+                    missing_syms.append(_sym)
+            missing_syms = sorted(missing_syms)
             all_missing = missing_syms
             if not missing_syms:
                 break
-            if attempt >= 3:
+            if attempt >= 5:
                 logger.warning(
-                    f"[fetch_contract_hot] 目标分钟 {target_min:%H:%M} 缺 "
-                    f"{len(missing_syms)} 合约（重试 3 次后仍缺，可能该时段休市）："
+                    f"[fetch_contract_hot] 目标分钟 {target_min:%H:%M} 未落定/缺分钟"
+                    f"（重试 5 轮后仍缺 {len(missing_syms)} 合约）："
                     f"{missing_syms[:8]}")
                 print("[fetch_contract_hot] " + json.dumps({
                     "target_minute": f"{target_min:%H:%M}",
@@ -147,9 +166,9 @@ def _run_hot(args: argparse.Namespace) -> int:
                 }, ensure_ascii=False), flush=True)
                 break
             print(
-                f"[fetch_contract_hot] 等待目标分钟 {target_min:%H:%M} 发布"
-                f"（第 {attempt} 次采集仍缺 {len(missing_syms)}/{len(pending)} 合约，"
-                f"2s 后重试）", flush=True)
+                f"[fetch_contract_hot] 等待目标分钟 {target_min:%H:%M} 落定/补齐"
+                f"（第 {attempt} 次采集仍有 {len(missing_syms)}/{len(pending)} 合约"
+                f"未就绪，2s 后重试）", flush=True)
             _time.sleep(2.0)
             want = set(missing_syms)
             pending = [c for c in contracts if c["symbol"] in want]
