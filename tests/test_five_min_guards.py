@@ -122,21 +122,25 @@ def test_s2_scan_wired_guard_catches_polluted_white_job():
 def test_bar_fresh_guard_catches_one_stale_symbol():
     ok, _label, _obs, detail = gi._c_5m_bar_fresh(FakeCtx(rows=[]))
     assert ok and "追平" in _obs
-    # CL-20261124-02：守卫用 (bk - exp).total_seconds() 区分「在途桶」与真落后，
-    # fixture 必须给 datetime（DB 返回带时区 timestamp），字符串会 TypeError。
+    # CL-20261214-13：守卫 rows 由 4 列(sym,mts,bk,exp)改为 3 列(sym,mts,bk)，
+    # exp 由实现用 min(floor5(mts), ref) 在 Python 侧计算；fixture 必须给 datetime
+    # 类型的 mts（DB 返回带时区 timestamp），否则新实现判 hard_bad（不再是真落后断言）。
+    # CL-20261215-01：修正旧 fixture（第2列 None+写死第4列 exp）导致的假通过。
     tz8 = timezone(timedelta(hours=8))
-    stale = [("CU888", None,
-              datetime(2026, 11, 7, 1, 0, tzinfo=tz8),
-              datetime(2026, 11, 21, 14, 35, tzinfo=tz8))]
+    mts = datetime(2026, 11, 21, 14, 35, tzinfo=tz8)
+    stale = [("CU888", mts, mts - timedelta(minutes=15))]  # bar 落后 3 根 → 真落后
     ok, _label, obs, detail = gi._c_5m_bar_fresh(FakeCtx(rows=stale))
     assert not ok and "CU888" in detail and "异常 1 个" in obs
 
 
 def test_bar_fresh_guard_tolerates_in_progress_bucket():
-    """在途桶（bar 恰领先已收完桶 300s）是正常中间态，不得误报 block。"""
+    """在途桶（bar 恰领先已收完桶一根 5m 网格）是正常中间态，不得误报 block。"""
+    # CL-20261215-01：3 列 fixture（sym, mts, bk）；mts 给 datetime，bk = exp+5min
+    # 构造在途。exp=min(floor5(mts), ref)，mts 取历史时间使其稳定等于 floor5(mts)，
+    # 不依赖当前时间。
     tz8 = timezone(timedelta(hours=8))
-    exp = datetime(2026, 11, 21, 14, 35, tzinfo=tz8)
-    in_progress = [("CU888", None, exp + timedelta(minutes=5), exp)]
+    mts = datetime(2026, 11, 21, 14, 35, tzinfo=tz8)
+    in_progress = [("CU888", mts, mts + timedelta(minutes=5))]
     ok, _label, obs, _detail = gi._c_5m_bar_fresh(FakeCtx(rows=in_progress))
     assert ok and "在途1" in obs
 
