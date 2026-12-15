@@ -2075,7 +2075,24 @@ def _five_min_exit_job() -> None:
                 # CL-20261215-10：合约层热路径改为每 5 分钟只采主力合约后，取价回看
                 # 窗口从 3 桶(15 分钟) 扩到 6 桶(30 分钟)——覆盖源侧缺分钟(如 13:41-13:45)
                 # 导致整桶不完整的情形；仍只取**完整 5/5** 桶，不放松完整性门。
-                for back in range(6):
+                # 热抓取与 5m 合成并行（边界后延迟 4s + 38 合约 ≈8s），若本进程先完成
+                # 水位等待，目标桶合约分钟可能还差最后 1-2 分钟落库；此时短等 ≤15s
+                # 当前完整桶，避免把上一桶收盘价当成本轮真实合约参考价。超时仍走
+                # 下方 6 桶回看兜底（不阻塞、不盲价）。
+                _deadline = time.monotonic() + 15.0
+                while True:
+                    try:
+                        with session_scope() as s:
+                            order_price = load_contract_5m_close(
+                                s, plan["real_symbol"], bar_ts=latest_dt)
+                        break
+                    except ValueError:
+                        if time.monotonic() >= _deadline:
+                            break
+                        time.sleep(0.5)
+                for back in range(1, 6):
+                    if order_price is not None:
+                        break
                     try:
                         with session_scope() as s:
                             order_price = load_contract_5m_close(
