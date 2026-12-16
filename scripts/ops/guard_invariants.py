@@ -13441,6 +13441,68 @@ def _c_auth_fail_closed(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, obs, ("" if not bad else "；".join(bad))
 
 
+def _c_data_smooth_ext_fresh(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261216-20/22：平滑主连延伸必须真产出、够新鲜、且被特征链路引用。
+
+    三缺一都算失败：
+      ① 配置主连品种全部有 ``src='csv_smooth_ext'`` 延伸行（防「作业空转」——
+         2026-12-16 实证 85 品种全 skipped、DB 里 0 行）；
+      ② 延伸段最新日期距今天 ≤ 5 天（与 load_canonical_series 的 3 天回退门同量级，
+         留 2 天周末余量），防「写了一次就不再延伸」；
+      ③ ``load_canonical_series`` 仍读 ``MainContinuous``（真引用，防口径回退到
+         akshare_daily 后延伸行成了孤儿表）。
+    """
+    label = "平滑主连延伸真产出 + 新鲜 + 特征链路真引用"
+    bad: list[str] = []
+    expected = "配置品种全有 csv_smooth_ext 行且≤5天"
+
+    # ① + ②：DB 直查（窗口化，只查延伸源，避免全表扫）
+    try:
+        rows = c.rows(f"""
+            SELECT product, max(trade_date) AS latest
+            FROM public.main_continuous
+            WHERE src = 'csv_smooth_ext'
+            GROUP BY product
+        """)
+        ext = {str(r[0]): r[1] for r in rows}
+        products = sorted(c.cfg_products)
+        if not products:
+            bad.append("配置主连品种为空（无法判定覆盖）")
+        missing = [p for p in products if p not in ext]
+        if missing:
+            bad.append(f"{len(missing)}/{len(products)} 配置品种无延伸行: "
+                       f"{','.join(missing[:8])}")
+        now_sh = c.scalar("SELECT now() AT TIME ZONE 'Asia/Shanghai'")
+        today = now_sh.date() if hasattr(now_sh, "date") else date.today()
+        stale = []
+        for p in products:
+            d = ext.get(p)
+            if d is None:
+                continue
+            dd = d.date() if hasattr(d, "date") else d
+            if (today - dd).days > 5:
+                stale.append(f"{p}={dd}")
+        if stale:
+            bad.append(f"{len(stale)} 品种延伸滞后>5天: {','.join(stale[:8])}")
+        obs = (f"ext={len(ext)}/cfg={len(products)} "
+               f"latest={max((str(v) for v in ext.values()), default='none')}")
+    except Exception as e:  # noqa: BLE001
+        bad.append(f"DB 校验失败 {type(e).__name__}: {e}")
+        obs = "DB 校验异常"
+
+    # ③：真引用 —— 特征链路仍从 MainContinuous 读 csv 平滑段
+    root = Path(__file__).resolve().parents[2]
+    pp = root / "app" / "features" / "pipeline.py"
+    if not pp.exists():
+        bad.append("缺 pipeline.py")
+    else:
+        src = pp.read_text(encoding="utf-8", errors="ignore")
+        if "MainContinuous" not in src or "df_csv" not in src:
+            bad.append("load_canonical_series 不再读 MainContinuous（延伸行成孤儿）")
+
+    return (not bad), label, obs, ("" if not bad else "；".join(bad))
+
+
 def _c_gap_backfill_lock_guard(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261216-21：补数作业不得把无界 CTE 长时间关在分钟管线锁里。
 
@@ -15033,6 +15095,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261201-01：安全审查 H1+H2——鉴权必须 fail-closed，前端不得打包共享密钥。
     ("OPS-AUTH-FAIL-CLOSED", "鉴权 fail-closed + 会话 Cookie 双通道 + 前端不打包 key",
      "block", _c_auth_fail_closed),
+    # CL-20261216-20/22：平滑主连延伸真产出 + 新鲜 + 真引用（防作业空转复发）。
+    ("DATA-SMOOTH-EXT-FRESH", "平滑主连延伸真产出 + 新鲜 + 特征链路真引用",
+     "block", _c_data_smooth_ext_fresh),
     # CL-20261216-21：补数作业锁外预检 + 语句超时 + 持锁告警（防慢查询堵分钟管线）。
     ("OPS-GAP-BACKFILL-LOCK-GUARD", "补数作业锁外预检 + 语句超时 + 持锁告警",
      "block", _c_gap_backfill_lock_guard),
