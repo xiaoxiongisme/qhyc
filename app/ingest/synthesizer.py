@@ -105,7 +105,12 @@ _SESSION_END_LABELED_SRCS = ["akshare_1min", "wh9999_1m",
                              #   （恰等于 09:30-11:30 + 13:00-15:15）。
                              # 未登记时的症状：末分钟被当起点多算 1 分钟 → 夜盘露出
                              # 23:01 伪桶（实测 2026-10-29 RB888，volume 3,284）。
-                             "local_csv_20261030"]
+                             "local_csv_20261030",
+                             # 2026-12-16 CL-20261216-16：CL-12 主连缺口回补脚本写入的
+                             # src，ts 沿用 contract 层终点约定（见回补脚本头注释），
+                             # 与 akshare_1min 同类，须走减 1 分钟归一。未登记时
+                             # assert_registered_srcs fail-loud，cron_fetch_1min 连续失败。
+                             "backfill_continuous_from_main"]
 
 #: 已知但**不参与当前增量窗口**的历史源。仅用于 fail-loud 白名单。
 #: 2026-11-09：M19 已结案，local_csv_20261030 已转正到上面两个清单，此处清空。
