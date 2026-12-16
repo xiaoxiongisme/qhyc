@@ -50,20 +50,24 @@ SRC = "backfill_continuous_from_main"
 # 第一步：找出缺口分钟（contract 有、888 无）。用 DISTINCT + ts 范围 + 品种
 # 收敛，避免对 1.19 亿行 hypertable 做大排序（实测整表 CTE 会撞 temp_file_limit）。
 GAP_SQL = text("""
-SELECT DISTINCT c.variety_code AS v, date_trunc('minute', c.ts) AS ts
-FROM l0_raw.minute_bar c
-WHERE c.layer = 'contract'
-  AND c.variety_code IN (
-      SELECT regexp_replace(symbol, '888$', '') FROM l3_ref.v_tradable_scope
-      WHERE symbol LIKE '%888' AND symbol NOT LIKE '%8888'
-  )
-  AND c.ts >= CAST(:since AS timestamptz)
-  AND c.ts <  CAST(:until AS timestamptz) + interval '1 day'
-  AND NOT EXISTS (
-      SELECT 1 FROM l0_raw.minute_bar b
-      WHERE b.symbol = c.variety_code || '888' AND b.ts = date_trunc('minute', c.ts)
-  )
-ORDER BY 1, 2
+WITH w AS (
+    SELECT regexp_replace(symbol, '888$', '') AS v
+    FROM l3_ref.v_tradable_scope
+    WHERE symbol LIKE '%888' AND symbol NOT LIKE '%8888'
+), m AS (
+    SELECT date_trunc('minute', ts) AS ts,
+           CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
+                ELSE variety_code END AS v,
+           bool_or(layer = 'contract') AS hc,
+           bool_or(layer = 'continuous') AS h888
+    FROM l0_raw.minute_bar
+    WHERE ts >= CAST(:since AS timestamptz)
+      AND ts <  CAST(:until AS timestamptz) + interval '1 day'
+      AND (CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
+                ELSE variety_code END) IN (SELECT v FROM w)
+    GROUP BY 1, 2
+)
+SELECT v, ts FROM m WHERE hc AND NOT h888 ORDER BY ts, v
 """)
 
 # 第二步：对每个缺口分钟取主力合约（成交最大）的 OHLCV。带 LIMIT 1 走索引。
