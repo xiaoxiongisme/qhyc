@@ -3155,6 +3155,25 @@ def _build_scheduler() -> BlockingScheduler:
     logger.info("[scheduler] registered back_adjusted_rebuild at 02:55/11:55/15:55 "
                 "(post bars; depends roll_segment + bar_*)")
 
+    # ★ CL-20261216-09（P0-2）：换月段增量构建 + 受影响品种 BA 级联。
+    # 此前 sp_build_l2_roll_segment 无任何周期作业，roll_segment 停在 11-04。
+    # 每 5 分钟做一次双门预检（无候选 <0.2s、零写入），只在出现新换月事件时
+    # 调用四频存储过程并重算该品种 BA。相位错开 minute_and_bars（*/5 的 :00/:05）
+    # 2 分钟：等该分钟管线把新闭合的 15m 桶（含 8888 指数层）落盘后再判。
+    # 星期位为 *，不受 DB 5 段 cron 覆写时的星期语义陷阱影响。
+    sched.add_job(
+        _roll_segment_build_job,
+        trigger=CronTrigger(minute="2,7,12,17,22,27,32,37,42,47,52,57",
+                            timezone=settings.env.TZ),
+        id="roll_segment_build",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=300,
+    )
+    logger.info("[scheduler] registered roll_segment_build at :02/:07/.../:57 "
+                "(every 5min; precheck-gated roll_segment + BA cascade)")
+
     # fut_kline 增量/派生重建作业已于 2026-10-04 随 fdf 模块退役一并停用（天勤清理专项）。
     # fut_kline 表保留为孤儿表待观测，不再有写入通路（_fut_kline_job/_rebuild_fut_kline_job 已删除）。
     logger.info("[scheduler] fut_kline 增量/重建作业已停用（fdf 退役，天勤清理）")
@@ -4648,6 +4667,156 @@ def _back_adjusted_job() -> None:
     except Exception as e:  # noqa: BLE016
         record_finish(run_id, "failed", message=str(e)[:500])
         logger.exception(f"[scheduler] back_adjusted failed: {e}")
+
+
+#: CL-20261216-09：换月段四频（与 rebuild_roll_all_freqs.py / BA 物化同频）。
+_ROLL_SEGMENT_FREQS = ("min5", "min15", "min30", "min60")
+
+
+def _roll_segment_pending_candidates(s) -> list[str]:
+    """存在「尚未落段的新换月事件」的白名单主连符号（轻量双门预检）。
+
+    CL-20261216-09（P0-2）：与 ``sp_build_l2_roll_segment`` 的 anchor/ratio 双门
+    **同式**（15m 锚点：``|cc| > amp + 1e-6`` 且 ``idx_delta < 0.40*|cc|``；
+    ``cc`` = 本根 close − 前根 close，``amp`` = 本根 + 前根 (high−low)，
+    ``idx_delta`` = 8888 同桶 |close − 前根 close|），只认每个符号 min15
+    ``roll_segment`` 末段 ``seg_start`` 之后的新桶。
+
+    为什么必须预检：存储过程单品种单频实测 ~5.5s（jit=off），38 品种 × 4 频
+    全量跑 ~14 分钟；而换月事件稀疏（11-05~12-16 全白名单仅 26 次）。每 5 分钟
+    全量调用既占满调度线程池又无收益。
+
+    ⚠ 性能实测（2026-12-16）：直接 ``l1_mkt.bar_15m m LEFT JOIN bar_15m i ON
+    i.bucket=m.bucket`` 会把 i 侧压缩块整块解压（缺独立 bucket 谓词、chunk 无法
+    裁剪）并触发 JIT，38 品种 90 天窗耗时 10.6s；改为「先按固定时间窗物化
+    888+8888 两支（chunk 可裁剪），再两条窗口各自求 lag、最后等桶 join」+ 关 JIT
+    后实测 0.76s。仍限制 90 天窗：更早的未落事件已由 2026-12-16 一次性修复覆盖
+    （仅对当时存在待落事件的 24 品种重建），周期作业只需覆盖新增事件，90 天
+    冗余远大于 5 分钟调度周期。
+
+    min15 的映射是 1:1（锚点桶即目标桶），故「事件桶 > 该符号 min15 末段起点」
+    等价于「存储过程会插入新段」；min5 的首根映射会前移到桶内第一根（早 ≤10 分钟），
+    命中后四频一起调用，不单独判断。
+    """
+    rows = s.execute(text("""
+        WITH w AS (
+            SELECT variety_code || '888' AS sym
+            FROM l3_ref.tradable_variety
+            WHERE effective_to IS NULL
+        ), wm AS (
+            SELECT w.sym,
+                   coalesce((SELECT max(r.seg_start) FROM l2_adj.roll_segment r
+                              WHERE r.symbol = w.sym AND r.freq = 'min15'),
+                            '-infinity'::timestamptz) AS last_start
+            FROM w
+        ), recent AS MATERIALIZED (
+            SELECT m.symbol, m.bucket, m.high, m.low, m.close
+            FROM l1_mkt.bar_15m m
+            WHERE m.bucket >= now() - interval '90 days'
+              AND (m.symbol IN (SELECT sym FROM w)
+                   OR m.symbol IN (SELECT replace(sym, '888', '8888') FROM w))
+        ), cont AS (
+            SELECT symbol, bucket,
+                   (close - lag(close) OVER (
+                        PARTITION BY symbol ORDER BY bucket)) AS cc,
+                   ((high - low)
+                    + coalesce(lag(high - low) OVER (
+                        PARTITION BY symbol ORDER BY bucket), 0)) AS amp
+            FROM recent
+            WHERE symbol ~ '^[A-Za-z]+888$'
+        ), idx AS (
+            SELECT symbol, bucket,
+                   abs(close - lag(close) OVER (
+                        PARTITION BY symbol ORDER BY bucket)) AS idx_delta
+            FROM recent
+            WHERE symbol ~ '^[A-Za-z]+8888$'
+        )
+        SELECT DISTINCT c.symbol
+        FROM cont c
+        JOIN idx i ON i.symbol = replace(c.symbol, '888', '8888')
+                  AND i.bucket = c.bucket
+        JOIN wm ON wm.sym = c.symbol
+        WHERE c.bucket > wm.last_start
+          AND c.cc IS NOT NULL
+          AND abs(c.cc) > c.amp + 1e-6
+          AND coalesce(i.idx_delta, 1e9) < 0.40 * abs(c.cc)
+        ORDER BY c.symbol
+    """)).scalars().all()
+    return [str(x) for x in rows]
+
+
+def _roll_segment_build_job() -> None:
+    """换月段增量构建 + 受影响品种 BA 级联重建（CL-20261216-09 / P0-2）。
+
+    背景：``sp_build_l2_roll_segment`` 此前**无任何周期作业调用**（字典
+    executor=stored_proc / schedule=按需），``l2_adj.roll_segment`` 全表停在
+    2026-11-04 22:00 —— 之后 11-05~12-16 已检出 26 次换月事件全部不落段，
+    ``l2_adj.bar_*_ba`` 跨换月沿用旧 cum_offset（复权价不连续、回测/指标失真）。
+
+    为什么预检门控而不是每轮全量：见 :func:`_roll_segment_pending_candidates`
+    （全量 ~14 分钟 vs 事件稀疏）。有候选时：
+      1. 每品种一事务：jit=off / max_parallel_workers_per_gather=0 /
+         work_mem=64MB / statement_timeout=0（与 rebuild_roll_all_freqs.py
+         同款；JIT 关掉单频 5.5s vs 75s），四频
+         ``CALL public.sp_build_l2_roll_segment(:f, false, :s)``（增量只追加）；
+      2. 再对同品种四频 ``CALL l2_adj.sp_build_l2_back_adjusted(:f, :s, true)``
+         立即物化 BA，不等 02:55/11:55/15:55 的整批 ``back_adjusted_rebuild``
+         （后者会因 roll 签名变化走全量，先做完就能把 :55 那轮压回廉价增量）。
+    任一环节失败向上抛（调度器事件监听记 failed + 告警），不静默。
+    """
+    from app.ops.task_registry import record_finish, record_start, sp_enabled
+
+    if not sp_enabled("sp_build_l2_roll_segment"):
+        logger.info("[scheduler] sp_build_l2_roll_segment 被字典禁用，跳过换月段构建")
+        return
+    with session_scope() as s:
+        s.execute(text("SET LOCAL jit = off"))
+        cands = _roll_segment_pending_candidates(s)
+    if not cands:
+        return
+    run_id = record_start(
+        "sp_build_l2_roll_segment",
+        trigger="auto",
+        payload={"symbols": cands, "freqs": list(_ROLL_SEGMENT_FREQS)},
+    )
+    try:
+        for sym in cands:
+            with session_scope() as s:
+                s.execute(text("SET LOCAL jit = off"))
+                s.execute(text("SET LOCAL max_parallel_workers_per_gather = 0"))
+                s.execute(text("SET LOCAL work_mem = '64MB'"))
+                s.execute(text("SET LOCAL statement_timeout = 0"))
+                for f in _ROLL_SEGMENT_FREQS:
+                    s.execute(
+                        text("CALL public.sp_build_l2_roll_segment(:f, false, :s)"),
+                        {"f": f, "s": sym},
+                    )
+            # 段表已提交后再重建 BA：即便 BA 失败，段不会丢，:55 的
+            # back_adjusted_rebuild 会凭签名变化补齐；反之同事务回滚会让
+            # roll_segment 与 BA 一起回退、下轮重试（也可接受，但分段更好）。
+            with session_scope() as s:
+                s.execute(text("SET LOCAL jit = off"))
+                s.execute(text("SET LOCAL max_parallel_workers_per_gather = 0"))
+                s.execute(text("SET LOCAL work_mem = '64MB'"))
+                s.execute(text("SET LOCAL statement_timeout = 0"))
+                for f in _ROLL_SEGMENT_FREQS:
+                    s.execute(
+                        text("CALL l2_adj.sp_build_l2_back_adjusted(:f, :s, true)"),
+                        {"f": f, "s": sym},
+                    )
+            logger.info(
+                f"[scheduler] roll_segment rebuilt + BA refreshed: {sym} "
+                f"(freqs={','.join(_ROLL_SEGMENT_FREQS)})"
+            )
+        record_finish(
+            run_id, "success",
+            payload={"symbols": cands, "freqs": list(_ROLL_SEGMENT_FREQS)},
+        )
+    except Exception as exc:  # noqa: BLE001
+        record_finish(run_id, "failed", message=str(exc)[:500],
+                      payload={"symbols": cands})
+        logger.exception(f"[scheduler] roll_segment_build failed (symbols={cands})")
+        raise
 
 
 def _archive_nontradable_job() -> None:
