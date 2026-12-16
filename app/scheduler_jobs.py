@@ -131,6 +131,9 @@ def build_job_registry() -> list[JobSpec]:
         JobSpec("s2_manual_review", "s2_manual_review", "review", _GAP_DAILY, True, False),
         JobSpec("hourly_collect", "hourly_collect", "collect", _GAP_DAILY, hourly_on, False),
         JobSpec("minute_and_bars", "minute_and_bars", "pipeline", _GAP_DAILY, True, False),
+        # CL-20261216-12：主连分钟缺口自愈（*/5 相位 :03/:08/...，无缺口零写入；
+        # 不写自己的 task_run，存活由调度事件 + 分钟连续性守卫兜底）。
+        JobSpec("continuous_gap_backfill", "continuous_gap", "backfill", _GAP_DAILY, True, False),
         JobSpec("back_adjusted_rebuild", "back_adjusted", "rebuild", _GAP_DAILY, True, False),
         # CL-20261216-09：换月段构建（*/5 预检门控；命中时写 sp_build_l2_roll_segment 流水）。
         # 不写自己的 task_run，故 task_run_based=False——存活由调度器事件监听 +

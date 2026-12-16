@@ -3120,6 +3120,22 @@ def _build_scheduler() -> BlockingScheduler:
     # 25s < 300s，*/5 有余量。
     logger.info("[scheduler] registered minute_and_bars every 5min "
                 "(minute-first hot pipeline; index layer moved to cold window)")
+    # CL-20261216-12：主连分钟缺口自愈（*/5，相位 :03/:08/.../:58，错开
+    # minute_and_bars 的 :00/:05 与 roll_segment 的 :02/:07）。从 contract 层
+    # 主力合约补齐 continuous 缺口；无缺口零写入。与采集/合成共享 advisory 锁。
+    sched.add_job(
+        _continuous_gap_backfill_job,
+        trigger=CronTrigger(
+            minute="3,8,13,18,23,28,33,38,43,48,53,58",
+            timezone=settings.env.TZ),
+        id="continuous_gap_backfill",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=300,
+    )
+    logger.info("[scheduler] registered continuous_gap_backfill at :03/:08/.../:58 "
+                "(every 5min; contract->continuous gap self-heal)")
 
     # ★ CL-20261112-09：L0 全天分钟校验补缺（日盘收盘 +20 分钟）。
     # 实时链路已裁成最近 120 根，超过窗口的长缺口不再靠重放补，由此作业用
@@ -4816,6 +4832,92 @@ def _roll_segment_build_job() -> None:
         record_finish(run_id, "failed", message=str(exc)[:500],
                       payload={"symbols": cands})
         logger.exception(f"[scheduler] roll_segment_build failed (symbols={cands})")
+        raise
+
+
+
+# CL-20261216-12：主连(continuous)分钟缺口自愈。akshare 新浪 1min 单源采集
+# （MinuteCollector）单品种失败只记 warning 即跳过，无重试/对拍补漏；实测 30 天
+# 每天出现少量品种在交易时段边界缺几分钟，传导到 L1 桶。自愈作业每 5 分钟从
+# contract 层「该分钟成交量最大的合约」(主力)派生补齐，L1 由下一轮合成的
+# overlap=1 天窗口自动重算吸收。与采集/合成共享 advisory 锁，避免并发写冲突。
+_CONTINUOUS_GAP_SQL = text("""
+WITH w AS (
+    SELECT regexp_replace(symbol, '888$', '') AS v
+    FROM l3_ref.v_tradable_scope
+    WHERE symbol LIKE '%888' AND symbol NOT LIKE '%8888'
+), m AS (
+    SELECT date_trunc('minute', ts) AS ts,
+           CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
+                ELSE variety_code END AS v,
+           bool_or(layer = 'contract') AS hc,
+           bool_or(layer = 'continuous') AS h888
+    FROM l0_raw.minute_bar
+    WHERE ts >= now() - interval '1 day' AND ts < now()
+      AND (CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
+                ELSE variety_code END) IN (SELECT v FROM w)
+    GROUP BY 1, 2
+), gaps AS (
+    SELECT v, ts FROM m WHERE hc AND NOT h888
+), ranked AS (
+    SELECT c.variety_code AS v, date_trunc('minute', c.ts) AS ts,
+           c.open, c.high, c.low, c.close, c.volume, c.open_interest,
+           row_number() OVER (
+               PARTITION BY c.variety_code, date_trunc('minute', c.ts)
+               ORDER BY c.volume DESC NULLS LAST,
+                        c.open_interest DESC NULLS LAST, c.symbol
+           ) AS rn
+    FROM l0_raw.minute_bar c
+    JOIN gaps g ON g.v = c.variety_code AND g.ts = date_trunc('minute', c.ts)
+    WHERE c.layer = 'contract'
+)
+INSERT INTO l0_raw.minute_bar
+    (symbol, ts, open, high, low, close, volume, amount, open_interest,
+     high_limit, low_limit, pre_close, settle_price, contract, layer,
+     variety_code, src)
+SELECT (r.v || '888')::text, r.ts, r.open, r.high, r.low, r.close,
+       coalesce(r.volume, 0), NULL, r.open_interest,
+       NULL, NULL, NULL, NULL, NULL, 'continuous', NULL,
+       'backfill_continuous_from_main'
+FROM ranked r
+WHERE r.rn = 1
+ON CONFLICT (symbol, ts) DO NOTHING
+""")
+
+
+def _continuous_gap_backfill_job() -> None:
+    """主连分钟缺口自愈（CL-20261216-12）。有写入才写 task_run 流水。"""
+    from app.ingest.trading_window import is_collection_window
+    from app.ingest.synthesizer import minute_pipeline_lock
+    from app.ops.task_registry import sp_enabled, record_start, record_finish
+
+    if not is_collection_window():
+        return
+    if not sp_enabled("continuous_gap_backfill"):
+        logger.debug("[scheduler] continuous_gap_backfill 被字典禁用，跳过")
+        return
+    run_id = None
+    try:
+        with minute_pipeline_lock():
+            with session_scope() as s:
+                s.execute(text("SET LOCAL jit = off"))
+                res = s.execute(_CONTINUOUS_GAP_SQL)
+                n = res.rowcount or 0
+        if n <= 0:
+            return
+        run_id = record_start(
+            "continuous_gap_backfill", trigger="auto",
+            payload={"rows": n, "src": "backfill_continuous_from_main"},
+        )
+        record_finish(run_id, "success", {"rows": n})
+        logger.info(f"[scheduler] continuous_gap_backfill 补齐 {n} 根主连分钟")
+    except Exception as exc:  # noqa: BLE001
+        if run_id is not None:
+            try:
+                record_finish(run_id, "failed", {"error": str(exc)[:200]})
+            except Exception:  # noqa: BLE001
+                pass
+        logger.exception("[scheduler] continuous_gap_backfill failed")
         raise
 
 

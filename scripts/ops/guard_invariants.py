@@ -7589,6 +7589,72 @@ def _c_roll_segment_pending(c: Ctx) -> tuple[bool, str, str, str]:
     return ok, label, detail, reason
 
 
+def _c_minute_continuous_continuity(c: Ctx) -> tuple[bool, str, str, str]:
+    """交易时段内主连(continuous)分钟无长段缺口，且自愈作业在位（CL-20261216-12）。
+
+    背景：主连 1min 由 akshare 新浪单源采集（MinuteCollector），单品种接口失败/
+    空返回只记 warning 即跳过该分钟，无重试。按 (品种,分钟) 对拍 contract 有而
+    continuous 无的缺口，30 天内几乎每日发生（集中在交易时段边界，少量品种持续
+    数分钟）。continuous_gap_backfill 自愈作业（*/5 :03/:08/...）会从 contract
+    主力派生补齐；本断言判「自愈后仍存在的长段缺口」——同一品种连续 ≥10 分钟缺
+    失（≥2 个自愈周期）才算 FAIL，容忍边界 5 分钟内抖动。
+
+    只判「已收盘的分钟」(ts < now()) 且 1 天窗口（与自愈作业同窗）；用 gaps-and-
+    islands 算每个品种最长连续缺口段。同时校验 ops.scheduled_task 字典行在位且
+    enabled + executor=apscheduler，防作业被禁/被删的静默失效。
+    """
+    label = "主连分钟无 ≥10 分钟连续缺口且 continuous_gap_backfill 在位"
+    meta = c.rows(
+        "SELECT enabled, executor FROM ops.scheduled_task "
+        "WHERE task_id = 'continuous_gap_backfill'")
+    dict_ok = bool(meta and meta[0][0] and meta[0][1] == "apscheduler")
+    sql = r"""
+        WITH w AS (
+            SELECT regexp_replace(symbol, '888$', '') AS v
+            FROM l3_ref.v_tradable_scope
+            WHERE symbol LIKE '%888' AND symbol NOT LIKE '%8888'
+        ), m AS (
+            SELECT date_trunc('minute', ts) AS ts,
+                   CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
+                        ELSE variety_code END AS v,
+                   bool_or(layer = 'contract') AS hc,
+                   bool_or(layer = 'continuous') AS h888
+            FROM l0_raw.minute_bar
+            WHERE ts >= now() - interval '1 day' AND ts < now()
+              AND (CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
+                        ELSE variety_code END) IN (SELECT v FROM w)
+            GROUP BY 1, 2
+        ), gaps AS (
+            SELECT v, ts FROM m WHERE hc AND NOT h888
+        ), islands AS (
+            SELECT v, ts,
+                   ts - (row_number() OVER (PARTITION BY v ORDER BY ts)
+                         * interval '1 minute') AS grp
+            FROM gaps
+        ), runs AS (
+            SELECT v, count(*) AS n, min(ts) AS first_ts, max(ts) AS last_ts
+            FROM islands GROUP BY v, grp
+        )
+        SELECT v, n, first_ts, last_ts FROM runs WHERE n >= 10
+        ORDER BY n DESC LIMIT 12
+    """
+    try:
+        bad = list(c.rows(sql) or [])
+    except Exception as exc:  # noqa: BLE001
+        return False, label, f"{type(exc).__name__}: {str(exc).splitlines()[0][:90]}", (
+            "缺口径检查询失败 → 不能当成通过")
+    obs = (f"字典在位={dict_ok}；≥10min 连续缺口 {len(bad)} 段"
+           + ("：" + ", ".join(f"{r[0]}({r[1]}min,{r[2]})" for r in bad[:6]) if bad else ""))
+    ok = dict_ok and not bad
+    reason = ""
+    if not dict_ok:
+        reason = "ops.scheduled_task 的 continuous_gap_backfill 缺失/禁用/非 apscheduler → 恢复字典行"
+    elif bad:
+        reason = ("主连分钟出现 ≥10min 连续缺口（≥2 个自愈周期未补）→ 查 continuous_gap_backfill "
+                  "作业日志/采集源；必要时手动跑 scripts/ops/backfill_continuous_gaps.py --apply")
+    return ok, label, obs, reason
+
+
 def _c_roll_freq_parity(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261108-05：四个频率的换月段必须由**同一组事件**派生。
 
@@ -14658,6 +14724,12 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 事件」，并校验字典+代码双侧在位，堵住作业停摆/被禁/注册被删的静默失效。
     ("ROLL-SEG-PENDING", "换月事件全部落段且 roll_segment_build 作业在位",
      "block", _c_roll_segment_pending),
+    # CL-20261216-12：主连分钟缺口自愈的回归守卫。上轮误把小节休市当缺口，
+    # 真实缺陷是交易时段边界少量品种连续几分钟缺失且无重试；本条用与自愈作业
+    # 同式的对拍 + gaps-and-islands，只判 ≥10min 连续缺口（≥2 个自愈周期），
+    # 并校验字典行在位，堵住作业停摆/被禁的静默失效。
+    ("MINUTE-CONTINUOUS-CONTINUITY", "主连分钟无 ≥10min 连续缺口且自愈作业在位",
+     "block", _c_minute_continuous_continuity),
     # CL-20261109-12：增量重建只补新桶，l1 历史被修订后 ba 会静默保留错的 close
     # （adj_offset 却仍正确）。2026-11-09 252/252 对拍才发现 37/38 品种在
     # 2026-10-21~10-28 违约、60m 最大 215 点。这条断言把"静默错位"变成红灯。
