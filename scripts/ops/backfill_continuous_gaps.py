@@ -47,38 +47,32 @@ log = logging.getLogger(__name__)
 SRC = "backfill_continuous_from_main"
 
 # 找缺口：contract 层主力有、888 主连无。按 (品种, 分钟) 聚合。
+# 第一步：找出缺口分钟（contract 有、888 无）。用 DISTINCT + ts 范围 + 品种
+# 收敛，避免对 1.19 亿行 hypertable 做大排序（实测整表 CTE 会撞 temp_file_limit）。
 GAP_SQL = text("""
-WITH w AS (
-    SELECT regexp_replace(symbol, '888$', '') AS v
-    FROM l3_ref.v_tradable_scope
-    WHERE symbol LIKE '%888' AND symbol NOT LIKE '%8888'
-), ranked AS (
-    -- 主力 = 该分钟成交最大的合约，天然处理换月/夜盘归属，无需 trade_date 映射
-    SELECT c.variety_code AS v, date_trunc('minute', c.ts) AS ts,
-           c.symbol, c.open, c.high, c.low, c.close, c.volume, c.open_interest,
-           row_number() OVER (
-               PARTITION BY c.variety_code, date_trunc('minute', c.ts)
-               ORDER BY c.volume DESC NULLS LAST, c.open_interest DESC NULLS LAST, c.symbol
-           ) AS rn
-    FROM l0_raw.minute_bar c
-    JOIN w ON w.v = c.variety_code
-    WHERE c.layer = 'contract'
-      AND c.ts >= CAST(:since AS timestamptz)
-      AND c.ts <  CAST(:until AS timestamptz) + interval '1 day'
-), gaps AS (
-    SELECT v, ts, symbol AS main_sym, open AS c_open, high AS c_high,
-           low AS c_low, close AS c_close, volume AS c_vol,
-           open_interest AS c_oi
-    FROM ranked WHERE rn = 1
-)
-SELECT g.v, g.ts, g.main_sym, g.c_open, g.c_high, g.c_low, g.c_close,
-       g.c_vol, g.c_oi
-FROM gaps g
-WHERE NOT EXISTS (
-    SELECT 1 FROM l0_raw.minute_bar b
-    WHERE b.layer = 'continuous' AND b.symbol = g.v || '888' AND b.ts = g.ts
-)
-ORDER BY g.ts, g.v
+SELECT DISTINCT c.variety_code AS v, date_trunc('minute', c.ts) AS ts
+FROM l0_raw.minute_bar c
+WHERE c.layer = 'contract'
+  AND c.variety_code IN (
+      SELECT regexp_replace(symbol, '888$', '') FROM l3_ref.v_tradable_scope
+      WHERE symbol LIKE '%888' AND symbol NOT LIKE '%8888'
+  )
+  AND c.ts >= CAST(:since AS timestamptz)
+  AND c.ts <  CAST(:until AS timestamptz) + interval '1 day'
+  AND NOT EXISTS (
+      SELECT 1 FROM l0_raw.minute_bar b
+      WHERE b.symbol = c.variety_code || '888' AND b.ts = date_trunc('minute', c.ts)
+  )
+ORDER BY 1, 2
+""")
+
+# 第二步：对每个缺口分钟取主力合约（成交最大）的 OHLCV。带 LIMIT 1 走索引。
+MAIN_SQL = text("""
+SELECT c.symbol, c.open, c.high, c.low, c.close, c.volume, c.open_interest
+FROM l0_raw.minute_bar c
+WHERE c.layer = 'contract' AND c.variety_code = :v AND c.ts = :ts
+ORDER BY c.volume DESC NULLS LAST, c.open_interest DESC NULLS LAST, c.symbol
+LIMIT 1
 """)
 
 UPSERT_SQL = text("""
@@ -107,22 +101,26 @@ def main() -> int:
     logp = Path(args.log)
 
     with session_scope() as s:
-        rows = s.execute(GAP_SQL, {"since": since, "until": until}).fetchall()
-    # 交易时段过滤（跳休市幽灵 bar）；品种过滤在 Python 侧，避免 SQL 再嵌套。
+        gaps = s.execute(GAP_SQL, {"since": since, "until": until}).fetchall()
+    # 交易时段过滤（跳休市幽灵 bar）；品种过滤在 Python 侧。
     todo = []
-    for r in rows:
-        v, ts, sym = r[0], r[1], r[2]
-        if want and v not in want:
-            continue
-        if not is_collection_window(ts):
-            continue
-        todo.append({
-            "symbol": f"{v}888", "ts": ts, "o": r[3], "h": r[4], "l": r[5],
-            "c": r[6], "vol": r[7] or 0, "oi": r[8], "main_sym": sym, "v": v,
-        })
+    with session_scope() as s:
+        for v, ts in gaps:
+            if want and v not in want:
+                continue
+            if not is_collection_window(ts):
+                continue
+            m = s.execute(MAIN_SQL, {"v": v, "ts": ts}).fetchone()
+            if m is None:
+                continue
+            sym, o, h, l, c_, vol, oi = m
+            todo.append({
+                "symbol": f"{v}888", "ts": ts, "o": o, "h": h, "l": l,
+                "c": c_, "vol": vol or 0, "oi": oi, "main_sym": sym, "v": v,
+            })
 
     summary = {
-        "gaps_found": len(rows), "in_window": len(todo),
+        "gaps_found": len(gaps), "in_window": len(todo),
         "by_variety": {v: sum(1 for x in todo if x["v"] == v)
                        for v in sorted({x["v"] for x in todo})},
         "apply": bool(args.apply), "since": args.since, "until": args.until,
