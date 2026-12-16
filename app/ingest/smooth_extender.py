@@ -18,7 +18,7 @@ from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
@@ -184,20 +184,51 @@ def extend_smooth_series(session: Session, product: str) -> dict:
         .limit(1)
     ).scalar() or "UNKNOWN"
 
-    # 候选合约：从用户 contracts.json 已知合约 + 月码循环生成（不依赖 query_quotes）
+    # 候选合约代码来源（CL-20261216-22：自给数据，不再硬性依赖用户 contracts.json）
+    #   ① main_contract_map.underlying —— 历史「主力」合约序列，月码循环最准
+    #      （FG=1/5/9、AG=偶数月、A=单月；57 品种）。
+    #   ② l3_ref.contract_code_map.sina_symbol —— 全合约代码（77 品种），
+    #      主力月序列缺失时回退；已归一到 4 位新浪码，可直接喂 akshare。
+    #   ③ 用户 contracts.json —— 保留为可选覆盖（历史口径，优先级最低）。
+    # 85 个平滑品种在 ①/② 中 100% 覆盖；用户无文件时也不再 100% 空转。
     known_codes: list[str] = []
+    src_label = "db"
     try:
-        from app.ingest.local_importer import LocalHistoryImporter
-
-        imp = LocalHistoryImporter.__new__(LocalHistoryImporter)
-        imp.root = Path(get_settings().yaml.imports.container_root or "/app/imports")
-        files = imp._find_product_files(product)
-        if "contracts" in files:
-            data = json.loads(files["contracts"].read_text(encoding="utf-8-sig"))
-            known_codes = [k.split(".")[-1] for k in data.keys()]
+        rows = session.execute(
+            select(MainContractMap.underlying)
+            .where(MainContractMap.product == product)
+            .where(MainContractMap.underlying.is_not(None))
+        ).all()
+        known_codes = [r[0] for r in rows]
     except Exception as e:
-        logger.warning(f"[smooth] {product} 读取 contracts.json 失败: {e}")
+        logger.warning(f"[smooth] {product} 读 main_contract_map 失败: {e}")
+    if not known_codes:
+        try:
+            rows = session.execute(text(
+                "SELECT sina_symbol FROM l3_ref.contract_code_map "
+                "WHERE product = :p AND sina_symbol IS NOT NULL"
+            ), {"p": product}).all()
+            known_codes = [r[0] for r in rows]
+            src_label = "contract_code_map"
+        except Exception as e:
+            logger.warning(f"[smooth] {product} 读 contract_code_map 失败: {e}")
+    if not known_codes:
+        try:
+            from app.ingest.local_importer import LocalHistoryImporter
+
+            imp = LocalHistoryImporter.__new__(LocalHistoryImporter)
+            imp.root = Path(get_settings().yaml.imports.container_root or "/app/imports")
+            files = imp._find_product_files(product)
+            if "contracts" in files:
+                data = json.loads(files["contracts"].read_text(encoding="utf-8-sig"))
+                known_codes = [k.split(".")[-1] for k in data.keys()]
+                src_label = "contracts.json"
+        except Exception as e:
+            logger.warning(f"[smooth] {product} 读 contracts.json 失败: {e}")
     candidates = _candidate_contracts(product, known_codes, last_underlying)
+    if candidates:
+        logger.debug(f"[smooth] {product} 候选源={src_label} known={len(known_codes)} "
+                     f"candidates={candidates}")
     if not candidates:
         return {"product": product, "skipped": "无候选合约（月码生成失败）"}
 
