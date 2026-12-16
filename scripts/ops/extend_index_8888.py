@@ -65,6 +65,16 @@ seam 类状态都算成全局失败，日志还谎称「未写入任何数据」
     python scripts/ops/extend_index_8888.py --dry-run          # 只报告，不写库
     python scripts/ops/extend_index_8888.py                    # 全品种增量
     python scripts/ops/extend_index_8888.py --variety RB --variety I
+
+冷层化后的接缝死锁（CL-20261216-08）
+-----------------------------------
+CL-20261215-10 把本脚本移入冷层（02:45–08:50 / 12:00–13:00 / 16:00–20:00）后，
+夜盘 21:00–23:00 要等次日 02:45 窗口才补写。旧 ``_seam_anchor`` 要求「index
+该日历日最后一根追平合约层最后一根」，12-15 因 night 未写恒不成立 ⇒ 锚点回退
+12-14（实时链混合口径、残差多级台阶）⇒ 16/38 口径内品种永久 seam_mismatch 拒写。
+修法：锚点只要求**日盘（09:00–15:00）写全**、残差也只在日盘评估；残差非阶跃且
+尾段不稳时，若接缝末端有共同时刻（距 last_ts ≤30 分钟）且锚点日合约层质量门
+通过，用最后 15 根残差中位拼接（``seam_splice``），否则仍拒写 exit 2。
 """
 from __future__ import annotations
 
@@ -127,6 +137,23 @@ VARIETY_LOOKBACK_DAYS = 45
 SEAM_TAIL_MINUTES = 30
 #: 日末段最少点数；不足则不认阶跃，仍按 seam_mismatch 拒写。
 SEAM_TAIL_MIN_ROWS = 10
+
+# ---- CL-20261216-08：冷层化后的接缝锚点/拼接回退 ----
+#: 日盘时段（交易所本地时间，Asia/Shanghai）。CL-20261215-10 把本脚本收进冷层
+#: （02:45–08:50 / 12:00–13:00 / 16:00–20:00）后，夜盘 21:00–23:00 只在次日凌晨
+#: 冷层窗口才补写 ⇒「日历日最后一根追平合约层」永远差一个夜盘（mx=15:00 vs
+#: cmx=23:00）⇒ 锚点被迫回退到前一日，而前一日是实时链逐次写入的混合口径
+#: （残差多级台阶/抖动）⇒ 16/38 口径内品种 2026-12-15 起永久 seam_mismatch 拒写。
+#: 锚点判据改为「日盘写全」（09:00–15:00 内 index 最后一根追平合约层日盘最后一根），
+#: 残差也只在该日盘时段上评估 —— 夜盘属于下一交易日，不应参与本日锚点校验。
+SESSION_DAY_START = dtime(9, 0)
+SESSION_DAY_END = dtime(15, 0)
+#: 拼接回退窗口（分钟）：残差既非单段常数、也无 ≥10 根常数尾段游程时（例如盘中
+#: OI 反复交叉导致多级台阶、或实时口径与本还原口径的日盘基准不同），用**最后这
+#: 几分钟的残差中位数**做拼接偏移 delta —— 保证新写入的第一根与此前最后一根
+#: 连续（ratio 门只看 idx_delta 差值，常数平移会被抵消）。仅在锚点日就是最后
+#: 已写日、且锚点日合约层质量门通过时允许（否则仍 seam_mismatch 拒写）。
+SPLICE_TAIL_MINUTES = 15
 
 
 def _connect():
@@ -275,18 +302,31 @@ def _seam_anchor(cur, variety: str):
     # 会话时区语义保持一致，不引入隐式时区偏移。
     _tz = last[0].tzinfo
     for d, mx in cands:
-        _d0 = datetime.combine(d, dtime.min, tzinfo=_tz)
-        _d1 = _d0 + timedelta(days=1)
+        # CL-20261216-08：判据从「整日（含夜盘）追平合约层最后一根」改为「日盘写全」。
+        # 冷层化（CL-20261215-10）后夜盘只在次日 02:45+ 窗口补写，整日追平条件在
+        # 12-15（index 止于 15:00 / 合约层到 23:00）永远不成立 → 锚点回退到 12-14
+        # （实时链混合口径、残差多级台阶）→ 16/38 口径内品种永久 seam_mismatch。
+        # 夜盘属下一交易日，不应参与本日锚点校验；这里只要求日盘（09:00–15:00）
+        # 最后一根追平合约层日盘最后一根。
+        _s0 = datetime.combine(d, SESSION_DAY_START, tzinfo=_tz)
+        _s1 = datetime.combine(d, SESSION_DAY_END, tzinfo=_tz)
         cur.execute(
             "SELECT max(ts) FROM l0_raw.minute_bar "
             "WHERE layer='contract' AND variety_code=%s AND ts >= %s AND ts < %s",
-            (variety, _d0, _d1))
+            (variety, _s0, _s1))
         cmx = cur.fetchone()[0]
-        # 合约层该日无数据（整日缺失）→ 不能作为接缝锚点
+        # 合约层该日盘无数据（整日缺失）→ 不能作为接缝锚点
         if cmx is None:
             continue
-        # 日末追平：允许 1 分钟容差（终点标签 vs 起点标签）
-        if mx >= cmx - timedelta(minutes=1):
+        cur.execute(
+            "SELECT max(ts) FROM l0_raw.minute_bar "
+            "WHERE layer='index' AND symbol=%s AND ts >= %s AND ts < %s",
+            (variety + "8888", _s0, _s1))
+        imx = cur.fetchone()[0]
+        if imx is None:
+            continue
+        # 日盘写全：允许 1 分钟容差（终点标签 vs 起点标签）
+        if imx >= cmx - timedelta(minutes=1):
             return d, last[0], last[2], last[3], threshold
     return None
 
@@ -449,19 +489,27 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
         active_n = 0
     bad_days: list[str] = []
     bad_objs: set = set()
+    #: 锚点日（seam_day）合约层完整性。CL-20261216-08：锚点日**不进** stage 剔除
+    #: （否则 out 无锚点日 → seam_overlap_too_small），但它的主力若因合约层残缺
+    #: 被选错，delta 会把错价差固化到未来所有 bar；故该标记只用作「拼接回退」
+    #: （splice）的闸门 —— 锚点日不干净时只允许严格/阶跃路径，否则仍拒写。
+    anchor_day_bad: str | None = None
     for r in q.itertuples():
         d = r.d
         # 锚点日及之前属于「已对齐的历史」，只判锚点之后的新日（CL-20261110-01）。
         # 旧写法以 last_ts.date() 为界，盘中残段日会把 11-07 这类残缺交易日
         # 一并跳过 → 残缺合约数据进 stage → 选错主力、污染 carry 累计。
-        if d <= seam_day:
-            continue
         why = None
         if (med_ctr and r.ncontract < med_ctr * CONTRACT_RATIO_MIN
                 and (not active_n or r.ncontract < active_n)):
             why = f"contracts={r.ncontract}<{med_ctr * CONTRACT_RATIO_MIN:.0f}"
         elif max_oi and (pd.isna(r.front_oi) or float(r.front_oi) < max_oi * FRONT_OI_RATIO_MIN):
             why = f"front_oi={r.front_oi} < {max_oi * FRONT_OI_RATIO_MIN:.0f}"
+        if d == seam_day:
+            anchor_day_bad = why
+            continue
+        if d < seam_day:
+            continue
         if why:
             bad_days.append(f"{d}({why})")
             bad_objs.add(d)
@@ -536,13 +584,16 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
         return {"variety": variety, "status": "no_front_rows_in_window", "rows": 0,
                 "skipped_days": bad_days}
 
-    # ---- 2) 接缝对齐：用「最后一个完整交易日」求常数 delta（CL-20261110-01）----
+    # ---- 2) 接缝对齐：用「最后一个日盘写全的交易日」求偏移 delta（CL-20261110-01）----
     # seam_day 由 _seam_anchor 给出，绝不能退化成 last_ts.date()：
     # 那天可能只有 1~2 根，重叠不足 10 会让整个 8888 层永久冻结。
     # CL-20261208-04：``ts::date = seam_day`` → 裸 ts 区间（理由同 _seam_anchor，
     # 实测 1260ms → 1.3ms；本查询每个品种跑一次，82 品种累计约 100s）。
+    # CL-20261216-08：stored 取到 last_ts 为止（不再只取锚点日记），这样 (a) 锚点日
+    # 日盘残差用于严格/阶跃判定，(b) 若需拼接回退，可直接取**接缝末端**（last_ts
+    # 附近）的残差中位数，而不必假设「锚点日==最后已写日」。
     _sd0 = datetime.combine(seam_day, dtime.min, tzinfo=last_ts.tzinfo)
-    _sd1 = _sd0 + timedelta(days=1)
+    _sd1 = last_ts + timedelta(minutes=1)
     cur.execute("SELECT ts, close FROM l0_raw.minute_bar "
                 "WHERE layer='index' AND symbol=%s AND ts >= %s AND ts < %s",
                 (variety + "8888", _sd0, _sd1))
@@ -557,7 +608,15 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
     if len(common) < 10:
         return {"variety": variety, "status": f"seam_overlap_too_small({len(common)})", "rows": 0}
     resid = (out.loc[common, "close"] - stored.loc[common]).astype("float64")
-    spread = float(resid.max() - resid.min())
+    # CL-20261216-08：残差判定限定在**锚点日日盘（09:00–15:00）**的共同时刻上。
+    # 夜盘（21:00 起）归属下一交易日、主力口径可与日盘不同（夜盘换月），冷层化后
+    # 又是次日窗口才补写 —— 拿夜盘参与本日接缝校验，会把「夜盘换月」误读成
+    # 「本日选错主力」。日盘收盘（15:00）才是当日日末主力与已存日盘口径一致的时点。
+    _cst = resid.index.tz_convert("Asia/Shanghai")
+    _sess_mask = ((_cst.date == seam_day)
+                  & (_cst.time >= SESSION_DAY_START) & (_cst.time < SESSION_DAY_END))
+    resid_sess = resid[_sess_mask] if int(_sess_mask.sum()) >= 10 else resid
+    spread = float(resid_sess.max() - resid_sess.min())
     # CL-20261208-05：区分「真错」与「日末主力≠盘中主力」的阶跃残差
     # ------------------------------------------------------------
     # 2026-12-08 实证（口径内 M/OI/SR/SS 四个品种）：全日残差 spread=9/40/12/25
@@ -571,21 +630,22 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
     # 未来 bar 用的正是日末主力，切换后重算与已存的合约口径一致 ⇒ 该段残差=常数。
     # 反之若拿全日中位数（混合了切换前那段「错合约」），新 bar 会整体偏移一个价差。
     #
-    # 判据从严：尾部窗口必须**整段常数**且点数足够，否则仍判 seam_mismatch 拒写。
+    # 判据从严：尾部窗口必须**整段常数**且点数足够，否则进入拼接回退或 seam_mismatch 拒写。
     # 这条底线没变——变的是「不再是全日一个数，而是允许锚定在日末状态上」，
     # 与 ``_seam_anchor`` 的「日末追平」是同一原则。
     piecewise = False
+    spliced = False
     detail_levels = ""
     if spread > SEAM_EPS:
-        tail = resid.tail(SEAM_TAIL_MINUTES)
+        tail = resid_sess.tail(SEAM_TAIL_MINUTES)
         t_spread = float(tail.max() - tail.min()) if len(tail) else float("inf")
         # 阶跃幅度与位置（仅供干跑排障，帮助人工确认「是主力切换而非选错」）
-        lv = resid.round(6)
+        lv = resid_sess.round(6)
         # CL-20261209-04：尾段可能不止一次阶跃（盘中 OI 反复交叉 → 残差多级
         # 台阶，2026-12-09 M/OI/SS 实测 tail_spread=2/3/5）。整段常数要求过严，
         # 会把「日末主力仍在交替」误判为真错。按 N15 取**最后一段常数游程**
         # （未来 bar 接的就是这个口径），底线不变：游程仍需 >= SEAM_TAIL_MIN_ROWS
-        # 根且 spread <= SEAM_EPS，否则仍 seam_mismatch 拒写。
+        # 根且 spread <= SEAM_EPS，否则进入拼接回退或 seam_mismatch 拒写。
         vals = tail.to_numpy(dtype="float64")
         cut = len(vals) - 1
         while cut > 0 and abs(float(vals[cut - 1]) - float(vals[-1])) <= SEAM_EPS:
@@ -596,16 +656,48 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
                          f"tail_n={len(tail)} tail_spread={t_spread:.6f} "
                          f"suffix_n={len(cal)} suffix_spread={c_spread:.6f}")
         if len(cal) < SEAM_TAIL_MIN_ROWS or c_spread > SEAM_EPS:
-            return {"variety": variety, "status": f"seam_mismatch(spread={spread:.6f})",
-                    "rows": 0, "seam_day": str(seam_day),
-                    "dormant_overridden": dormant_overridden, "seam_detail": detail_levels}
-        delta = float(cal.median())
-        piecewise = True
-        logger.warning(
-            f"[8888] {variety} 接缝残差阶跃（日末主力≠盘中主力），按日末段定标："
-            f"full_spread={spread:.4f} tail_delta={delta:.4f} {detail_levels}")
+            # ---- CL-20261216-08：拼接回退 ----------------------------------
+            # 既非单段常数、也无 ≥10 根常数尾段游程时（12-15 实证 16/38 口径内
+            # 品种：实时链在盘中 OI 反复交叉时逐次重写口径，已存日盘是同一天内
+            # 多段合约基准的混合；还原侧按日末 OI 单一主力重算 ⇒ 多级台阶/漂移）。
+            # 除非日锚点永远等不到「干净尾段」，再叠上冷层导致的锚点回退 = 永久死锁。
+            # 回退规则（三条同时成立才允许，否则仍拒写并 exit 2）：
+            #   ① 锚点日合约层质量门通过（anchor_day_bad is None），不会把「选错
+            #      主力」的价差当偏移写死；
+            #   ② out 覆盖到接缝末端：最后一个共同时刻距 last_ts ≤ 30 分钟
+            #      （否则末端残差来自更早的日子，不能代表接缝处的口径）；
+            #   ③ 残差至少 5 个共同时刻，取其最后 SPLICE_TAIL_MINUTES 分钟的**中位
+            #      数**为 delta（单分钟毛刺不进入偏移）。
+            # 连续性由构造保证：新写入首根 = out(下一分钟) - delta，与 last_ts 处
+            # 残差一致 ⇒ ratio 门只用 idx_delta 差值，常数平移被抵消。
+            _jump = common.max() - last_ts
+            splice_ok = (anchor_day_bad is None and len(resid) >= 5
+                         and _jump <= timedelta(minutes=30))
+            if splice_ok:
+                st = resid.tail(SPLICE_TAIL_MINUTES)
+                delta = float(st.median())
+                spliced = True
+                detail_levels += (f" splice_n={len(st)} "
+                                  f"splice_spread={float(st.max() - st.min()):.6f}")
+                logger.warning(
+                    f"[8888] {variety} 接缝残差非阶跃（尾段不稳），按末 {len(st)} "
+                    f"分钟中位拼接：delta={delta:.4f} {detail_levels}")
+            else:
+                if anchor_day_bad is not None:
+                    detail_levels += f" anchor_day_bad={anchor_day_bad}"
+                detail_levels += f" junction_gap_min={_jump.total_seconds() / 60:.1f}"
+                return {"variety": variety, "status": f"seam_mismatch(spread={spread:.6f})",
+                        "rows": 0, "seam_day": str(seam_day),
+                        "dormant_overridden": dormant_overridden,
+                        "seam_detail": detail_levels}
+        else:
+            delta = float(cal.median())
+            piecewise = True
+            logger.warning(
+                f"[8888] {variety} 接缝残差阶跃（日末主力≠盘中主力），按日末段定标："
+                f"full_spread={spread:.4f} tail_delta={delta:.4f} {detail_levels}")
     else:
-        delta = float(resid.median())
+        delta = float(resid_sess.median())
 
     # ---- 3) 只取新增行（坏日已在 stage 层剔除，不会出现在 out 里）----
     new = out[out.index > last_ts].copy()
@@ -628,7 +720,8 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
                 "delta": round(delta, 4), "seam_day": str(seam_day),
                 "dormant_overridden": dormant_overridden,
                 "dynamic_threshold": dynamic_threshold,
-                "seam_piecewise": piecewise, "seam_detail": detail_levels}
+                "seam_piecewise": piecewise, "seam_splice": spliced,
+                "seam_detail": detail_levels}
 
     rows = []
     for ts, r in new.iterrows():
@@ -651,7 +744,8 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
             cp.write_row(r)
     return {"variety": variety, "status": "written", "rows": len(rows),
             "ffill_dropped": n_filled, "skipped_days": bad_days,
-            "delta": round(delta, 4), "seam_piecewise": piecewise}
+            "delta": round(delta, 4), "seam_piecewise": piecewise,
+            "seam_splice": spliced}
 
 
 def main() -> int:
