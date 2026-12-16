@@ -225,6 +225,16 @@ def extend_smooth_series(session: Session, product: str) -> dict:
                 src_label = "contracts.json"
         except Exception as e:
             logger.warning(f"[smooth] {product} 读 contracts.json 失败: {e}")
+    # CL-20261216-22：last_map 缺失（品种不在 main_contract_map，如 B/CS）时，
+    # 上面的 last_underlying 被置为 "<product>999"，其月码键解析失败会让
+    # _candidate_contracts 直接返回空 → 即使 contract_code_map 有完整代码也空转。
+    # 校正：锚点不可解析时，取已知合约中年月键最大者作为最新主力锚点。
+    if _yymm_key(last_underlying) is None and known_codes:
+        anchor = max(known_codes, key=lambda c: _yymm_key(c) or 0)
+        if _yymm_key(anchor):
+            last_underlying = anchor
+            since_key = _yymm_key(anchor)
+            logger.debug(f"[smooth] {product} 主力锚点回退到合约代码 {anchor}（源={src_label}）")
     candidates = _candidate_contracts(product, known_codes, last_underlying)
     if candidates:
         logger.debug(f"[smooth] {product} 候选源={src_label} known={len(known_codes)} "

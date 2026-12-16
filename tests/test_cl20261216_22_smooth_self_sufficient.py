@@ -44,6 +44,12 @@ def test_sina_symbol_directly_usable():
     assert "SELECT sina_symbol FROM l3_ref.contract_code_map" in fn
 
 
+def test_anchor_fallback_for_missing_mainmap():
+    fn = _fn()
+    assert "_yymm_key(last_underlying) is None and known_codes" in fn
+    assert "max(known_codes, key=lambda c: _yymm_key(c) or 0)" in fn
+
+
 def test_sqlalchemy_text_imported():
     src = _SMOOTH.read_text(encoding="utf-8")
     assert "from sqlalchemy import select, text" in src
