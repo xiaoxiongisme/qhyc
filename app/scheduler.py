@@ -4841,6 +4841,35 @@ def _roll_segment_build_job() -> None:
 # 每天出现少量品种在交易时段边界缺几分钟，传导到 L1 桶。自愈作业每 5 分钟从
 # contract 层「该分钟成交量最大的合约」(主力)派生补齐，L1 由下一轮合成的
 # overlap=1 天窗口自动重算吸收。与采集/合成共享 advisory 锁，避免并发写冲突。
+# CL-20261216-21：锁外预检 —— 与主 SQL 的 w/m/gaps 同口径，只判「此刻是否有
+# 缺口」。绝大多数 5 分钟轮次预检为空直接返回，不拿全局分钟管线锁；即使预检
+# 自身变慢也只拖本作业，不会堵住 minute_and_bars。
+_CONTINUOUS_GAP_DETECT_SQL = text("""
+WITH w AS (
+    SELECT regexp_replace(symbol, '888$', '') AS v
+    FROM l3_ref.v_tradable_scope
+    WHERE symbol LIKE '%888' AND symbol NOT LIKE '%8888'
+), m AS (
+    SELECT date_trunc('minute', ts) AS ts,
+           CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
+                ELSE variety_code END AS v,
+           bool_or(layer = 'contract') AS hc,
+           bool_or(layer = 'continuous') AS h888
+    FROM l0_raw.minute_bar
+    WHERE ts >= now() - interval '1 day' AND ts < now()
+      AND (CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
+                ELSE variety_code END) IN (SELECT v FROM w)
+    GROUP BY 1, 2
+)
+SELECT 1 FROM m WHERE hc AND NOT h888 LIMIT 1
+""")
+
+#: CL-20261216-21：语句硬超时与持锁告警阈值（秒）。正常补数实测 0.46s；
+#: 2026-12-16 21:53 曾因 IO 抖动持锁 214.8s 并堵住分钟管线。
+_GAP_DETECT_TIMEOUT_SEC = 45
+_GAP_BACKFILL_TIMEOUT_SEC = 90
+_GAP_LOCK_WARN_SEC = 20
+
 _CONTINUOUS_GAP_SQL = text("""
 WITH w AS (
     SELECT regexp_replace(symbol, '888$', '') AS v
@@ -4886,7 +4915,7 @@ ON CONFLICT (symbol, ts) DO NOTHING
 
 
 def _continuous_gap_backfill_job() -> None:
-    """主连分钟缺口自愈（CL-20261216-12）。有写入才写 task_run 流水。"""
+    """主连分钟缺口自愈（CL-20261216-12，加固 CL-20261216-21）。"""
     from app.ingest.trading_window import is_collection_window
     from app.ingest.synthesizer import minute_pipeline_lock
     from app.ops.task_registry import sp_enabled, record_start, record_finish
@@ -4897,24 +4926,53 @@ def _continuous_gap_backfill_job() -> None:
         logger.debug("[scheduler] continuous_gap_backfill 被字典禁用，跳过")
         return
     run_id = None
+    held_sec = 0.0
+    t_lock = 0.0
     try:
+        # ① 锁外同口径预检：无缺口直接返回；预检变慢也不占用全局管线锁。
+        with session_scope() as s:
+            s.execute(text(
+                f"SET LOCAL statement_timeout = '{_GAP_DETECT_TIMEOUT_SEC}s'"))
+            if s.execute(_CONTINUOUS_GAP_DETECT_SQL).first() is None:
+                return
+
+        # ② 仅确有缺口才加锁；锁内语句有 statement_timeout 硬兜底，
+        #    超时抛错时 with 会释放锁，绝不留僵尸锁。
+        t_lock = time.monotonic()
         with minute_pipeline_lock():
             with session_scope() as s:
                 s.execute(text("SET LOCAL jit = off"))
+                s.execute(text(
+                    f"SET LOCAL statement_timeout = '{_GAP_BACKFILL_TIMEOUT_SEC}s'"))
                 res = s.execute(_CONTINUOUS_GAP_SQL)
                 n = res.rowcount or 0
+            held_sec = time.monotonic() - t_lock
+
+        # ③ 持锁时长可观测：超阈值告警并随流水留痕（不阻断业务）。
+        if held_sec >= _GAP_LOCK_WARN_SEC:
+            logger.warning(
+                f"[scheduler] continuous_gap_backfill 持分钟管线锁 {held_sec:.1f}s"
+                f"（阈值 {_GAP_LOCK_WARN_SEC}s，rows={n}），请检查慢查询/IO")
         if n <= 0:
             return
         run_id = record_start(
             "continuous_gap_backfill", trigger="auto",
-            payload={"rows": n, "src": "backfill_continuous_from_main"},
+            payload={"rows": n, "src": "backfill_continuous_from_main",
+                     "lock_held_sec": round(held_sec, 2)},
         )
-        record_finish(run_id, "success", payload={"rows": n})
-        logger.info(f"[scheduler] continuous_gap_backfill 补齐 {n} 根主连分钟")
+        record_finish(run_id, "success",
+                      payload={"rows": n, "lock_held_sec": round(held_sec, 2)})
+        logger.info(f"[scheduler] continuous_gap_backfill 补齐 {n} 根主连分钟"
+                    f"（持锁 {held_sec:.1f}s）")
     except Exception as exc:  # noqa: BLE001
+        if t_lock:
+            held_sec = max(held_sec, time.monotonic() - t_lock)
         if run_id is not None:
             try:
-                record_finish(run_id, "failed", payload={"error": str(exc)[:200]})
+                record_finish(run_id, "failed", payload={
+                    "error": str(exc)[:200],
+                    "lock_held_sec": round(held_sec, 2),
+                })
             except Exception:  # noqa: BLE001
                 pass
         logger.exception("[scheduler] continuous_gap_backfill failed")

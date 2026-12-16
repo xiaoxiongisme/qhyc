@@ -13441,6 +13441,47 @@ def _c_auth_fail_closed(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, obs, ("" if not bad else "；".join(bad))
 
 
+def _c_gap_backfill_lock_guard(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261216-21：补数作业不得把无界 CTE 长时间关在分钟管线锁里。
+
+    2026-12-16 21:53 实证：预检/写入合并在锁内执行，持锁 214.8s 并堵住
+    ``minute_and_bars``。这里用源码断言锁死四件事：锁外同口径预检、锁内
+    statement_timeout 硬超时、持锁超阈值告警、流水留痕持锁时长。
+    """
+    root = Path(__file__).resolve().parents[2]
+    p = root / "app" / "scheduler.py"
+    label = "补数作业锁外预检 + 语句超时 + 持锁时长告警"
+    if not p.exists():
+        return False, label, "缺 scheduler.py", "文件缺失"
+    src = p.read_text(encoding="utf-8", errors="ignore")
+    job = src.split("def _continuous_gap_backfill_job", 1)[-1].split("\ndef ", 1)[0]
+    detect = src.split('_CONTINUOUS_GAP_DETECT_SQL = text("""', 1)[-1].split('""")', 1)[0]
+    main = src.split('_CONTINUOUS_GAP_SQL = text("""', 1)[-1].split('""")', 1)[0]
+    bad: list[str] = []
+    if "_CONTINUOUS_GAP_DETECT_SQL).first()" not in job:
+        bad.append("作业无锁外预检")
+    if "with minute_pipeline_lock()" not in job:
+        bad.append("作业不再持有分钟管线锁（口径变更须复核）")
+    elif (job.find("_CONTINUOUS_GAP_DETECT_SQL")
+          > job.find("with minute_pipeline_lock()")):
+        bad.append("预检发生在加锁之后（慢查询仍被关进锁里）")
+    if not all(k in detect for k in (
+            "bool_or(layer = 'contract') AS hc",
+            "bool_or(layer = 'continuous') AS h888",
+            "WHERE hc AND NOT h888")):
+        bad.append("预检与写入缺口口径不一致")
+    if "SELECT v, ts FROM m WHERE hc AND NOT h888" not in main:
+        bad.append("主 SQL gaps 口径变更，预检可能漏判")
+    if "SET LOCAL statement_timeout" not in job:
+        bad.append("锁内语句无 statement_timeout 硬超时")
+    if "_GAP_LOCK_WARN_SEC" not in job or "logger.warning" not in job:
+        bad.append("持锁超阈值无告警")
+    if "lock_held_sec" not in job:
+        bad.append("流水未留痕 lock_held_sec")
+    obs = "锁外预检/锁内超时/持锁告警/流水留痕"
+    return (not bad), label, obs, ("" if not bad else "；".join(bad))
+
+
 def _c_health_ready_ratio(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261206-10：/health ready_ratio 分子分母必须同为配置目标品种集。
 
@@ -14992,6 +15033,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261201-01：安全审查 H1+H2——鉴权必须 fail-closed，前端不得打包共享密钥。
     ("OPS-AUTH-FAIL-CLOSED", "鉴权 fail-closed + 会话 Cookie 双通道 + 前端不打包 key",
      "block", _c_auth_fail_closed),
+    # CL-20261216-21：补数作业锁外预检 + 语句超时 + 持锁告警（防慢查询堵分钟管线）。
+    ("OPS-GAP-BACKFILL-LOCK-GUARD", "补数作业锁外预检 + 语句超时 + 持锁告警",
+     "block", _c_gap_backfill_lock_guard),
     # CL-20261206-10：/health 就绪率分子分母同集，恢复 [0,1] 语义与门控能力。
     ("OPS-HEALTH-READY-RATIO", "/health ready_ratio 分子分母同为目标品种集（[0,1]）",
      "block", _c_health_ready_ratio),
