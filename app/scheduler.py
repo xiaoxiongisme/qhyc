@@ -4909,12 +4909,12 @@ def _continuous_gap_backfill_job() -> None:
             "continuous_gap_backfill", trigger="auto",
             payload={"rows": n, "src": "backfill_continuous_from_main"},
         )
-        record_finish(run_id, "success", {"rows": n})
+        record_finish(run_id, "success", payload={"rows": n})
         logger.info(f"[scheduler] continuous_gap_backfill 补齐 {n} 根主连分钟")
     except Exception as exc:  # noqa: BLE001
         if run_id is not None:
             try:
-                record_finish(run_id, "failed", {"error": str(exc)[:200]})
+                record_finish(run_id, "failed", payload={"error": str(exc)[:200]})
             except Exception:  # noqa: BLE001
                 pass
         logger.exception("[scheduler] continuous_gap_backfill failed")
