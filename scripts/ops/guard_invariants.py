@@ -9245,6 +9245,44 @@ def _c_v5x_hourlybrief_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "" if not bad else "；".join(bad) + " → 见 CL-20261111-01")
 
 
+# ---------------------------------------------------------------- 因子表统计健康 (CL-20261216-15)
+def _c_factor_stats_healthy(c: Ctx) -> tuple[bool, str, str, str]:
+    """因子表 UPSERT 高频写，统计陈旧会让 autovacuum 阈值失效。
+
+    2026-12-16 实证：l2_adj.factor_value 真实 282 万行，但
+    pg_stat_user_tables.n_live_tup 漂到 3421、n_dead_tup 累到 12 万，
+    autovacuum 按 50+0.2*3421 算阈值永远触不到，从未 VACUUM/ANALYZE。
+    VACUUM ANALYZE 后 n_live 恢复 282 万、死元组归零、表仅读写 1 页（无真实臈胀）——
+    根因是统计失真而非物理臈胀。此守卫监控死元组占比与
+    统计时间，避免再次静默退化（warn 级：潜在风险非当前故障）。
+    """
+    label = '因子表统计健康（死元组占比与分析新鲜度）'
+    bad: list[str] = []
+    obs: list[str] = []
+    try:
+        row = c.rows(
+            "SELECT n_live_tup, n_dead_tup, last_analyze, last_autoanalyze "
+            "FROM pg_stat_user_tables "
+            "WHERE schemaname='l2_adj' AND relname='factor_value'")
+        if not row:
+            return False, label, "统计缺失", "找不到 l2_adj.factor_value 统计行"
+        live, dead, la, loaa = row[0]
+        live, dead = int(live or 0), int(dead or 0)
+        tot = live + dead
+        ratio = dead / tot if tot else 0.0
+        obs.append(f"死元组 {dead}/{tot}={ratio:.1%}")
+        if ratio > 0.2 and dead > 50000:
+            bad.append(f"死元组占比 {ratio:.1%} 超过 20%（{dead} 行），需 VACUUM ANALYZE")
+        last = max((x for x in (la, loaa) if x is not None), default=None)
+        obs.append(f"last_analyze={last}")
+        if last is None:
+            bad.append("从未 ANALYZE，统计行数会漂移导致 autovacuum 阈值失效")
+        elif (c.scalar("SELECT now()") - last).days > 7:
+            bad.append(f"统计超过 7 天未刷新（{last}）")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"检查失败 {type(exc).__name__}: {str(exc)[:120]}")
+    return not bad, label, " / ".join(obs), "；".join(bad)
+
 # ---------------------------------------------------------------- 守卫盲区闭合 (CL-20261111-09)
 def _c_l2_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     """L2 后复权层对口径内 38 主连必须保持新鲜（CL-20261111-09）。
@@ -10263,12 +10301,17 @@ def _c_main_contract_follow(c: Ctx) -> tuple[bool, str, str, str]:
         obs.append(f"{d} 可判定 {len(recomputed)} 品种")
         if len(recomputed) < 30:
             bad.append(f"可判定品种仅 {len(recomputed)}（分钟数据未到齐或窗口口径被改）")
-        # 无 888 主连分钟数据的品种走 underlying 兜底；少量属正常（2026-11-12 实测
-        # PG/PR/PS 三个），大面积出现说明采集链断了，不能靠兜底蒙混过关。
-        n_fb = sum(1 for it in recomputed if it["method"] == "fallback_underlying")
-        obs.append(f"兜底 {n_fb} 品种")
-        if n_fb > 5:
-            bad.append(f"兜底品种 {n_fb} 个（>5）：888 主连分钟数据大面积缺失")
+        # 无 888 主连分钟数据的品种走 underlying 兜底。CL-20261216-14：
+        # 旧判据 n_fb>5 是 11-12 按当时实测 3 个品种定的硬编码阈值，2026-09-13
+        # 配置已剔除 15 个小流动性品种（含 CJ/EC/LU/PG/PR/PS），它们本就不采
+        # 888 主连；EC 于 12-15 新进 map 使兜底 5→6 触发误报。改为口径判据：
+        # 兜底品种必须全部是「未纳采」品种（不在 cloud.yaml main_contracts）；
+        # 任何配置内品种走兜底，才是真的 888 主连分钟采集链断了。
+        fb = [it for it in recomputed if it["method"] == "fallback_underlying"]
+        cfg_fb = sorted({it["variety_code"] for it in fb} & c.cfg_products)
+        obs.append(f"兜底 {len(fb)} 品种(其中应采集 {len(cfg_fb)})")
+        if cfg_fb:
+            bad.append(f"应采集品种走兜底 {len(cfg_fb)} 个: {','.join(cfg_fb[:8])}：888 主连分钟采集链断")
         bad_fb = [it["variety_code"] for it in recomputed
                   if it["method"] == "fallback_underlying"
                   and it["inferred_symbol"] != it["mapped_symbol"]]
@@ -14473,6 +14516,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 而 L0/L1 全绿。锁「口径内主连 BA 与 L1 同交易日（缺口 0）」。
     ("DATA-L2-FRESH", "口径内 38 主连 BA 与 L1 同交易日（缺口 0）",
      "block", _c_l2_fresh),
+    # CL-20261216-15：因子表 UPSERT 写入会让统计失真，
+    # autovacuum 阈值骨失会静默退化（实测 12 万死元组、统计行数漂到 3421）。
+    ("DATA-FACTOR-STATS-HEALTHY", "因子表统计健康", "warn",
+     _c_factor_stats_healthy),
     # CL-20261125-04：L1 合成真增量水位。两条都是「此刻可判」，不靠时间衰减：
     # WIRED 防「水位表建了没人读/只在单侧接线」，SAFE 防「水位前移导致静默漏桶」
     # （后者是水位方案最致命的失效模式，一旦发生，中间桶再也不重算）。
