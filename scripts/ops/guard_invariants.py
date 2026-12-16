@@ -13378,6 +13378,27 @@ def _c_res_ab_gates_enforced(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))
 
 
+def _frontend_bundles_api_key(src: str) -> bool:
+    """CL-20261216-18：仅在非注释代码中识别 VITE_API_KEY 的真实读取。
+
+    误报背景：api.jsx 顶部整改说明注释含 ``VITE_API_KEY``，旧守卫的朴素
+    子串匹配把「说明注释」当成「打包密钥」，使 block 守卫常驻 FAIL。
+    这里先剥离 ``//`` 行注释与 ``/* */`` 块注释，再匹配构建期注入入口：
+      import.meta.env.VITE_API_KEY / import.meta.env["VITE_API_KEY"]
+      process.env.VITE_API_KEY    / process.env["VITE_API_KEY"]
+    纯文案字符串不算打包；Dockerfile 的 ARG/ENV 注入仍由调用方原样拦截。
+    """
+    import re
+
+    text = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    text = re.sub(r"//[^\n]*", "", text)
+    return bool(re.search(
+        r"(?:import\.meta\.env|process\.env)\s*"
+        r"(?:\.\s*VITE_API_KEY|\[\s*['\"]VITE_API_KEY['\"]\s*\])",
+        text,
+    ))
+
+
 def _c_auth_fail_closed(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261201-01：鉴权必须 fail-closed（未配 key 拒绝，而非放行）。
 
@@ -13403,13 +13424,13 @@ def _c_auth_fail_closed(c: Ctx) -> tuple[bool, str, str, str]:
     if "verify_session_token" not in src:
         bad.append("会话校验函数缺失")
     # 3) 前端不再打包 VITE_API_KEY（杜绝密钥进 bundle）。
-    #    注意：web/ 只在镜像构建阶段存在，容器内是 ro bind mount（仅 app/scripts/
-    #    tests），生产容器读不到 web/src。故仅在文件存在时校验；不存在则跳过
-    #    （前端不打包 key 的正确性由 Dockerfile 断言兜底）。
+    #    CL-20261216-18：只认非注释代码里的真实构建期读取，避免整改说明注释
+    #    触发误报。web/ 只在镜像构建阶段存在，容器内是 ro bind mount；
+    #    文件不存在时跳过，正确性由 Dockerfile 断言兜底。
     web_api = root / "web" / "src" / "api.jsx"
     if web_api.exists():
         wajs = web_api.read_text(encoding="utf-8", errors="ignore")
-        if "VITE_API_KEY" in wajs or "import.meta.env.VITE_API_KEY" in wajs:
+        if _frontend_bundles_api_key(wajs):
             bad.append("前端 api.jsx 仍打包 VITE_API_KEY（密钥会泄露进 bundle）")
     dockerfile = root / "Dockerfile"
     if dockerfile.exists():
