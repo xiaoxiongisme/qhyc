@@ -565,16 +565,14 @@ def _c_l0_index_hist_coverage(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_index_8888_lag(c: Ctx) -> tuple[bool, str, str, str]:
-    """口径内每个 8888 指数连不得落后其合约层超过 2 个交易日（CL-20261121-03）。
+    """口径内每个 8888 指数连不得落后其合约层超过 1 天（CL-20261216-11）。
 
-    ``DATA-L0-INDEX-COVERAGE`` 要 5/38 缺席（覆盖率 < 90%）才报警，实测从首个
-    品种停写到告警隔了 3 天；``DATA-INDEX-8888-SEAM`` 的缺口 ≤2 日阈值又太宽。
-    本断言在**单品种停写当日**即可发现：对每个口径内 8888，比较 index 层最后
-    一根与该品种合约层最后一根，落后 > 2 个交易日即 FAIL。
-
-    这类落后正是换月日 seam_mismatch → 拒写 → dormant 自锁的早期形态，提前预警
-    可在污染换月 ratio 门之前介入。查询严格窗口化（30 天）+ 限定口径内符号，
-    禁止对 l0_raw.minute_bar 全表 GROUP BY。
+    原阈值（CL-20261121-03）是 >2 交易日，实测太宽：冷层化后 8888 只在日盘
+    窗口写，一旦接缝拒写/自锁，要落后满 2 天才红，期间换月 ratio 门已被污染。
+    收紧到 >1 天（24h）：正常链路下白天最长落后 ~3.5h（12:00-13:00 冷层窗口
+    不含午盘 13:00-15:00 段，下一窗口 16:00 补齐），隔夜由 02:45-08:50 窗口
+    追平；24h 阈值留足余量，又能在停写次日日盘内报警。查询仍严格窗口化
+    （30 天）+ 限定口径内符号，禁止对 l0_raw.minute_bar 全表 GROUP BY。
     """
     rows = c.rows("""
         WITH sc AS (
@@ -597,18 +595,19 @@ def _c_index_8888_lag(c: Ctx) -> tuple[bool, str, str, str]:
           GROUP BY 1
         )
         SELECT sc.idx_sym, i.last_idx, k.last_ctr,
-               round(date_part('day', k.last_ctr - i.last_idx)::numeric, 2) AS lag_days
+               round((extract(epoch from (k.last_ctr - i.last_idx)) / 3600.0)::numeric, 2)
+                   AS lag_hours
         FROM sc
         LEFT JOIN idx i ON i.idx_sym2 = sc.idx_sym
         LEFT JOIN ctr k ON k.v2 = sc.v
         WHERE i.last_idx IS NOT NULL AND k.last_ctr IS NOT NULL
-          AND k.last_ctr - i.last_idx > interval '2 days'
-        ORDER BY lag_days DESC
+          AND k.last_ctr - i.last_idx > interval '1 day'
+        ORDER BY lag_hours DESC
     """)
     bad = list(rows or [])
-    obs = (f"口径内 8888 落后合约层 >2 日的 {len(bad)} 个"
-           + (f"：{', '.join(f'{r[0]}({float(r[3]):.1f}d)' for r in bad[:12])}" if bad else ""))
-    return not bad, "口径内 8888 指数连滞后合约层 ≤ 2 交易日", obs, (
+    obs = (f"口径内 8888 落后合约层 >1 天(24h) 的 {len(bad)} 个"
+           + (f"：{', '.join(f'{r[0]}({float(r[3]):.1f}h)' for r in bad[:12])}" if bad else ""))
+    return not bad, "口径内 8888 指数连滞后合约层 ≤ 1 天（24h）", obs, (
         "" if not bad else f"8888 停写早期信号：{obs}；"
                            "换月日 seam_mismatch 拒写后自锁，须在污染 ratio 门前介入")
 
@@ -7480,6 +7479,116 @@ def _c_roll_min5_no_fake_jump(c: Ctx) -> tuple[bool, str, str, str]:
         "CL-20261108-06，需重算该品种 roll_segment 并重建 ba")
 
 
+def _c_roll_segment_pending(c: Ctx) -> tuple[bool, str, str, str]:
+    """换月事件必须落段，且 roll_segment_build 周期作业在位（CL-20261216-11）。
+
+    背景（CL-20261216-09 / P0-2）：``sp_build_l2_roll_segment`` 此前无周期作业
+    调用，roll_segment 全表停在 2026-11-04，11-05~12-16 已检出 26 次换月事件
+    全部不落段。修复后由 scheduler 的 roll_segment_build（每 5 分钟）用**同一双门**
+    预检：15m 锚点 ``|cc| > amp + 1e-6 AND coalesce(idx_delta, 1e9) < 0.40*|cc|``，
+    桶 > 该符号 min15 末段 seg_start 即命中。
+
+    本断言用与调度器同式的 SQL（90 天物化窗 + jit=off，实测 ~0.8s）直接看数据：
+      * 存在双门检出、但超过 2 小时仍未落段的候选 → FAIL（覆盖「作业停摆/被禁」）；
+      * 同时校验 ops.scheduled_task 中 roll_segment_build enabled 且 executor=
+        apscheduler，且 app/scheduler.py 真注册了该作业并调用存储过程 → 防「字典
+        被关」或「代码回退删掉注册」。2 小时宽限 = 12 个调度周期，避免刚换月
+        那几分钟误报。
+    """
+    label = "换月事件全部落段且 roll_segment_build 作业在位（待落候选=0）"
+    if not c.whitelist:
+        return False, label, "白名单为空", "l3_ref.tradable_variety 无有效品种"
+    syms = sorted({w if w.endswith("888") else w + "888" for w in c.whitelist})
+    try:
+        meta = c.rows(
+            "SELECT enabled, executor FROM ops.scheduled_task "
+            "WHERE task_id = 'roll_segment_build'")
+    except Exception as exc:                              # noqa: BLE001
+        return False, label, f"{type(exc).__name__}: {str(exc).splitlines()[0][:90]}", (
+            "查 ops.scheduled_task 失败 → 无法判定")
+    dict_ok = bool(meta and meta[0][0] and meta[0][1] == "apscheduler")
+    try:
+        src = (Path(__file__).resolve().parents[2] / "app" / "scheduler.py").read_text(
+            encoding="utf-8", errors="ignore")
+    except Exception:                                     # noqa: BLE001
+        src = ""
+    src_ok = ('id="roll_segment_build"' in src
+              and "sp_build_l2_roll_segment" in src
+              and "_roll_segment_build_job" in src)
+    sql = """
+        WITH w AS (
+            SELECT unnest(CAST(:syms AS text[])) AS sym
+        ), wm AS (
+            SELECT w.sym,
+                   coalesce((SELECT max(r.seg_start) FROM l2_adj.roll_segment r
+                              WHERE r.symbol = w.sym AND r.freq = 'min15'),
+                            '-infinity'::timestamptz) AS last_start
+            FROM w
+        ), recent AS MATERIALIZED (
+            SELECT m.symbol, m.bucket, m.high, m.low, m.close
+            FROM l1_mkt.bar_15m m
+            WHERE m.bucket >= now() - interval '90 days'
+              AND (m.symbol IN (SELECT sym FROM w)
+                   OR m.symbol IN (SELECT replace(sym, '888', '8888') FROM w))
+        ), cont AS (
+            SELECT symbol, bucket,
+                   (close - lag(close) OVER (
+                        PARTITION BY symbol ORDER BY bucket)) AS cc,
+                   ((high - low)
+                    + coalesce(lag(high - low) OVER (
+                        PARTITION BY symbol ORDER BY bucket), 0)) AS amp
+            FROM recent
+            WHERE symbol ~ '^[A-Za-z]+888$'
+        ), idx AS (
+            SELECT symbol, bucket,
+                   abs(close - lag(close) OVER (
+                        PARTITION BY symbol ORDER BY bucket)) AS idx_delta
+            FROM recent
+            WHERE symbol ~ '^[A-Za-z]+8888$'
+        ), hits AS (
+            SELECT c.symbol, c.bucket
+            FROM cont c
+            JOIN idx i ON i.symbol = replace(c.symbol, '888', '8888')
+                      AND i.bucket = c.bucket
+            JOIN wm ON wm.sym = c.symbol
+            WHERE c.bucket > wm.last_start
+              AND c.cc IS NOT NULL
+              AND abs(c.cc) > c.amp + 1e-6
+              AND coalesce(i.idx_delta, 1e9) < 0.40 * abs(c.cc)
+        )
+        SELECT symbol,
+               count(*) AS n,
+               max(bucket) AS latest_bucket,
+               bool_or(bucket < now() - interval '2 hours') AS stale
+        FROM hits
+        GROUP BY symbol
+        ORDER BY latest_bucket DESC
+    """
+    try:
+        c.session.execute(text("SET LOCAL jit = off"))
+        c.session.execute(text("SET LOCAL max_parallel_workers_per_gather = 0"))
+        rows = c.rows(sql, syms=syms)
+    except Exception as exc:                              # noqa: BLE001
+        return False, label, f"{type(exc).__name__}: {str(exc).splitlines()[0][:90]}", (
+            "预检查询失败 → 无法判定（不要当成通过）")
+    stale = [r for r in rows if r[3]]
+    fresh = [r for r in rows if not r[3]]
+    ok = dict_ok and src_ok and not stale
+    detail = (f"待落候选品种 stale={len(stale)} fresh={len(fresh)}，"
+              f"字典在位={dict_ok} 代码注册={src_ok}")
+    if stale:
+        detail += "；超2h未落：" + ",".join(str(r[0]) for r in stale[:8])
+    reason = ""
+    if not dict_ok:
+        reason = "ops.scheduled_task 的 roll_segment_build 缺失/禁用/非 apscheduler → 恢复字典型行"
+    elif not src_ok:
+        reason = "app/scheduler.py 缺 roll_segment_build 注册或存储过程调用 → 代码回退"
+    elif stale:
+        reason = ("双门已检出换月事件但 2h 未落段 → 跑 scripts/ops/rebuild_roll_all_freqs.py "
+                  "或排查 roll_segment_build 作业失败日志")
+    return ok, label, detail, reason
+
+
 def _c_roll_freq_parity(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261108-05：四个频率的换月段必须由**同一组事件**派生。
 
@@ -14267,10 +14376,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 洞不会自愈，必须逐交易日盯住最近 6 个已收盘日。
     ("DATA-L0-INDEX-HIST-COVERAGE", "近 6 个已收盘交易日指数层无历史洞",
      "block", _c_l0_index_hist_coverage),
-    # CL-20261121-03：上面两条要 5/38 缺席才报警（实测晚 3 天）。本条盯单品种
-    # index 落后 contract > 2 交易日，在换月日停写当日即预警，配合合成脚本的
+    # CL-20261121-03 设定、CL-20261216-11 收紧：上面两条要 5/38 缺席才报警（实测
+    # 晚 3 天）。本条盯单品种 index 落后 contract，原阈值 >2 交易日太宽（冷层化后
+    # 8888 只在日盘窗口写，停写次日日盘仍不红），收紧到 >1 天(24h)；配合合成脚本的
     # 动态锚点判据 + 口径内 dormant 例外形成「自愈 + 早报」双保险。
-    ("DATA-INDEX-8888-LAG", "口径内 8888 指数连滞后合约层 ≤ 2 交易日",
+    ("DATA-INDEX-8888-LAG", "口径内 8888 指数连滞后合约层 ≤ 1 天（24h）",
      "warn", _c_index_8888_lag),
     # CL-20261110-02：跨周期对拍只查 L1，而 V5X 读 BA；非网格在途桶与
     # BA 孤儿桶两层都没人看。必须同时断言标签合法性与 BA ⊆ L1。
@@ -14543,6 +14653,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_l1_session_grid),
     ("ROLL-FREQ-PARITY", "四频换月段同源（Σroll_delta 跨频相等 + 段数单调）",
      "block", _c_roll_freq_parity),
+    # CL-20261216-11：P0-2 的回归守卫。修复前 roll_segment 全表停在 11-04 也无人
+    # 报警；本条用与调度器同式的双门预检看「现在还有没有检出但没落段的新换月
+    # 事件」，并校验字典+代码双侧在位，堵住作业停摆/被禁/注册被删的静默失效。
+    ("ROLL-SEG-PENDING", "换月事件全部落段且 roll_segment_build 作业在位",
+     "block", _c_roll_segment_pending),
     # CL-20261109-12：增量重建只补新桶，l1 历史被修订后 ba 会静默保留错的 close
     # （adj_offset 却仍正确）。2026-11-09 252/252 对拍才发现 37/38 品种在
     # 2026-10-21~10-28 违约、60m 最大 215 点。这条断言把"静默错位"变成红灯。
