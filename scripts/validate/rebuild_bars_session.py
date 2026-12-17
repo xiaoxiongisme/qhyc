@@ -159,6 +159,14 @@ def _build_sql(step: int, sym_filter: str,
     """
     bounds = DAY_BOUNDS[step]
     # 日盘：rel_end = (ts_n+1min - day_start) 的分钟数；取 >= rel_end 的最小边界
+    # CL-20261217-01：与 synthesizer._session_insert_sql 同步。60m/30m 上午末桶
+    # 是 11:15(135)，无 11:30(150) 边界，上午尾段 rel_end 136..150 会被下一个
+    # 边界吞到下午、打上 14:15/13:45 未来标签。rel_end in (135,150] 钳回 135。
+    am_last = max((b for b in bounds if b <= 150), default=0)
+    am_clamp = ""
+    if am_last < 150:
+        am_clamp = (" WHEN rel_end > %d AND rel_end <= 150 THEN %d"
+                    % (am_last, am_last))
     day_when = []
     prev = -1
     for b in bounds:
@@ -167,7 +175,7 @@ def _build_sql(step: int, sym_filter: str,
         else:
             day_when.append(f"WHEN rel_end <= {b} THEN {b}")
         prev = b
-    day_case = "CASE " + " ".join(day_when) + f" ELSE {bounds[-1]} END"
+    day_case = "CASE" + am_clamp + " " + " ".join(day_when) + f" ELSE {bounds[-1]} END"
 
     return f"""
 WITH m AS (

@@ -165,8 +165,21 @@ def _session_insert_sql(step: int, where: str, tail: str, t: str = "",
     而恒不成立（实测 ``max(seg_start)`` 卡死 2026-10-30）。
     """
     bounds = _SESSION_DAY_BOUNDS[step]
+    # CL-20261217-01：60m/30m 上午末桶是 11:15(rel_end=135)，网格里没有
+    # 11:30(150) 边界。上午尾段 11:15~11:30 的 rel_end 落在 136..150，会被
+    # 下一个边界（60m=315 / 30m=285）吞掉 → 打上 14:15 / 13:45 的未来标签。
+    # 实测 2026-12-17 11:53 主连分钟只到 11:30，却有 38 品种 14:15 桶（OHLCV
+    # 来自上午尾段），把 DATA-L0-LAYERS-FRESH 的 base 拽到未来并产生错位数据。
+    # 15m/5m 网格含 150 边界，尾段天然归入 11:30，无需此补丁。
+    # 修法：rel_end 在 (135,150] 时钳回上午末桶 135；午休 (150,下午首边界)
+    # 本无分钟数据，不动。网格 labels 不变，历史一致性与 check_bar_grid 不受影响。
+    am_last = max((b for b in bounds if b <= 150), default=0)
+    am_clamp = ""
+    if am_last < 150:
+        am_clamp = (" WHEN rel_end > %d AND rel_end <= 150 THEN %d"
+                    % (am_last, am_last))
     day_when = " ".join(f"WHEN rel_end <= {b} THEN {b}" for b in bounds)
-    day_case = f"CASE {day_when} ELSE {bounds[-1]} END"
+    day_case = f"CASE {am_clamp} {day_when} ELSE {bounds[-1]} END"
     return (
         "WITH m AS (\n"
         "    SELECT symbol, ts, open, high, low, close, volume, amount, open_interest, src\n"

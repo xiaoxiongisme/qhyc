@@ -13503,6 +13503,59 @@ def _c_data_smooth_ext_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, obs, ("" if not bad else "；".join(bad))
 
 
+def _c_l1_no_future_bucket(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261217-01：L1/BA 不得有「无分钟数据支撑」的未来时间戳桶。
+
+    60m/30m 网格没有 11:30 边界，上午尾段 11:15~11:30 曾被 day_case 吞到
+    下午首边界，打上 14:15/13:45 的未来标签（实测 2026-12-17 38 品种）。
+    这类桶 OHLCV 来自上午尾段、标签却在下午，会把 DATA-L0-LAYERS-FRESH 的
+    base 拽到未来，也是错数据。
+
+    判据必须区分「合法在途半截桶」（下午分钟正在推进、bucket 是终点标签，
+    允许 bucket 略晚于 now）与「无源未来桶」（分钟数据还停在上午，桶却标下午）：
+    对每个 bucket > now 的桶，取其品种在 L0 continuous 分钟的最新 ts，
+    若 bucket - max(ts) > 90 分钟则认为无源（60m 桶允许在途领先最多 60min，
+    留 30min 余量）。窗口化查询，不扫全表。
+    """
+    label = "L1/BA 无无源未来时间戳桶"
+    # 每个品种 L0 分钟最新 ts（只看近 2 天，窗口化）
+    mx = {}
+    try:
+        for sym, t in c.rows(
+            "SELECT symbol, max(ts) FROM l0_raw.minute_bar "
+            "WHERE layer='continuous' AND ts >= now() - interval '2 days' "
+            "GROUP BY symbol"
+        ):
+            mx[sym] = t
+    except Exception as exc:  # noqa: BLE001
+        return False, label, f"L0 分钟查询失败 {type(exc).__name__}", "无法判定，不当成通过"
+
+    bad = []
+    obs = []
+    for tbl, sch in (("bar_60m", "l1_mkt"), ("bar_30m", "l1_mkt"),
+                     ("bar_60m_ba", "l2_adj"), ("bar_30m_ba", "l2_adj")):
+        try:
+            rows = c.rows(
+                f"SELECT symbol, bucket FROM {sch}.{tbl} "
+                "WHERE bucket > now() AND bucket >= now() - interval '1 day'"
+            )
+        except Exception as exc:  # noqa: BLE001
+            bad.append(f"{sch}.{tbl} 查询失败 {type(exc).__name__}")
+            continue
+        n_future = len(rows)
+        n_nosource = 0
+        for sym, bucket in rows:
+            m = mx.get(sym)
+            if m is not None and (bucket - m).total_seconds() > 90 * 60:
+                n_nosource += 1
+        obs.append(f"{sch}.{tbl}: future={n_future} nosource={n_nosource}")
+        if n_nosource:
+            bad.append(f"{sch}.{tbl} 有 {n_nosource} 根无源未来桶")
+    detail = ("；".join(bad) + " → 检查 synthesizer/rebuild_bars_session 的 day_case "
+              "上午尾段夹缝(CL-20261217-01) 是否回退") if bad else ""
+    return (not bad), label, "; ".join(obs), detail
+
+
 def _c_gap_backfill_lock_guard(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261216-21：补数作业不得把无界 CTE 长时间关在分钟管线锁里。
 
@@ -15101,6 +15154,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261216-21：补数作业锁外预检 + 语句超时 + 持锁告警（防慢查询堵分钟管线）。
     ("OPS-GAP-BACKFILL-LOCK-GUARD", "补数作业锁外预检 + 语句超时 + 持锁告警",
      "block", _c_gap_backfill_lock_guard),
+    # CL-20261217-01：L1/BA 不得有上午尾段错打成下午标签的无源未来桶。
+    ("DATA-L1-NO-FUTURE-BUCKET", "L1/BA 无无源未来时间戳桶",
+     "block", _c_l1_no_future_bucket),
     # CL-20261206-10：/health 就绪率分子分母同集，恢复 [0,1] 语义与门控能力。
     ("OPS-HEALTH-READY-RATIO", "/health ready_ratio 分子分母同为目标品种集（[0,1]）",
      "block", _c_health_ready_ratio),
