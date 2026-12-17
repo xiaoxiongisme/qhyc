@@ -4889,16 +4889,21 @@ WITH w AS (
 ), gaps AS (
     SELECT v, ts FROM m WHERE hc AND NOT h888
 ), ranked AS (
-    SELECT c.variety_code AS v, date_trunc('minute', c.ts) AS ts,
+    -- CL-20261217-02：c 侧必须限定与 m 相同的时间窗，否则 contract 层全历史
+    -- （数千万行）参与 JOIN + row_number，实测 120s 超时、每 5 分钟一轮全 failed
+    -- 并持分钟管线锁 90s 堵住 minute_and_bars。ts 本就整分钟对齐，g.ts=c.ts
+    -- 可直接等值走 ts 索引，无需 date_trunc(c.ts)（那会阻止索引下推）。
+    SELECT c.variety_code AS v, c.ts AS ts,
            c.open, c.high, c.low, c.close, c.volume, c.open_interest,
            row_number() OVER (
-               PARTITION BY c.variety_code, date_trunc('minute', c.ts)
+               PARTITION BY c.variety_code, c.ts
                ORDER BY c.volume DESC NULLS LAST,
                         c.open_interest DESC NULLS LAST, c.symbol
            ) AS rn
     FROM l0_raw.minute_bar c
-    JOIN gaps g ON g.v = c.variety_code AND g.ts = date_trunc('minute', c.ts)
+    JOIN gaps g ON g.v = c.variety_code AND g.ts = c.ts
     WHERE c.layer = 'contract'
+      AND c.ts >= now() - interval '1 day' AND c.ts < now()
 )
 INSERT INTO l0_raw.minute_bar
     (symbol, ts, open, high, low, close, volume, amount, open_interest,

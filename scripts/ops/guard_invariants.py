@@ -13560,8 +13560,10 @@ def _c_gap_backfill_lock_guard(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261216-21：补数作业不得把无界 CTE 长时间关在分钟管线锁里。
 
     2026-12-16 21:53 实证：预检/写入合并在锁内执行，持锁 214.8s 并堵住
-    ``minute_and_bars``。这里用源码断言锁死四件事：锁外同口径预检、锁内
+    ``minute_and_bars``。这里用源码断言锁死：锁外同口径预检、锁内
     statement_timeout 硬超时、持锁超阈值告警、流水留痕持锁时长。
+    CL-20261217-02 补：ranked 的 c 侧时间窗 + g.ts=c.ts 直接等值（否则
+    contract 全历史 JOIN 慢查询 120s 超时，每 5 分钟一轮全 failed）。
     """
     root = Path(__file__).resolve().parents[2]
     p = root / "app" / "scheduler.py"
@@ -13587,6 +13589,12 @@ def _c_gap_backfill_lock_guard(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("预检与写入缺口口径不一致")
     if "SELECT v, ts FROM m WHERE hc AND NOT h888" not in main:
         bad.append("主 SQL gaps 口径变更，预检可能漏判")
+    # CL-20261217-02：ranked 的 c 侧必须有与 m 相同的时间窗、JOIN 用直接等值，
+    # 否则 contract 全历史参与 JOIN+row_number，实测 120s 超时、每轮 failed 并堵管线。
+    if "c.ts >= now() - interval '1 day'" not in main:
+        bad.append("主 SQL ranked 的 c 侧无时间窗（会全历史 JOIN 慢查询超时）")
+    if "g.ts = c.ts" not in main:
+        bad.append("主 SQL JOIN 未用 g.ts=c.ts 直接等值（date_trunc 阻止索引下推）")
     if "SET LOCAL statement_timeout" not in job:
         bad.append("锁内语句无 statement_timeout 硬超时")
     if "_GAP_LOCK_WARN_SEC" not in job or "logger.warning" not in job:
