@@ -415,6 +415,22 @@ def _c_l0_layers_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         return prev
 
     base_day = _trade_day(base) if days else None
+    # CL-20261217-03：index 层按设计只在冷层窗口
+    # （02:45-08:50 / 12:00-13:00 / 16:00-20:00）更新，白盘盘中停在昨夜 02:30，
+    # 不能要求它与 L1 主连当日同步。用「最近一个已收盘交易日」作 index 的基准：
+    # 白盘且基准就是今天时取上一交易日，其余取最新交易日。真断供（历史曾停 6 天）
+    # 仍会因 own_day < 该基准被抓到；白盘 02:30（归前一自然日）落在基准上则放行。
+    now_sh = c.scalar("SELECT now() AT TIME ZONE 'Asia/Shanghai'")
+    today = now_sh.date() if now_sh is not None and hasattr(now_sh, "date") else date.today()
+    intraday = hasattr(now_sh, "hour") and (now_sh.hour, now_sh.minute) < (15, 30)
+    if days:
+        if base_day == today and intraday and len(days) > 1:
+            idx_target = days[1]
+        else:
+            idx_target = days[0]
+    else:
+        idx_target = None
+
     bad, seen = [], []
     for layer in ("continuous", "contract", "index"):
         mx = c.scalar(
@@ -436,11 +452,27 @@ def _c_l0_layers_fresh(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append(f"{layer} 最新 {mx} 早于交易日窗口")
             seen.append(f"{layer}=out-of-window")
             continue
+        if layer == "index":
+            # 冷层口径：只要 index 更新到「最近已收盘交易日」即算新鲜；
+            # 白盘停在前一交易日夜盘（02:30 归前一日）属正常，不再按 L1 当日卡 gap。
+            if idx_target is None:
+                idx_ok = True  # 交易日真源不可用时不因 index 误报
+            else:
+                # days 为交易日降序（最新在前）：own 越新 index 越小。
+                # own_day 不在 days（早于 120 日窗口）视为极旧 → 判 STALE。
+                idx_idx = days.index(own_day) if own_day in days else 10**9
+                tgt_idx = days.index(idx_target) if idx_target in days else -1
+                idx_ok = tgt_idx >= 0 and idx_idx <= tgt_idx
+            seen.append(f"index=own{own_day}/target{idx_target}("
+                        f"{'ok' if idx_ok else 'STALE'})")
+            if not idx_ok:
+                bad.append(f"index 停在 {own_day}，未到最近已收盘交易日 {idx_target}（最新 {mx}）")
+            continue
         gap = sum(1 for x in days if own_day < x <= base_day)
         seen.append(f"{layer}=gap{gap}d")
         if gap > 0:
             bad.append(f"{layer} 缺 {gap} 个交易日（最新 {mx} vs 基准 {base}）")
-    return not bad, "各 layer 与 L1 主连同一交易日（交易日缺口 0）", "; ".join(seen), (
+    return not bad, "continuous/contract 与 L1 同交易日；index 更新到最近已收盘交易日", "; ".join(seen), (
         "断层：" + "; ".join(bad) if bad else "")
 
 
