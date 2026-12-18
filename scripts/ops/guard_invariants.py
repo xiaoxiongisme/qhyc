@@ -8952,6 +8952,79 @@ def _c_alert_digest_dedup(c: Ctx) -> tuple[bool, str, str, str]:
         "" if not bad else "；".join(bad) + " → 见 CL-20261110-20")
 
 
+def _c_alert_jobfail_window(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261218-01：作业失败汇总的滚动窗口必须短（≤4h），否则刷屏。
+
+    2026-12-18 实证：continuous_gap_backfill 已于 12-17 12:53 修复并连续成功
+    19h，但 alerting.py 默认 job_failure_window_hours=24，陈旧失败仍在滚动
+    窗口内持续触发 jobfail CRIT，digest 每 6h 重推一次（00:10/06:20…）→
+    用户看到的"大量告警失败推送"。违反纪律「断言须衡量现在的行为，不能
+    拿历史流水凑数」。改为 4h：真持续失败 4h 内可达 48 次 ≫ crit_count=5，
+    灵敏度不变；失败停止后最多 4h 滑出，陈旧告警自行消失。
+
+    AST 判 alerting.py 两处默认值（dataclass 字段 + env fallback）均 ≤4，
+    防止改回 24h 后刷屏复发；同时 env 显式覆盖也不得 >4（读进程实际配置）。
+    """
+    import ast  # noqa: PLC0415
+
+    label = "作业失败告警窗口 ≤4h（已恢复的失败不刷屏）"
+    p = Path(__file__).resolve().parents[2] / "app" / "ops" / "alerting.py"
+    bad, obs = [], []
+    MAX_W = 4
+    try:
+        tree = ast.parse(p.read_text(encoding="utf-8", errors="ignore"))
+    except Exception as e:  # noqa: BLE001
+        return False, label, f"源码读取失败 {type(e).__name__}", str(e)[:200]
+
+    # 1) dataclass 字段默认值：AlertConfig.job_failure_window_hours = N
+    cls = next((n for n in tree.body if isinstance(n, ast.ClassDef)
+                and n.name == "AlertConfig"), None)
+    field_val = None
+    if cls is None:
+        bad.append("缺 AlertConfig 类")
+    else:
+        for n in cls.body:
+            if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name) \
+                    and n.target.id == "job_failure_window_hours":
+                if isinstance(n.value, ast.Constant) and isinstance(n.value.value, int):
+                    field_val = n.value.value
+        if field_val is None:
+            bad.append("AlertConfig.job_failure_window_hours 无整数字面默认值")
+        elif field_val > MAX_W:
+            bad.append(f"字段默认 {field_val}h > {MAX_W}h（陈旧失败将刷屏）")
+        else:
+            obs.append(f"字段默认 {field_val}h")
+
+    # 2) env fallback：_i("ALERT_JOB_FAILURE_WINDOW_HOURS", N)
+    env_val = None
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_i" \
+                and len(n.args) >= 2 and isinstance(n.args[0], ast.Constant) \
+                and n.args[0].value == "ALERT_JOB_FAILURE_WINDOW_HOURS" \
+                and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, int):
+            env_val = n.args[1].value
+    if env_val is None:
+        bad.append("缺 _i(...ALERT_JOB_FAILURE_WINDOW_HOURS, N) 的 env fallback")
+    elif env_val > MAX_W:
+        bad.append(f"env fallback {env_val}h > {MAX_W}h")
+    else:
+        obs.append(f"env fallback {env_val}h")
+
+    # 3) 进程实际生效值（若 env 显式覆盖，也不得 > MAX_W）
+    try:
+        from app.ops.alerting import alert_config_from_env  # noqa: PLC0415
+        live = alert_config_from_env().job_failure_window_hours
+        if int(live) > MAX_W:
+            bad.append(f"运行态生效 {live}h > {MAX_W}h（env 覆盖了默认值）")
+        else:
+            obs.append(f"运行态 {live}h")
+    except Exception as e:  # noqa: BLE001
+        obs.append(f"运行态读取跳过 {type(e).__name__}")
+
+    return (not bad), label, " ".join(obs), (
+        "" if not bad else "；".join(bad) + " → 见 CL-20261218-01")
+
+
 def _c_jobhb_status_source(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261110-20：心跳频率/阈值以 ops.scheduled_task 为单一真相。
 
@@ -15141,6 +15214,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 两条都让交易信号被埋；git 一致性检查在容器内误跑还会推假告警。
     ("OPS-ALERT-DIGEST-DEDUP", "告警汇总按状态指纹去重，不是每 30 分钟重推",
      "block", _c_alert_digest_dedup),
+    # CL-20261218-01：作业失败窗口 ≤4h，防止已恢复的陈旧失败持续刷 CRIT。
+    ("OPS-ALERT-JOBFAIL-WINDOW", "作业失败告警窗口 ≤4h（已恢复失败不刷屏）",
+     "block", _c_alert_jobfail_window),
     ("OPS-JOBHB-STATUS-SOURCE", "心跳阈值/状态源以 ops.scheduled_task 为单一真相",
      "block", _c_jobhb_status_source),
     ("OPS-GIT-SYNC-ENV-GUARD", "一致性检查有宿主环境自检，容器内误跑不推假告警",

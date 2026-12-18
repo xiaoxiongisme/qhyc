@@ -158,7 +158,11 @@ class AlertConfig:
     #   （cron_fetch_1min 从 11-11 22:30 到 11-12 10:15 连续 14 条、
     #    cron_git_sync_check 1 条…）却零告警。心跳盯的是「距上次成功」，
     #    对「一直在跑、一直失败」完全无感。
-    job_failure_window_hours: int = 24
+    # ★ CL-20261218-01：24h→4h。旧值让「已恢复的作业」的陈旧失败在滚动窗口内
+    #   持续 24h 触发 jobfail CRIT，digest 每 6h 重推 → 刷屏（12-18 实证：作业已
+    #   连续成功 19h，仍报 CRIT）。4h 窗口内真持续失败可达 48 次 ≫ crit_count=5，
+    #   不影响真故障灵敏度；失败停止后最多 4h 滑出窗口，陈旧告警自行消失。
+    job_failure_window_hours: int = 4
     job_failure_crit_count: int = 5    # 达到该条数升 CRIT（连续失败不是偶发抖动）
     # ★ CL-20261112-04 B-2：不变量守卫自身的存活性。
     #   cron_invariant_guard 每日 09:10 跑 --record --alert，但「守卫没跑」
@@ -293,7 +297,7 @@ def alert_config_from_env() -> AlertConfig:
         data_lag_trade_days=_i("ALERT_DATA_LAG_TRADE_DAYS", 0),
         settle_cutoff_hour=_i("ALERT_SETTLE_CUTOFF_HOUR", 21),
         session_open_hour=_i("ALERT_SESSION_OPEN_HOUR", 10),
-        job_failure_window_hours=_i("ALERT_JOB_FAILURE_WINDOW_HOURS", 24),
+        job_failure_window_hours=_i("ALERT_JOB_FAILURE_WINDOW_HOURS", 4),  # CL-20261218-01: 24→4
         job_failure_crit_count=_i("ALERT_JOB_FAILURE_CRIT_COUNT", 5),
         guard_liveness_max_hours=_i("ALERT_GUARD_LIVENESS_MAX_HOURS", 30),
         push_silence_hours=_i("ALERT_PUSH_SILENCE_HOURS", 36),
