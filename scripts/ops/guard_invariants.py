@@ -9106,6 +9106,8 @@ def _c_cross_tf_session_grid(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, f"源码读取失败 {type(e).__name__}", str(e)[:200]
     names = {t.id for n in tree.body if isinstance(n, ast.Assign)
              for t in n.targets if isinstance(t, ast.Name)}
+    names |= {n.target.id for n in tree.body if isinstance(n, ast.AnnAssign)
+              and isinstance(n.target, ast.Name)}
     for req in ("_MAP_15_TO_30_LEGACY", "_MAP_15_TO_30", "_SESSION_GRID_EFFECTIVE"):
         if req not in names:
             bad.append(f"缺 {req} 定义")
