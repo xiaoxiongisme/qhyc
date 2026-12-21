@@ -13882,8 +13882,19 @@ def _c_gap_backfill_lock_guard(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "缺 scheduler.py", "文件缺失"
     src = p.read_text(encoding="utf-8", errors="ignore")
     job = src.split("def _continuous_gap_backfill_job", 1)[-1].split("\ndef ", 1)[0]
-    detect = src.split('_CONTINUOUS_GAP_DETECT_SQL = text("""', 1)[-1].split('""")', 1)[0]
-    main = src.split('_CONTINUOUS_GAP_SQL = text("""', 1)[-1].split('""")', 1)[0]
+    # CL-20261221-03：两处 SQL 改为 text(f"""...) 以插入 _GAP_TS_WINDOW_CLAUSE，
+    # 这里同时兼容 text(""" 与 text(f""" 两种前缀，否则切割失败会让 detect/main
+    # 变空串 → 全部子检查假 FAIL（断言本身坏，不是口径坏）。
+    def _sql_body(marker: str) -> str:
+        i = src.find(marker)
+        if i < 0:
+            return ""
+        tail = src[i + len(marker):]
+        j = tail.find('""")')
+        return tail[:j] if j >= 0 else tail
+
+    detect = _sql_body("_CONTINUOUS_GAP_DETECT_SQL = text(")
+    main = _sql_body("_CONTINUOUS_GAP_SQL = text(")
     bad: list[str] = []
     if "_CONTINUOUS_GAP_DETECT_SQL).first()" not in job:
         bad.append("作业无锁外预检")
