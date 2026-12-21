@@ -4844,7 +4844,26 @@ def _roll_segment_build_job() -> None:
 # CL-20261216-21：锁外预检 —— 与主 SQL 的 w/m/gaps 同口径，只判「此刻是否有
 # 缺口」。绝大多数 5 分钟轮次预检为空直接返回，不拿全局分钟管线锁；即使预检
 # 自身变慢也只拖本作业，不会堵住 minute_and_bars。
-_CONTINUOUS_GAP_DETECT_SQL = text("""
+#: CL-20261221-03：检测侧与补齐侧**共用**的 bar 时间戳级交易时段门。
+#: 入口 `_continuous_gap_backfill_job` 的 `is_collection_window()` 判的是「当前时刻」，
+#: 但 contract 层的幽灵 bar 时间戳本身可能落在非交易时段（实测 12-21 周一 00:00
+#: akshare 写入 48 根）。旧版只过入口门 → 内联 SQL 把幽灵 bar 传播到 888 层。
+#: 这里在 SQL 的 `m` CTE 加 bar 自身时间戳门，与独立脚本
+#: `scripts/ops/backfill_continuous_gaps.py:115` 的 `is_collection_window(ts)` 对齐。
+_GAP_TS_WINDOW_CLAUSE = """
+      -- CL-20261221-03: bar 自身时间戳必须在交易时段（dow 0=周日..6=周六）
+      AND NOT (
+            extract(dow FROM (ts AT TIME ZONE 'Asia/Shanghai')) = 0
+         OR (extract(dow FROM (ts AT TIME ZONE 'Asia/Shanghai')) = 1
+             AND (ts AT TIME ZONE 'Asia/Shanghai')::time < TIME '08:50')
+         OR ((ts AT TIME ZONE 'Asia/Shanghai')::time > TIME '02:40'
+             AND (ts AT TIME ZONE 'Asia/Shanghai')::time < TIME '08:50')
+         OR ((ts AT TIME ZONE 'Asia/Shanghai')::time > TIME '15:20'
+             AND (ts AT TIME ZONE 'Asia/Shanghai')::time < TIME '20:50')
+      )
+"""
+
+_CONTINUOUS_GAP_DETECT_SQL = text(f"""
 WITH w AS (
     SELECT regexp_replace(symbol, '888$', '') AS v
     FROM l3_ref.v_tradable_scope
@@ -4859,6 +4878,7 @@ WITH w AS (
     WHERE ts >= now() - interval '1 day' AND ts < now()
       AND (CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
                 ELSE variety_code END) IN (SELECT v FROM w)
+      {_GAP_TS_WINDOW_CLAUSE}
     GROUP BY 1, 2
 )
 SELECT 1 FROM m WHERE hc AND NOT h888 LIMIT 1
@@ -4870,7 +4890,7 @@ _GAP_DETECT_TIMEOUT_SEC = 45
 _GAP_BACKFILL_TIMEOUT_SEC = 90
 _GAP_LOCK_WARN_SEC = 20
 
-_CONTINUOUS_GAP_SQL = text("""
+_CONTINUOUS_GAP_SQL = text(f"""
 WITH w AS (
     SELECT regexp_replace(symbol, '888$', '') AS v
     FROM l3_ref.v_tradable_scope
@@ -4885,6 +4905,7 @@ WITH w AS (
     WHERE ts >= now() - interval '1 day' AND ts < now()
       AND (CASE WHEN layer = 'continuous' THEN regexp_replace(symbol, '888$', '')
                 ELSE variety_code END) IN (SELECT v FROM w)
+      {_GAP_TS_WINDOW_CLAUSE}
     GROUP BY 1, 2
 ), gaps AS (
     SELECT v, ts FROM m WHERE hc AND NOT h888

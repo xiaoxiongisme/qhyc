@@ -1116,6 +1116,83 @@ def _c_minute_collect_window_gated(c: Ctx) -> tuple[bool, str, str, str]:
         "" if not bad else "；".join(bad))
 
 
+def _c_gap_backfill_ts_window(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261221-03：调度器内联主连缺口回补必须按 **bar 自身时间戳** 过交易时段门。
+
+    事故形状：12-21（周一）00:00 akshare 在 contract 层写 48 根幽灵 bar；
+    入口 `_continuous_gap_backfill_job` 的 `is_collection_window()` 只判「当前时刻」，
+    内联 `_CONTINUOUS_GAP_SQL` 没有 bar 时间戳门，把幽灵 bar 传播到 888 continuous 层
+    （2 根）与下游 7 张表。独立脚本 `backfill_continuous_gaps.py:115` 有门，内联没有。
+
+    断言衡量「此刻」：①源码两处 SQL 必须共用同一个含 bar 时间戳判据的 clause；
+    ②近 7 天 l0 全层不得有非交易时段 bar（含 contract 层，堵住源头）。
+    """
+    label = "主连缺口回补按 bar 时间戳过交易时段门（CL-20261221-03）"
+    bad: list[str] = []
+    obs: list[str] = []
+    try:
+        import ast
+        from pathlib import Path
+
+        root = Path(__file__).resolve().parents[2]
+        sched = (root / "app" / "scheduler.py").read_text(
+            encoding="utf-8", errors="ignore")
+        tree = ast.parse(sched)
+
+        # ① _GAP_TS_WINDOW_CLAUSE 必须存在且含 Asia/Shanghai 时段判据
+        clause_src = ""
+        for node in tree.body:
+            tgt = None
+            if isinstance(node, ast.Assign):
+                tgt = next((t.id for t in node.targets if isinstance(t, ast.Name)), None)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                tgt = node.target.id
+            if tgt == "_GAP_TS_WINDOW_CLAUSE" and isinstance(node.value, ast.Constant):
+                clause_src = str(node.value.value)
+        has_clause = ("Asia/Shanghai" in clause_src and "08:50" in clause_src
+                      and "02:40" in clause_src and "15:20" in clause_src)
+        obs.append(f"clause={'yes' if has_clause else 'NO'}")
+        if not has_clause:
+            bad.append("scheduler.py 缺 _GAP_TS_WINDOW_CLAUSE 或不含完整时段判据")
+
+        # ② 两处 SQL 的赋值源码必须引用该 clause（f-string 的 JoinedStr）
+        want_sql = ("_CONTINUOUS_GAP_DETECT_SQL", "_CONTINUOUS_GAP_SQL")
+        found = set()
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id in want_sql:
+                        found.add(t.id)
+                        seg = ast.get_source_segment(sched, node.value) or ""
+                        if "_GAP_TS_WINDOW_CLAUSE" not in seg:
+                            bad.append(f"{t.id} 未引用 _GAP_TS_WINDOW_CLAUSE（门被绕过）")
+        for w in want_sql:
+            if w not in found:
+                bad.append(f"{w} 定义缺失或改名")
+        obs.append("sql_gate=" + ",".join(
+            f"{w}:{'yes' if w in found else 'NO'}" for w in want_sql))
+
+        # ③ 数据侧：近 7 天 l0 全层（含 contract）无非交易时段 bar
+        n = int(c.scalar("""
+            SELECT count(*) FROM (
+              SELECT ts AT TIME ZONE 'Asia/Shanghai' AS lts
+              FROM l0_raw.minute_bar
+              WHERE ts >= now() - interval '7 days'
+            ) b
+            WHERE extract(dow FROM lts) = 0
+               OR (extract(dow FROM lts) = 1 AND lts::time < TIME '08:50')
+               OR (lts::time > TIME '02:40' AND lts::time < TIME '08:50')
+               OR (lts::time > TIME '15:20' AND lts::time < TIME '20:50')
+        """) or 0)
+        obs.append(f"offhours_all_layers={n}")
+        if n:
+            bad.append(f"近7天 l0 全层仍有 {n} 根非交易时段 bar（幽灵 bar 未清）")
+    except Exception as exc:                                    # noqa: BLE001
+        bad.append(f"扫描异常 {type(exc).__name__}: {exc}")
+    return (not bad), label, " ".join(obs), (
+        "" if not bad else "；".join(bad) + " → 见 CL-20261221-03")
+
+
 def _c_v5x_push_channel(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261109-06：V5X 推送必须①带备用通道 ②保留补发队列 ③返回 n_unsent。
 
@@ -14960,6 +15037,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      _c_l0_no_offhours_bar),
     ("MINUTE-COLLECT-WINDOW-GATED", "采集作业与采集器都走交易时段门", "block",
      _c_minute_collect_window_gated),
+    # CL-20261221-03：内联缺口回补的 bar 时间戳门（源码）+ 全层无幽灵 bar（数据）
+    ("DATA-GAP-BACKFILL-TS-WINDOW", "主连缺口回补按bar时间戳过时段门且全层无幽灵bar",
+     "block", _c_gap_backfill_ts_window),
     # warn 而非 block：录权益是运营动作，且调度器已有每日一条 pushplus 提醒，
     # 守卫再报 block 只会重复轰炸。挂账后变 WAIVED，录满 20 天自动转 PASS。
     ("DATA-EQUITY-FRESH", "组合权益流新鲜", "warn", _c_equity_fresh),
