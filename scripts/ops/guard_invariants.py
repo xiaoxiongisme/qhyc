@@ -9104,7 +9104,7 @@ def _c_cross_tf_session_grid(c: Ctx) -> tuple[bool, str, str, str]:
         tree = ast.parse(src)
     except Exception as e:  # noqa: BLE001
         return False, label, f"源码读取失败 {type(e).__name__}", str(e)[:200]
-    names = {n.name for n in tree.body if isinstance(n, ast.Assign)
+    names = {t.id for n in tree.body if isinstance(n, ast.Assign)
              for t in n.targets if isinstance(t, ast.Name)}
     for req in ("_MAP_15_TO_30_LEGACY", "_MAP_15_TO_30", "_SESSION_GRID_EFFECTIVE"):
         if req not in names:
