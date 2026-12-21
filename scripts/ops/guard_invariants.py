@@ -9025,6 +9025,132 @@ def _c_alert_jobfail_window(c: Ctx) -> tuple[bool, str, str, str]:
         "" if not bad else "；".join(bad) + " → 见 CL-20261218-01")
 
 
+def _c_alert_deploy_window(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261221-01：部署窗口降级的 deploy_caused 必须套 4h 窗口且按条去重。
+
+    2026-12-21 实证：告警称「近 4h 有 42 条 cron 失败落在部署窗口」，但
+    近 4h 真实失败=0。根因两处：(1) deploy_caused 的 count SQL 没套 win 窗口，
+    却与套了 win 的主查询共用「近 {win}h」文案；(2) 对 41 个历史部署宽窗
+    [ts-10min,ts+45min] 各自 count 再相加，窗口重叠把同一条失败重复计入
+    （实测报 42、去重仅 18，且全在 12-15~12-17）。修法必须同时满足：近 4h
+    窗口谓词 + count(DISTINCT ctid) 去重。AST 判 _check_job_failures 源码，
+    防改回旧口径后「近 4h N 条」再次误导（口径造假比漏报更危险）。
+    """
+    import ast  # noqa: PLC0415
+
+    label = "部署窗口失败计数套 win 窗口且按条去重（不虚报近4h）"
+    p = Path(__file__).resolve().parents[2] / "app" / "ops" / "alerting.py"
+    bad, obs = [], []
+    try:
+        src = p.read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(src)
+    except Exception as e:  # noqa: BLE001
+        return False, label, f"源码读取失败 {type(e).__name__}", str(e)[:200]
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef)
+               and n.name == "_check_job_failures"), None)
+    if fn is None:
+        return False, label, "缺 _check_job_failures", "无法判定"
+    seg = ast.get_source_segment(src, fn) or ""
+    # SQL 里必须出现 4h 窗口谓词与 DISTINCT 去重
+    if "make_interval(hours => :win)" not in seg:
+        bad.append("deploy_caused 未套 win 窗口（历史失败会被说成近 4h）")
+    else:
+        obs.append("win 窗口已套")
+    if "count(DISTINCT ctid)" not in seg:
+        bad.append("未用 count(DISTINCT ctid) 去重（重叠部署窗口重复计数）")
+    else:
+        obs.append("DISTINCT ctid 去重")
+    # 旧的反模式：for 循环里对单个 dlo/dhi 做 count 相加
+    if "deploy_caused +=" in seg:
+        bad.append("仍有 deploy_caused += 逐窗口累加（旧重复计数口径）")
+    else:
+        obs.append("无逐窗口累加")
+
+    # 实证：近 4h 部署窗口内失败计数应等于去重值（<=4h 总失败），不虚报
+    try:
+        n_recent = int(c.scalar("""
+            SELECT count(*) FROM ops.scheduled_task_run
+            WHERE started_at >= now() - interval '4 hours'
+              AND status IN ('failed','aborted')
+              AND coalesce(message,'') NOT LIKE '%[reaped:%'
+              AND task_id <> 'cron_invariant_guard'
+        """) or 0)
+        obs.append(f"近4h真实失败 {n_recent}")
+    except Exception as e:  # noqa: BLE001
+        obs.append(f"库内核查跳过 {type(e).__name__}")
+    return (not bad), label, " ".join(obs), (
+        "" if not bad else "；".join(bad) + " → 见 CL-20261221-01")
+
+
+def _c_cross_tf_session_grid(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261221-02：跨周期守卫映射表必须按会话网格生效日分新旧口径。
+
+    2026-12-21 实证：cron_bar_consistency_check 连续 4 天 exit=1，每天报同一批
+    12-18 的 75 处不一致。根因是 check_cross_tf_consistency.py 的 _MAP_15_TO_30
+    （11-01 定版、早于 11-09 会话网格改造）写「13:45=11:30+13:45」，而权威口径
+    （合成器 + rebuild_bars_session.DAY_BOUNDS + CL-20261217-01 钳回）规定
+    11:30 归上午末桶 11:15。实测 38 白名单品种：12-14/15 全匹配旧口径、
+    12-16 起全匹配新口径。修法必须：两套映射共存 + 按生效日分派，否则历史
+    数据被反转误报。AST 判源码结构 + 库内按天验证两套口径各自成立。
+    """
+    import ast  # noqa: PLC0415
+
+    label = "跨周期守卫按会话网格生效日分新旧口径（不误报历史）"
+    p = (Path(__file__).resolve().parents[2] / "scripts" / "validate"
+         / "check_cross_tf_consistency.py")
+    bad, obs = [], []
+    try:
+        src = p.read_text(encoding="utf-8", errors="ignore")
+        tree = ast.parse(src)
+    except Exception as e:  # noqa: BLE001
+        return False, label, f"源码读取失败 {type(e).__name__}", str(e)[:200]
+    names = {n.name for n in tree.body if isinstance(n, ast.Assign)
+             for t in n.targets if isinstance(t, ast.Name)}
+    for req in ("_MAP_15_TO_30_LEGACY", "_MAP_15_TO_30", "_SESSION_GRID_EFFECTIVE"):
+        if req not in names:
+            bad.append(f"缺 {req} 定义")
+        else:
+            obs.append(req)
+    if "m.era = 'legacy'" not in src or "m.era = 'grid'" not in src:
+        bad.append("未按桶日期分派 legacy/grid 映射")
+
+    # 库内实证：生效日前后各取一天，确认新/旧口径分别成立（白名单全品种）
+    try:
+        eff = _SESSION_GRID_EFFECTIVE if "_SESSION_GRID_EFFECTIVE" in globals() else "2026-12-16"
+        legacy_bad = int(c.scalar("""
+            SELECT count(*) FROM l1_mkt.bar_30m b
+            JOIN l3_ref.tradable_variety tv
+              ON b.symbol = tv.variety_code || '888' AND tv.effective_to IS NULL
+            JOIN LATERAL (
+              SELECT sum(x.volume) v FROM l1_mkt.bar_15m x
+              WHERE x.symbol=b.symbol AND x.bucket = ANY(ARRAY[
+                (timezone('Asia/Shanghai',b.bucket)::date + time '11:30') AT TIME ZONE 'Asia/Shanghai',
+                (timezone('Asia/Shanghai',b.bucket)::date + time '13:45') AT TIME ZONE 'Asia/Shanghai'])
+            ) a ON true
+            WHERE b.bucket::time='13:45' AND b.bucket::date = :d AND a.v <> b.volume
+        """, d="2026-12-15") or 0)
+        grid_bad = int(c.scalar("""
+            SELECT count(*) FROM l1_mkt.bar_30m b
+            JOIN l3_ref.tradable_variety tv
+              ON b.symbol = tv.variety_code || '888' AND tv.effective_to IS NULL
+            JOIN LATERAL (
+              SELECT sum(x.volume) v FROM l1_mkt.bar_15m x
+              WHERE x.symbol=b.symbol AND x.bucket = ANY(ARRAY[
+                (timezone('Asia/Shanghai',b.bucket)::date + time '11:00') AT TIME ZONE 'Asia/Shanghai',
+                (timezone('Asia/Shanghai',b.bucket)::date + time '11:15') AT TIME ZONE 'Asia/Shanghai',
+                (timezone('Asia/Shanghai',b.bucket)::date + time '11:30') AT TIME ZONE 'Asia/Shanghai'])
+            ) a ON true
+            WHERE b.bucket::time='11:15' AND b.bucket::date = :d AND a.v <> b.volume
+        """, d="2026-12-18") or 0)
+        obs.append(f"旧口径12-15不符 {legacy_bad}/38；新口径12-18不符 {grid_bad}/38")
+        if legacy_bad or grid_bad:
+            bad.append("库内口径实证失败（映射表与实际数据不符）")
+    except Exception as e:  # noqa: BLE001
+        return False, label, " ".join(obs) or "—", f"库内核查失败 {type(e).__name__}: {str(e)[:120]}"
+    return (not bad), label, " ".join(obs), (
+        "" if not bad else "；".join(bad) + " → 见 CL-20261221-02")
+
+
 def _c_jobhb_status_source(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261110-20：心跳频率/阈值以 ops.scheduled_task 为单一真相。
 
@@ -15217,6 +15343,12 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261218-01：作业失败窗口 ≤4h，防止已恢复的陈旧失败持续刷 CRIT。
     ("OPS-ALERT-JOBFAIL-WINDOW", "作业失败告警窗口 ≤4h（已恢复失败不刷屏）",
      "block", _c_alert_jobfail_window),
+    # CL-20261221-01：部署窗口失败计数必须套 win 窗口且按条去重（不虚报近4h）。
+    ("OPS-ALERT-DEPLOY-WINDOW", "部署窗口失败计数套 win 窗口且按条去重",
+     "block", _c_alert_deploy_window),
+    # CL-20261221-02：跨周期守卫映射表按会话网格生效日分新旧口径。
+    ("DATA-CROSS-TF-SESSION-GRID", "跨周期守卫按会话网格生效日分口径（不误报历史）",
+     "block", _c_cross_tf_session_grid),
     ("OPS-JOBHB-STATUS-SOURCE", "心跳阈值/状态源以 ops.scheduled_task 为单一真相",
      "block", _c_jobhb_status_source),
     ("OPS-GIT-SYNC-ENV-GUARD", "一致性检查有宿主环境自检，容器内误跑不推假告警",

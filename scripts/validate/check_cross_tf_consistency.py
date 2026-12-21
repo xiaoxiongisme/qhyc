@@ -64,19 +64,46 @@ from sqlalchemy import text  # noqa: E402
 
 from app.core.db import get_engine  # noqa: E402
 
-#: 日盘 30m 桶 → 构成它的 15m 桶墙钟时刻
-_MAP_15_TO_30: dict[str, list[str]] = {
+#: 会话网格口径生效日（CL-20261221-02）。此日**起**，30m/60m 上午尾段按
+#: ``synthesizer._SESSION_DAY_BOUNDS`` / ``rebuild_bars_session.DAY_BOUNDS``
+#: 生成：30m 边界含 135(11:15) 但**不含** 150(11:30)，且 CL-20261217-01 把
+#: rel_end∈(135,150] 的上午尾段钳回 135 → 11:30 那根并入上午末桶 11:15。
+#: 此日之前为旧口径（11:30 归下午首桶 13:45，跨午休合并）。实测 A888：
+#: 12-15 30m 13:45 vol=22510=15m(11:30+13:45) 旧口径成立；12-16 起
+#: 30m 11:15 vol=15m(11:00+11:15+11:30)、13:45 仅含 13:45，新口径成立。
+#: 38 白名单品种按天统计：12-14/15 全匹配旧口径，12-16 起全匹配新口径。
+#: 早于此日的 bar 由旧管线生成，必须用旧映射，否则会把历史数据反转误报。
+_SESSION_GRID_EFFECTIVE = "2026-12-16"
+
+#: 日盘 30m 桶 → 构成它的 15m 桶墙钟时刻（旧口径，生效日之前）
+_MAP_15_TO_30_LEGACY: dict[str, list[str]] = {
     "09:30": ["09:15", "09:30"],
     "10:00": ["09:45", "10:00"],
     "10:45": ["10:15", "10:45"],
     "11:15": ["11:00", "11:15"],
-    "13:45": ["11:30", "13:45"],  # ★ 跨午休合并
+    "13:45": ["11:30", "13:45"],  # ★ 旧口径：跨午休合并
     "14:15": ["14:00", "14:15"],
     "14:45": ["14:30", "14:45"],
     "15:00": ["15:00"],           # ★ 残段只有一根
 }
 
-#: 日盘 60m 桶 → 构成它的 30m 桶墙钟时刻
+#: 日盘 30m 桶 → 构成它的 15m 桶墙钟时刻（会话网格口径，生效日起）
+#: 与旧口径唯一差异在午休边界：11:30 那根归上午末桶 11:15，13:45 只含自身。
+_MAP_15_TO_30: dict[str, list[str]] = {
+    "09:30": ["09:15", "09:30"],
+    "10:00": ["09:45", "10:00"],
+    "10:45": ["10:15", "10:45"],
+    "11:15": ["11:00", "11:15", "11:30"],  # ★ 会话网格：含 11:30
+    "13:45": ["13:45"],                      # ★ 会话网格：不含 11:30
+    "14:15": ["14:00", "14:15"],
+    "14:45": ["14:30", "14:45"],
+    "15:00": ["15:00"],
+}
+
+#: 日盘 60m 桶 → 构成它的 30m 桶墙钟时刻。
+#: 60m 边界 [60,135,315,360] 两种口径下 30m→60m 映射**相同**（11:15 桶=
+#: 30m(10:45+11:15)，其中 11:15 桶自身已含 11:30；14:15 桶=30m(13:45+14:15)），
+#: 故 60m 对拍无需分口径，全窗口用同一张映射。
 _MAP_30_TO_60: dict[str, list[str]] = {
     "10:00": ["09:30", "10:00"],
     "11:15": ["10:45", "11:15"],
@@ -85,14 +112,23 @@ _MAP_30_TO_60: dict[str, list[str]] = {
 }
 
 
-def _values_clause(mapping: dict[str, list[str]]) -> tuple[str, dict]:
-    """把映射拼成 VALUES 列表，返回 (SQL片段, 绑定参数)。"""
+def _values_clause(mappings: dict[str, dict[str, list[str]]]) -> tuple[str, dict]:
+    """把「era -> 映射」拼成 VALUES 列表 (hi_tm, parts, era)，返回 (SQL片段, 绑定参数)。
+
+    CL-20261221-02：30m 的 15m→30m 映射在会话网格生效日前后不同，故 m 表带
+    era 列，JOIN 时按桶日期选对应 era。60m 只有单一 era（两种口径映射相同）。
+    """
     frag, params = [], {}
-    for i, (hi, parts) in enumerate(mapping.items()):
-        frag.append(f"(:h{i}, ARRAY[{', '.join(f':p{i}_{j}' for j in range(len(parts)))}])")
-        params[f"h{i}"] = hi
-        for j, p in enumerate(parts):
-            params[f"p{i}_{j}"] = p
+    i = 0
+    for era, mapping in mappings.items():
+        for hi, parts in mapping.items():
+            frag.append(
+                f"(:h{i}, ARRAY[{', '.join(f':p{i}_{j}' for j in range(len(parts)))}], :e{i})")
+            params[f"h{i}"] = hi
+            params[f"e{i}"] = era
+            for j, p in enumerate(parts):
+                params[f"p{i}_{j}"] = p
+            i += 1
     return ", ".join(frag), params
 
 
@@ -129,12 +165,13 @@ def _gap_key(problem: str) -> tuple[str, str] | None:
 
 
 def _check_one(conn, *, hi_tbl: str, lo_tbl: str,
-               mapping: dict[str, list[str]], days: int,
+               mappings: dict[str, dict[str, list[str]]], days: int,
                symbol: str | None, limit: int,
                sym_set: list[str] | None = None) -> list[str]:
-    frag, params = _values_clause(mapping)
+    frag, params = _values_clause(mappings)
     params["days"] = days
     params["lim"] = limit
+    params["eff"] = _SESSION_GRID_EFFECTIVE
     sym_filter = "AND b.symbol = :sym" if symbol else ""
     if symbol:
         params["sym"] = symbol
@@ -145,7 +182,7 @@ def _check_one(conn, *, hi_tbl: str, lo_tbl: str,
         params["sym_set"] = list(sym_set)
 
     sql = f"""
-        WITH m(hi_tm, parts) AS (VALUES {frag})
+        WITH m(hi_tm, parts, era) AS (VALUES {frag})
         -- 每一段都必须 COALESCE：低周期缺桶时 LATERAL 里的聚合值为 NULL（count=0），
         -- 而 PG 的 || 遇 NULL 会让**整条字符串**变 NULL → Python 侧 r[0].replace() 直接
         -- AttributeError。这个崩溃恰好只发生在「真的缺 bar」的场景，等于「越该报错越崩」。
@@ -154,7 +191,12 @@ def _check_one(conn, *, hi_tbl: str, lo_tbl: str,
                  || '  agg=' || COALESCE(a.{{k}}::text, 'NULL')
                  || '  n=' || a.n
         FROM l1_mkt.{hi_tbl} b
+        -- CL-20261221-02：按桶日期选 era。单一 era 的映射（60m）两个分支都给同一行；
+        -- 双 era 的映射（30m←15m）按生效日切换，避免历史数据被新口径反转误报。
         JOIN m ON m.hi_tm = to_char(b.bucket, 'HH24:MI')
+          AND (m.era = 'all'
+               OR (m.era = 'legacy' AND (timezone('Asia/Shanghai', b.bucket))::date < CAST(:eff AS date))
+               OR (m.era = 'grid'   AND (timezone('Asia/Shanghai', b.bucket))::date >= CAST(:eff AS date)))
         JOIN LATERAL (
             SELECT {{agg}} AS {{k}}, count(*) AS n
             FROM l1_mkt.{lo_tbl} x
@@ -227,14 +269,17 @@ def main() -> int:
             print(f"[scope] 白名单 {len(sym_set)} 个品种；同窗口库内共 {total} 个品种，"
                   f"排除 {max(int(total) - len(sym_set), 0)} 个（非白名单历史仍为旧网格，"
                   f"见 CL-20261109-19）")
+        # CL-20261221-02：30m←15m 在会话网格生效日前后口径不同，分 era 传两套；
+        # 60m←30m 两种口径映射相同，用单一 'all' era。
         problems += _check_one(conn, hi_tbl="bar_30m", lo_tbl="bar_15m",
-                               mapping=_MAP_15_TO_30, days=args.days,
-                               symbol=args.symbol, limit=args.limit,
-                               sym_set=sym_set)
+                               mappings={"legacy": _MAP_15_TO_30_LEGACY,
+                                         "grid": _MAP_15_TO_30},
+                               days=args.days, symbol=args.symbol,
+                               limit=args.limit, sym_set=sym_set)
         problems += _check_one(conn, hi_tbl="bar_60m", lo_tbl="bar_30m",
-                               mapping=_MAP_30_TO_60, days=args.days,
-                               symbol=args.symbol, limit=args.limit,
-                               sym_set=sym_set)
+                               mappings={"all": _MAP_30_TO_60},
+                               days=args.days, symbol=args.symbol,
+                               limit=args.limit, sym_set=sym_set)
 
     suppressed = [p for p in problems if _gap_key(p) in KNOWN_DATA_GAPS]
     if suppressed:

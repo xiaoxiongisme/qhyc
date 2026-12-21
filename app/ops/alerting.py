@@ -867,12 +867,25 @@ def _check_job_failures(session, cfg: AlertConfig) -> list[dict]:
                     AND g.finished_at <= r.started_at + interval '30 minutes'
               )
         """), params).scalar()
-        # 部署宽窗内的失败（预期）：跨所有历史部署窗口单独计数，供降级 INFO 使用。
+        # 部署宽窗内的失败（预期）：跨所有历史部署窗口计数，供降级 INFO 使用。
+        # ★ CL-20261221-01：旧版对每个部署窗口**单独 count 再相加**，而 41 个
+        #   [ts-10min, ts+45min] 宽窗高度重叠，同一条失败被算进多个窗口 → 实测报
+        #   「近 4h 有 42 条」但去重后只有 18 条，且全部发生在 12-15~12-17，
+        #   没有一条在近 4h。旧版还有第二处错：这段 count **没有套 win 窗口**，
+        #   却与套了 win 的主查询共用「近 {win}h」文案，属口径造假。
+        #   修法：(1) 加 started_at >= now()-win 与近 4h 口径对齐；
+        #         (2) 用一个 OR-of-windows 条件 + count(DISTINCT ctid) 让同一条
+        #             失败只计一次（部署时刻去重）。
         deploy_caused = 0
-        for i in range(len(deploy_ts_list)):
-            deploy_caused += int(session.execute(text(f"""
-                SELECT count(*) FROM ops.scheduled_task_run
-                WHERE started_at BETWEEN :dlo{i} AND :dhi{i}
+        if deploy_ts_list:
+            win_conds = []
+            for i in range(len(deploy_ts_list)):
+                win_conds.append(
+                    f"(started_at BETWEEN :dlo{i} AND :dhi{i})")
+            deploy_caused = int(session.execute(text(f"""
+                SELECT count(DISTINCT ctid) FROM ops.scheduled_task_run
+                WHERE started_at >= now() - make_interval(hours => :win)
+                  AND ({' OR '.join(win_conds)})
                   AND status IN ('failed', 'aborted')
                   AND coalesce(message, '') NOT LIKE '%[reaped:%'
                   AND task_id <> 'cron_invariant_guard'
