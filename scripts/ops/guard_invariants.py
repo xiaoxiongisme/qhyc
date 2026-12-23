@@ -15090,6 +15090,63 @@ def _c_flow_exec_gate(c: Ctx) -> tuple[bool, str, str, str]:
             f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
+def _c_flow_plf_baseline(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261223-06：plf 基准统计已注入、与锁定口径一致且无逐根K线落库。"""
+    try:
+        tbls = c.scalar("""
+            SELECT count(*) FROM information_schema.tables
+            WHERE table_schema='l3_ref'
+              AND table_name IN ('flow_plf_baseline','flow_plf_baseline_pervar')
+        """)
+        bad_cols = c.scalar("""
+            SELECT count(*) FROM information_schema.columns
+            WHERE table_schema='l3_ref'
+              AND table_name IN ('flow_plf_baseline','flow_plf_baseline_pervar')
+              AND lower(column_name) IN ('close','open','high','low','volume','ts','bucket')
+        """)
+        v = c.scalar("""
+            SELECT count(*) FROM pg_views
+            WHERE schemaname='l3_ref' AND viewname='v_flow_plf_baseline'
+              AND replace(lower(definition),' ','') LIKE '%flow_plf_baseline%'
+              AND replace(lower(definition),' ','') LIKE '%flow_params%'
+        """)
+        rows = c.rows("""
+            SELECT preset_key, n_segments, coverage_pct, products, valuation_basis
+            FROM l3_ref.flow_plf_baseline
+            WHERE window_key='B0' AND preset_key IN ('flow_15pct_plf','flow_20pct_plf')
+        """)
+        got = {r[0]: r for r in rows}
+        expect = {"flow_15pct_plf": (19475, 33.41), "flow_20pct_plf": (12608, 24.31)}
+        matched = True
+        detail = []
+        for k, (n_exp, cov_exp) in expect.items():
+            r = got.get(k)
+            if not r:
+                matched = False
+                detail.append(f"{k}=MISSING")
+                continue
+            n_ok = abs(int(r[1]) - n_exp) <= max(5, int(n_exp * 0.01))
+            cov_ok = r[2] is not None and abs(float(r[2]) - cov_exp) <= 0.35
+            matched = matched and n_ok and cov_ok and r[4] == "ideal_segment"
+            detail.append(f"{k}={r[1]}段/{r[2]}%")
+        n_pv = c.scalar("SELECT count(*) FROM l3_ref.flow_plf_baseline_pervar")
+        bt = (_REPO_ROOT / "scripts/ops/flow_backtest.py").read_text(
+            encoding="utf-8", errors="ignore")
+        ij = (_REPO_ROOT / "scripts/ops/inject_flow_plf_baseline.py").read_text(
+            encoding="utf-8", errors="ignore")
+        code_ok = ("--bars-stdin" in bt and "_load_bars_stdin" in bt
+                   and "_check_no_raw_bars" in ij and "inject_baseline" in ij)
+        ok = (tbls == 2 and bad_cols == 0 and v == 1 and matched
+              and n_pv >= int(len(c.whitelist) * 0.95) and code_ok)
+        return ok, "plf基准统计已注入且与锁定口径一致、无逐根K线落库、内存管道代码在位", \
+            f"tables={tbls}/2 bad_cols={bad_cols} view={v} pervar={n_pv} " \
+            f"code={code_ok} | {', '.join(detail)}", (
+                "" if ok else "执行 plf-cli history 内存管道 + flow_backtest.py --bars-stdin --inject-baseline")
+    except Exception as exc:  # noqa: BLE001
+        return False, "plf 基准统计注入与无K线落库", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -15800,6 +15857,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_flow_margin_caliber),
     ("FLOW-EXEC-GATE", "流畅策略默认隔离：execution_enabled全false、无生产调度、门禁代码在位",
      "block", _c_flow_exec_gate),
+    ("FLOW-PLF-BASELINE", "plf基准统计已注入且与锁定口径一致、无逐根K线落库、内存管道代码在位",
+     "block", _c_flow_plf_baseline),
 ]
 
 
