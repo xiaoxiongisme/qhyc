@@ -22,6 +22,7 @@ from datetime import date
 from pathlib import Path
 
 import pandas as pd
+import psycopg2
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -68,7 +69,7 @@ def main() -> int:
         raise ValueError("[fail-loud] plf 基准必须提供 --bars-csv；"
                          "服务器 l1_mkt.bar_60m 是 888 口径，不可冒充盘立方基准")
 
-    conn = conn_from_args(args)
+    conn = psycopg2.connect(**conn_from_args(args))
     try:
         whitelist = load_whitelist(conn)
         margins = load_margin_rates(conn, whitelist)

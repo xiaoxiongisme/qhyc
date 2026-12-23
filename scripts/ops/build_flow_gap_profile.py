@@ -76,10 +76,13 @@ def main() -> int:
     add_conn_args(ap)
     ap.add_argument("--start", type=date.fromisoformat, default=None)
     ap.add_argument("--end", type=date.fromisoformat, default=None)
+    ap.add_argument("--dry-run", action="store_true", help="只打印不写库（默认即此模式）")
     ap.add_argument("--apply", action="store_true", help="实际写库（默认只打印不写）")
     args = ap.parse_args()
+    if args.dry_run and args.apply:
+        ap.error("--dry-run 与 --apply 互斥")
 
-    conn = conn_from_args(args)
+    conn = psycopg2.connect(**conn_from_args(args))
     try:
         rows = compute(conn, args.start, args.end)
         print(f"[flow-gap] 品种数={len(rows)} 事件数={sum(r[3] for r in rows)}")
