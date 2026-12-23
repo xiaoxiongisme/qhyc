@@ -80,6 +80,8 @@ class OverlayResult:
     """A/B 叠加结果；所有净值口径均为 ideal_segment，不是可实盘净值。"""
 
     adjusted: list[AdjustedSegment] = field(default_factory=list)
+    #: 对全部输入段独立计算的路径 A 纠偏（不受路径 B 过滤影响），供四象限对照
+    a_only_adjusted: list[AdjustedSegment] = field(default_factory=list)
     blocked: list[dict[str, Any]] = field(default_factory=list)
     valuation_basis: str = "ideal_segment"
 
@@ -202,7 +204,25 @@ def overlay_segments(
                 "window_days": w})
             continue
         seg_days = _dates_between(td, s_date, e_date)
-        # ---- 路径 B：换月窗口内不开新仓 ----
+        # ---- 路径 A：对全部段独立按真实价差纠偏（四象限 A_only 需要它）----
+        in_seg = [e for e in events if s_date < e.trade_date <= e_date]
+        mr = margin_rate_of(prod, margin_overrides)
+        base_ret = seg.return_pct
+        real_ret, adj = base_ret, 0.0
+        if params.path_a_enabled and in_seg:
+            real_ret, adj = path_a_adjust_return(base_ret, seg.side, seg.start_px, mr, in_seg)
+        a_rec = AdjustedSegment(
+            segment=seg,
+            margin_rate=mr,
+            base_return_pct=base_ret,
+            path_a_adj_pp=adj,
+            real_return_pct=real_ret,
+            roll_count=len(in_seg),
+            window_days=w if params.path_b_enabled else 0,
+            gap_p90=gap_profile.get(prod),
+        )
+        res.a_only_adjusted.append(a_rec)
+        # ---- 路径 B：换月窗口内不开新仓（叠加顺序：先 B 过滤、再 A 生效）----
         if params.path_b_enabled and w > 0:
             if any(in_blackout(d, roll_dates, w, td) for d in seg_days):
                 res.blocked.append({
@@ -210,21 +230,5 @@ def overlay_segments(
                     "window_days": w,
                     "gap_p90": gap_profile.get(prod)})
                 continue
-        # ---- 路径 A：段内换月按真实价差纠偏 ----
-        in_seg = [e for e in events if s_date < e.trade_date <= e_date]
-        base_ret = seg.return_pct
-        real_ret, adj = base_ret, 0.0
-        if params.path_a_enabled and in_seg:
-            mr = margin_rate_of(prod, margin_overrides)
-            real_ret, adj = path_a_adjust_return(base_ret, seg.side, seg.start_px, mr, in_seg)
-        res.adjusted.append(AdjustedSegment(
-            segment=seg,
-            margin_rate=margin_rate_of(prod, margin_overrides),
-            base_return_pct=base_ret,
-            path_a_adj_pp=adj,
-            real_return_pct=real_ret,
-            roll_count=len(in_seg),
-            window_days=w if params.path_b_enabled else 0,
-            gap_p90=gap_profile.get(prod),
-        ))
+        res.adjusted.append(a_rec)
     return res

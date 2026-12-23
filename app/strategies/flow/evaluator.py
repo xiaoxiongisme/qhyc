@@ -79,12 +79,15 @@ def _recompute_a(
     overlay: OverlayResult,
     total_bars: int | None,
 ) -> dict[str, Any]:
-    """A-only：保留全部基准段，仅用叠加结果里同段的纠偏量（B 未过滤）。"""
-    adj_map = {(a.segment.product, a.segment.start, a.segment.end): a.path_a_adj_pp
-               for a in overlay.adjusted}
-    rets = np.array(
-        [s.return_pct + adj_map.get((s.product, s.start, s.end), 0.0) for s in baseline],
-        dtype=float)
+    """A-only：保留全部基准段并独立按路径 A 纠偏（不受路径 B 过滤影响）。
+
+    当路径 B 窗口 W>=1 时，B 保留段天然不跨换月，故 A+B 与 B_only 相同是数学必然；
+    路径 A 的净值纠偏贡献必须通过本列单独度量。
+    """
+    if overlay.a_only_adjusted:
+        rets = np.array([a.real_return_pct for a in overlay.a_only_adjusted], dtype=float)
+    else:
+        rets = np.array([float(s.return_pct) for s in baseline], dtype=float)
     n = int(rets.size)
     cum = float(rets.sum())
     return {

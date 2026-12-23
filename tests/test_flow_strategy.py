@@ -124,6 +124,9 @@ def test_overlay_order_and_gate():
         margin_overrides={"MA": 0.15})
     assert len(res.adjusted) == 1 and res.adjusted[0].segment is seg1
     assert len(res.blocked) == 1 and res.blocked[0]["reason"] == "PATH_B_BLACKOUT"
+    # A_only 独立对全部段纠偏，不受 B 过滤影响
+    assert len(res.a_only_adjusted) == 2
+    assert abs(res.a_only_adjusted[1].path_a_adj_pp - 60.0 / 2100.0 / 0.15) < 1e-9
     assert res.valuation_basis == "ideal_segment"
     intents = build_intents(res.adjusted, {"MA": [ev]}, days,
                             {"MA": 0.0504}, PRESET_FLOW_15_PLF,
