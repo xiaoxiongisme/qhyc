@@ -65,7 +65,7 @@ PLF_MAIN_GRID = frozenset(
      "00:00", "01:00", "02:00", "02:30"})
 
 
-def _load_bars_stdin(*, main_grid_only: bool = True) -> tuple[pd.DataFrame, int]:
+def _load_bars_stdin(*, main_grid_only: bool = False) -> tuple[pd.DataFrame, int]:
     """从 stdin 读盘立方 MI 小时线内存管道；格式 H|product|end_time+1(UTC epoch 秒)|close。
 
     ⚠️ 逐根 K 线只驻留内存，绝不写盘、不进输出 JSON、不进数据库。
@@ -176,9 +176,8 @@ def main() -> int:
     ap.add_argument("--roll-price-missing", choices=("fail", "exclude"), default="fail",
                     help="换月事件缺新旧合约收盘价时：fail=抛错(默认)；"
                          "exclude=不臆造价差并 fail-closed 剔除受影响段（仅在输出显式记录）")
-    ap.add_argument("--keep-off-grid", action="store_true",
-                    help="保留盘立方早期非会话网格切桶（09:30/10:45/13:45/14:45）；"
-                         "默认剔除以对齐锁定基准")
+    ap.add_argument("--main-grid-only", action="store_true",
+                    help="仅保留 11 个会话网格时刻（默认不过滤，与 b103 锁定基准一致）")
     args = ap.parse_args()
 
     keys = ([k.strip() for k in args.multi_preset.split(",") if k.strip()]
@@ -208,8 +207,9 @@ def main() -> int:
             trading_days = load_trading_days(s, args.start, args.end)
             roll_events = load_roll_events(s, whitelist, args.start, args.end)
             if args.bars_stdin:
-                raw, n_off_grid = _load_bars_stdin(main_grid_only=not args.keep_off_grid)
-                bars_source = "plf_mi_stdin_memory(end_time+1,main_grid)"
+                raw, n_off_grid = _load_bars_stdin(main_grid_only=args.main_grid_only)
+                bars_source = ("plf_mi_stdin_memory(end_time+1,main_grid)"
+                               if args.main_grid_only else "plf_mi_stdin_memory(end_time+1)")
             elif args.bars_csv:
                 raw = pd.read_csv(args.bars_csv)
                 if not {"product", "bucket", "close"}.issubset(raw.columns):
@@ -260,7 +260,7 @@ def main() -> int:
             "bars_source": bars_source,
             "start": str(args.start), "end": str(args.end or "latest"),
             "data_quality": {
-                "main_grid_only": args.bars_stdin and not args.keep_off_grid,
+                "main_grid_only": args.main_grid_only,
                 "off_grid_bars_excluded": n_off_grid,
                 "roll_price_missing_policy": args.roll_price_missing,
                 "roll_price_missing_events": missing_price_events,

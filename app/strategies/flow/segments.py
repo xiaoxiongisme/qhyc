@@ -62,12 +62,16 @@ def er_of(closes: Sequence[float]) -> float:
 
 
 def rolling_er_min_of(closes: Sequence[float], window: int) -> float:
-    """段内所有连续 ``window`` 小时子窗口 ER 的最小值；段长不足窗口时取整段 ER。"""
+    """段内所有连续 ``window`` 根 bar 子窗口 ER 的最小值；段长不足窗口时取整段 ER。
+
+    与锁定基准 b103 ``roll_min(pr, win=20) = min(er_of(pr[i:i+win]))`` 同口径：
+    ``window`` 是 bar 根数（对应 ``window-1`` 个相邻价差）。
+    """
     a = np.asarray(closes, dtype=float)
     n = a.size
     if n < 2:
         return 0.0
-    w = max(2, int(window))
+    w = max(2, int(window) - 1)
     if n <= w:
         return er_of(a)
     diffs = np.abs(np.diff(a))
