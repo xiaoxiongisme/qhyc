@@ -14829,6 +14829,70 @@ def _c_s2_manual_tunnel_single(c: Ctx) -> tuple[bool, str, str, str]:
         "" if not bad else "；".join(bad))
 
 
+def _c_plf_mi_shadow_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261223-01（方案A）：盘立方影子映射表已建且被换月事件视图真实引用，规则口径钉死。
+
+    防「表建了没人读」与「规则被悄悄改参数」：
+      1. l3_ref.plf_mi_map / l3_ref.v_plf_mi_roll_events 存在；
+      2. 视图定义真引用 plf_mi_map；
+      3. 近 30 日 rule_k=2 且 rule_version='plf_vol_max_k2_v1'（实证 98.33% 口径）；
+      4. 近 30 日白名单品种覆盖率 >= 95%（窗口化查询，禁止全表 GROUP BY）。
+    """
+    try:
+        wired = c.scalar("""
+            SELECT count(*) FROM pg_views
+            WHERE schemaname='l3_ref' AND viewname='v_plf_mi_roll_events'
+              AND replace(lower(definition), ' ', '') LIKE '%l3_ref.plf_mi_map%'
+        """)
+        tbl = c.scalar("""
+            SELECT count(*) FROM information_schema.tables
+            WHERE table_schema='l3_ref' AND table_name='plf_mi_map'
+        """)
+        if not tbl or not wired:
+            return False, "影子表存在且被换月事件视图真实引用", \
+                f"table={tbl} view_ref={wired}", "缺表或视图未引用 plf_mi_map"
+        wl = sorted(c.whitelist)
+        stat = c.rows("""
+            SELECT count(*) FILTER (WHERE rule_k = 2
+                                     AND rule_version = 'plf_vol_max_k2_v1') AS n_ok,
+                   count(*) AS n_all,
+                   count(DISTINCT product) AS n_prod
+            FROM l3_ref.plf_mi_map
+            WHERE trade_date >= CURRENT_DATE - 30
+              AND product = ANY(:wl)
+        """, wl=wl)
+        n_ok, n_all, n_prod = stat[0]
+        ok = (n_all > 0 and n_ok == n_all and n_prod >= max(1, int(len(wl) * 0.95)))
+        return ok, "影子表被换月视图真实引用且近30日规则口径=vol_max K=2、覆盖>=95%白名单", \
+            f"口径合规 {n_ok}/{n_all} 行, 品种 {n_prod}/{len(wl)}", (
+                "" if ok else "规则口径漂移或近30日覆盖不足；执行 scripts/ops/build_plf_mi_map.py --apply")
+    except Exception as exc:  # noqa: BLE001
+        return False, "影子表被换月视图真实引用且规则口径钉死", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
+def _c_plf_mi_shadow_fresh(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261223-01（方案A）：影子映射表最新交易日追平 contract_daily，且覆盖全部白名单。"""
+    try:
+        wl = sorted(c.whitelist)
+        src_d = c.scalar("""
+            SELECT max(trade_date) FROM l0_raw.contract_daily
+            WHERE product = ANY(:wl) AND trade_date <= CURRENT_DATE
+        """, wl=wl)
+        m = c.rows("""
+            SELECT max(trade_date), count(DISTINCT product) FILTER (WHERE trade_date = (SELECT max(trade_date) FROM l3_ref.plf_mi_map))
+            FROM l3_ref.plf_mi_map WHERE product = ANY(:wl)
+        """, wl=wl)
+        map_d, n_prod = m[0]
+        ok = (src_d is not None and map_d == src_d and n_prod >= len(wl))
+        return ok, "影子映射最新日 == contract_daily 最新日且覆盖全部白名单", \
+            f"map={map_d}({n_prod}/{len(wl)}) vs src={src_d}", (
+                "" if ok else "影子层未追平；收盘后执行 scripts/ops/build_plf_mi_map.py --apply")
+    except Exception as exc:  # noqa: BLE001
+        return False, "影子映射最新日追平 contract_daily", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -15521,6 +15585,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261210-04：跨周期校验 timestamptz 显式写法防回退（516s 慢查询）。
     ("DATA-CROSS-TF-CHUNK-PRUNE", "跨周期校验显式 timestamptz 目标戳（chunk 剪枝生效）",
      "block", _c_cross_tf_chunk_prune),
+    # CL-20261223-01：盘立方主连换月影子对齐层（方案A）——真实引用+口径钉死+新鲜度。
+    ("PLF-MI-SHADOW-WIRED", "盘立方影子映射被换月视图真实引用且规则口径 vol_max K=2",
+     "block", _c_plf_mi_shadow_wired),
+    ("PLF-MI-SHADOW-FRESH", "盘立方影子映射最新日追平 contract_daily 且覆盖白名单",
+     "warn", _c_plf_mi_shadow_fresh),
 ]
 
 
