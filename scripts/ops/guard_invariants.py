@@ -15049,7 +15049,7 @@ def _c_flow_margin_caliber(c: Ctx) -> tuple[bool, str, str, str]:
         n_all, avg_m, ao, fu = stat[0]
         psrc = (_REPO_ROOT / "app/strategies/flow/params.py").read_text(
             encoding="utf-8", errors="ignore")
-        code_ok = ("MARGIN_RATE_SNAPSHOT_20261204" in psrc and "'AO': 0.12" in psrc
+        code_ok = ("MARGIN_RATE_SNAPSHOT_20261204" in psrc and '"AO": 0.12' in psrc
                    and "禁止回退统一 10%" in psrc)
         ok = (n_all == len(wl) and avg_m is not None
               and abs(float(avg_m) - 0.14605) < 0.0005
