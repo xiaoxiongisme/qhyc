@@ -14994,6 +14994,102 @@ def _c_ops_plf_mi_auto_wired(c: Ctx) -> tuple[bool, str, str, str]:
             f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
+def _c_flow_overlay_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261223-05：路径 A/B 叠加视图真实引用影子换月视图与分档画像表，防「表建了没人读」。"""
+    try:
+        v = c.scalar("""
+            SELECT count(*) FROM pg_views
+            WHERE schemaname='l3_ref' AND viewname='v_flow_roll_overlay'
+              AND replace(lower(definition),' ','') LIKE '%v_plf_mi_roll_events%'
+              AND replace(lower(definition),' ','') LIKE '%flow_roll_gap_profile%'
+        """)
+        tbls = c.scalar("""
+            SELECT count(*) FROM information_schema.tables
+            WHERE table_schema='l3_ref'
+              AND table_name IN ('flow_margin_snapshot','flow_roll_gap_profile','flow_params')
+        """)
+        data_src = (_REPO_ROOT / "app/strategies/flow/data.py").read_text(
+            encoding="utf-8", errors="ignore")
+        code_wired = all(k in data_src for k in (
+            "v_plf_mi_roll_events", "flow_roll_gap_profile", "flow_margin_snapshot"))
+        if not v or tbls != 3 or not code_wired:
+            return False, "叠加视图与取数源码真实引用影子换月视图+分档表+保证金快照", \
+                f"view={v} tables={tbls}/3 code_wired={code_wired}", \
+                "缺表/视图未引用/取数层未引用；检查 migrations/120 与 app/strategies/flow/data.py"
+        wl = sorted(c.whitelist)
+        stat = c.rows("""
+            SELECT count(*) FILTER (WHERE gap_p90 IS NOT NULL) AS n_ok,
+                   count(*) AS n_all,
+                   count(*) FILTER (WHERE window_days =
+                       CASE WHEN gap_p90 >= 0.05 THEN 3
+                            WHEN gap_p90 >= 0.01 THEN 2 ELSE 1 END) AS n_tier
+            FROM l3_ref.flow_roll_gap_profile WHERE product = ANY(:wl)
+        """, wl=wl)
+        n_ok, n_all, n_tier = stat[0]
+        ok = (n_all >= int(len(wl) * 0.95) and n_ok == n_all and n_tier == n_all)
+        return ok, "分档画像覆盖>=95%白名单且 W 与 gap_p90 分档一致", \
+            f"gap_p90={n_ok}/{n_all}, 分档合规={n_tier}/{n_all}, 白名单={len(wl)}", (
+                "" if ok else "画像缺失或分档漂移；执行 scripts/ops/build_flow_gap_profile.py --apply")
+    except Exception as exc:  # noqa: BLE001
+        return False, "路径 A/B 叠加真实引用", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
+def _c_flow_margin_caliber(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261223-05：用户保证金率快照口径钉死（38 品种均值 14.61%，AO=12% 兜底）。"""
+    try:
+        wl = sorted(c.whitelist)
+        stat = c.rows("""
+            SELECT count(*) AS n_all,
+                   avg(margin_rate) AS avg_m,
+                   max(margin_rate) FILTER (WHERE variety_code='AO') AS ao,
+                   max(margin_rate) FILTER (WHERE variety_code='FU') AS fu
+            FROM l3_ref.flow_margin_snapshot WHERE variety_code = ANY(:wl)
+        """, wl=wl)
+        n_all, avg_m, ao, fu = stat[0]
+        psrc = (_REPO_ROOT / "app/strategies/flow/params.py").read_text(
+            encoding="utf-8", errors="ignore")
+        code_ok = ("MARGIN_RATE_SNAPSHOT_20261204" in psrc and "'AO': 0.12" in psrc
+                   and "禁止回退统一 10%" in psrc)
+        ok = (n_all == len(wl) and avg_m is not None
+              and abs(float(avg_m) - 0.14605) < 0.0005
+              and ao is not None and abs(float(ao) - 0.12) < 1e-9
+              and fu is not None and abs(float(fu) - 0.29) < 1e-9
+              and code_ok)
+        return ok, "用户保证金率快照覆盖全白名单且均值14.605%、AO=12%、FU=29%，源码口径一致", \
+            f"n={n_all}/{len(wl)}, 均值={None if avg_m is None else round(float(avg_m), 5)}, " \
+            f"AO={ao}, FU={fu}, code_ok={code_ok}", (
+                "" if ok else "保证金率口径漂移（禁止统一10%或数据库多空分开均值）")
+    except Exception as exc:  # noqa: BLE001
+        return False, "用户保证金率快照口径钉死", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
+def _c_flow_exec_gate(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261223-05：流畅策略默认隔离，不接实盘下单/生产调度，且门禁代码存在。"""
+    try:
+        n_on = c.scalar("SELECT count(*) FROM l3_ref.flow_params WHERE execution_enabled = true")
+        n_task = c.scalar("""
+            SELECT count(*) FROM ops.scheduled_task
+            WHERE enabled = true AND (task_id LIKE 'flow%' OR name LIKE 'flow%')
+        """)
+        adp = (_REPO_ROOT / "app/strategies/flow/adapter.py").read_text(
+            encoding="utf-8", errors="ignore")
+        prm = (_REPO_ROOT / "app/strategies/flow/params.py").read_text(
+            encoding="utf-8", errors="ignore")
+        gate_ok = ("FLOW-EXEC-GATE" in adp and "assert_execution_allowed" in adp
+                   and "execution_enabled: bool = False" in prm
+                   and "paper_only: bool = True" in prm
+                   and "require_pre_entry_proof: bool = True" in prm)
+        ok = n_on == 0 and n_task == 0 and gate_ok
+        return ok, "流畅策略 execution_enabled 全 false、无生产调度、门禁代码在位", \
+            f"enabled_params={n_on}, flow_tasks={n_task}, gate_code={gate_ok}", (
+                "" if ok else "隔离被打破：须另立CL并过事前信号关后才允许实盘启用")
+    except Exception as exc:  # noqa: BLE001
+        return False, "流畅策略实盘门禁", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -15697,6 +15793,13 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261223-03：影子层每日自动刷新调度 + 异常不吞 returncode。
     ("OPS-PLF-MI-AUTO-WIRED", "影子层自动刷新已挂 crontab 且异常不吞 returncode",
      "block", _c_ops_plf_mi_auto_wired),
+    # CL-20261223-05：流畅趋势 + 路径 A/B 叠加策略模块（真实引用 + 口径钉死 + 实盘隔离）
+    ("FLOW-OVERLAY-WIRED", "路径A/B叠加视图与取数层真实引用影子换月视图、分档画像与保证金快照",
+     "block", _c_flow_overlay_wired),
+    ("FLOW-MARGIN-CALIBER", "用户保证金率快照口径钉死（38品种均值14.61%、AO=12%、FU=29%）",
+     "block", _c_flow_margin_caliber),
+    ("FLOW-EXEC-GATE", "流畅策略默认隔离：execution_enabled全false、无生产调度、门禁代码在位",
+     "block", _c_flow_exec_gate),
 ]
 
 
