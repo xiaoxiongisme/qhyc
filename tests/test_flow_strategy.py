@@ -28,7 +28,7 @@ def test_margin_snapshot_caliber():
     m = MARGIN_RATE_SNAPSHOT_20261204
     assert len(m) == 38
     assert m["AO"] == 0.12
-    assert abs(np.mean(list(m.values())) - 0.14605) < 1e-6
+    assert abs(np.mean(list(m.values())) - 0.1460526315789474) < 1e-6
     assert margin_rate_of("MA") == 0.15
     with pytest.raises(KeyError, match="fail-loud"):
         margin_rate_of("XX")          # 禁止静默回退统一 10%

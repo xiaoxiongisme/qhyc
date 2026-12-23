@@ -136,12 +136,9 @@ def zigzag_pivots(
                 pivots.append(_pivot(ext_idx, "H", True))
                 ext_idx, ext_px, trend, pending_kind = i, c, -1, "L"
             else:
-                # 尚未选定方向：把起点极值往更有利的一侧挪（仍只吃历史）
-                if c > ext_px:
-                    ext_idx, ext_px = i, c
-                elif c < ext_px:
-                    ext_idx, ext_px = i, c
-            continue
+                # 尚未选定方向：起点锚定在 index 0，不随每根 bar 漂移，
+                # 否则单边每根涨幅 < reversal_pct 时永远无法确认初始方向。
+                continue
 
         if trend == 1:
             if c > ext_px:

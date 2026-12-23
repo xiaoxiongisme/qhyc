@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS l3_ref.flow_margin_snapshot (
     PRIMARY KEY (variety_code)
 );
 
-INSERT INTO l3_ref.flow_margin_snapshot (variety_code, margin_rate, source) VALUES
+INSERT INTO l3_ref.flow_margin_snapshot (variety_code, margin_rate) VALUES
     ('A', 0.12), ('AO', 0.12), ('AP', 0.16), ('BR', 0.22), ('BU', 0.22),
     ('C', 0.10), ('CF', 0.13), ('EB', 0.16), ('EG', 0.16), ('FG', 0.16),
     ('FU', 0.29), ('HC', 0.11), ('I', 0.14), ('JD', 0.13), ('JM', 0.20),
