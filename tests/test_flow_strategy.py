@@ -135,3 +135,20 @@ def test_overlay_order_and_gate():
     assert "FLOW-EXEC-GATE" in intents[0].reason
     with pytest.raises(ValueError, match="非 READY"):
         to_execution_order_intent(intents[0], "MA2601", "CZCE")
+
+
+def test_overlay_fail_closed_on_missing_roll_price():
+    """CL-20261223-06：缺新旧合约收盘价时默认 fail-loud，显式 exclude 才 fail-closed 剔除段。"""
+    from app.strategies.flow.segments import FlowSegment
+    days = [date(2026, 1, 1) + timedelta(days=i) for i in range(20)]
+    seg = FlowSegment("MA", 0, 10, 1, 2000.0, 2060.0, 10, 0.03, 0.20,
+                      0.98, 0.90, 0.001, True, days[0], days[10])
+    bad = RollEvent(days[5], "MA", "MA2601", "MA2605", None, 2460.0)
+    with pytest.raises(ValueError, match="fail-loud"):
+        overlay_segments([seg], {"MA": [bad]}, days, {"MA": 0.0504},
+                         PRESET_FLOW_15_PLF, margin_overrides={"MA": 0.15})
+    res = overlay_segments([seg], {"MA": [bad]}, days, {"MA": 0.0504},
+                           PRESET_FLOW_15_PLF, margin_overrides={"MA": 0.15},
+                           fail_closed_on_missing_price=True)
+    assert len(res.a_only_adjusted) == 0 and len(res.adjusted) == 0
+    assert len(res.blocked) == 1 and res.blocked[0]["reason"] == "ROLL_PRICE_MISSING"

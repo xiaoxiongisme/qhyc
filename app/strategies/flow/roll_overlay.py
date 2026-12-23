@@ -179,6 +179,7 @@ def overlay_segments(
     params: FlowParams,
     *,
     margin_overrides: dict[str, float] | None = None,
+    fail_closed_on_missing_price: bool = False,
 ) -> OverlayResult:
     """先 B 过滤、再 A 纠偏的叠加主入口（纯函数）。
 
@@ -206,6 +207,15 @@ def overlay_segments(
         seg_days = _dates_between(td, s_date, e_date)
         # ---- 路径 A：对全部段独立按真实价差纠偏（四象限 A_only 需要它）----
         in_seg = [e for e in events if s_date < e.trade_date <= e_date]
+        if (fail_closed_on_missing_price and params.path_a_enabled and in_seg
+                and any(e.from_close is None or e.to_close is None for e in in_seg)):
+            # 缺新旧合约收盘价：不臆造价差，fail-closed 剔除该段（B0 基准仍保留）
+            res.blocked.append({
+                "segment": seg.as_dict(), "reason": "ROLL_PRICE_MISSING",
+                "window_days": w,
+                "missing_events": [f"{e.product}@{e.trade_date}" for e in in_seg
+                                   if e.from_close is None or e.to_close is None]})
+            continue
         mr = margin_rate_of(prod, margin_overrides)
         base_ret = seg.return_pct
         real_ret, adj = base_ret, 0.0

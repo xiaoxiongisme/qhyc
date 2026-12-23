@@ -107,7 +107,7 @@ def _pervar_stats(all_segments, by_prod: dict[str, pd.DataFrame]) -> list[dict]:
 
 def _run_one(key: str, *, by_prod: dict[str, pd.DataFrame], raw: pd.DataFrame,
              margins: dict, roll_events, trading_days, gap_profile: dict,
-             args, bars_source: str) -> dict:
+             args, bars_source: str, missing_price_events: list[dict]) -> dict:
     params = PRESETS[key]
     all_segments = []
     for prod, df in sorted(by_prod.items()):
@@ -119,6 +119,7 @@ def _run_one(key: str, *, by_prod: dict[str, pd.DataFrame], raw: pd.DataFrame,
     overlay = overlay_segments(
         all_segments, roll_events, trading_days, gap_profile, params,
         margin_overrides=margins,
+        fail_closed_on_missing_price=(args.roll_price_missing == "exclude"),
     )
     cmp = compare_paths(all_segments, overlay, total_bars=len(raw))
     return {
@@ -133,6 +134,12 @@ def _run_one(key: str, *, by_prod: dict[str, pd.DataFrame], raw: pd.DataFrame,
         "compare": cmp,
         "blocked_reasons": dict(Counter(b["reason"] for b in overlay.blocked)),
         "pervar": _pervar_stats(all_segments, by_prod),
+        "data_quality": {
+            "roll_price_missing_policy": args.roll_price_missing,
+            "roll_price_missing_events": missing_price_events,
+            "segments_excluded_roll_price_missing":
+                sum(1 for b in overlay.blocked if b["reason"] == "ROLL_PRICE_MISSING"),
+        },
         "params": params.as_dict(),
     }
 
@@ -152,6 +159,9 @@ def main() -> int:
     ap.add_argument("--out", default=None, help="JSON 输出路径（仅汇总统计）；不传则打到 stdout")
     ap.add_argument("--inject-baseline", action="store_true",
                     help="将 plf 基准汇总统计注入 l3_ref.flow_plf_baseline（仅汇总，不含K线）")
+    ap.add_argument("--roll-price-missing", choices=("fail", "exclude"), default="fail",
+                    help="换月事件缺新旧合约收盘价时：fail=抛错(默认)；"
+                         "exclude=不臆造价差并 fail-closed 剔除受影响段（仅在输出显式记录）")
     args = ap.parse_args()
 
     keys = ([k.strip() for k in args.multi_preset.split(",") if k.strip()]
@@ -213,10 +223,17 @@ def main() -> int:
             raw = raw[raw["_date"] <= args.end]
         by_prod = {p: g.sort_values("bucket") for p, g in raw.groupby("product")}
 
+        missing_price_events = [
+            {"product": e.product, "trade_date": str(e.trade_date),
+             "from_contract": e.from_contract, "to_contract": e.to_contract}
+            for evs in roll_events.values() for e in evs
+            if e.from_close is None or e.to_close is None
+        ]
         results = {
             k: _run_one(k, by_prod=by_prod, raw=raw, margins=margins,
                         roll_events=roll_events, trading_days=trading_days,
-                        gap_profile=gap_profile, args=args, bars_source=bars_source)
+                        gap_profile=gap_profile, args=args, bars_source=bars_source,
+                        missing_price_events=missing_price_events)
             for k in keys
         }
         out = {
@@ -224,6 +241,10 @@ def main() -> int:
             "NOTE": "等权单利、段可能重叠、未扣手续费滑点，不是可实盘净值；逐根K线未落盘",
             "bars_source": bars_source,
             "start": str(args.start), "end": str(args.end or "latest"),
+            "data_quality": {
+                "roll_price_missing_policy": args.roll_price_missing,
+                "roll_price_missing_events": missing_price_events,
+            },
             "presets": results,
         }
         if args.inject_baseline:
