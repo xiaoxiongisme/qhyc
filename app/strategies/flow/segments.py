@@ -188,7 +188,7 @@ def scan_flow_segments(
 
     for left, right in zip(pivots, pivots[1:]):
         s, e = int(left["index"]), int(right["index"])
-        if e <= s or (e - s) > params.max_bars:
+        if (e - s) < 2 or (e - s) > params.max_bars:
             continue
         seg = a[s:e + 1]
         side = 1 if a[e] > a[s] else -1

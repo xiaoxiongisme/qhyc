@@ -58,10 +58,18 @@ def _date(v) -> date:
     return v.date() if hasattr(v, "date") else date.fromisoformat(str(v)[:10])
 
 
-def _load_bars_stdin() -> pd.DataFrame:
+#: 盘立方 MI 会话网格标签（与服务器 l1_mkt.bar_60m 一致；
+#: 早期约 718 个交易日存在 09:30/10:45/13:45/14:45 非网格切桶，须按基准口径剔除）
+PLF_MAIN_GRID = frozenset(
+    {"10:00", "11:15", "14:15", "15:00", "22:00", "23:00", "23:30",
+     "00:00", "01:00", "02:00", "02:30"})
+
+
+def _load_bars_stdin(*, main_grid_only: bool = True) -> tuple[pd.DataFrame, int]:
     """从 stdin 读盘立方 MI 小时线内存管道；格式 H|product|end_time+1(UTC epoch 秒)|close。
 
     ⚠️ 逐根 K 线只驻留内存，绝不写盘、不进输出 JSON、不进数据库。
+    返回 ``(会话网格 DataFrame, 被剔除的非网格根数)``。
     """
     rows = []
     for line in sys.stdin:
@@ -80,7 +88,13 @@ def _load_bars_stdin() -> pd.DataFrame:
     # 盘立方 end_time+1 是收盘时刻的 UTC epoch；转北京时间得到会话网格标签
     df["bucket"] = (pd.to_datetime(df["_epoch"], unit="s", utc=True)
                     .dt.tz_convert("Asia/Shanghai").dt.tz_localize(None))
-    return df.drop(columns=["_epoch"])
+    df = df.drop(columns=["_epoch"])
+    n_off_grid = 0
+    if main_grid_only:
+        off = ~df["bucket"].dt.strftime("%H:%M").isin(PLF_MAIN_GRID)
+        n_off_grid = int(off.sum())
+        df = df[~off]
+    return df, n_off_grid
 
 
 def _pervar_stats(all_segments, by_prod: dict[str, pd.DataFrame]) -> list[dict]:
@@ -162,6 +176,9 @@ def main() -> int:
     ap.add_argument("--roll-price-missing", choices=("fail", "exclude"), default="fail",
                     help="换月事件缺新旧合约收盘价时：fail=抛错(默认)；"
                          "exclude=不臆造价差并 fail-closed 剔除受影响段（仅在输出显式记录）")
+    ap.add_argument("--keep-off-grid", action="store_true",
+                    help="保留盘立方早期非会话网格切桶（09:30/10:45/13:45/14:45）；"
+                         "默认剔除以对齐锁定基准")
     args = ap.parse_args()
 
     keys = ([k.strip() for k in args.multi_preset.split(",") if k.strip()]
@@ -182,6 +199,7 @@ def main() -> int:
     url = (f"postgresql+psycopg2://{quote(d['user'])}:{quote(d['password'])}"
            f"@{d['host']}:{d['port']}/{d['dbname']}")
     engine = create_engine(url, pool_pre_ping=True)
+    n_off_grid = 0
     try:
         with SASession(engine) as s:
             whitelist = load_whitelist(s)
@@ -190,8 +208,8 @@ def main() -> int:
             trading_days = load_trading_days(s, args.start, args.end)
             roll_events = load_roll_events(s, whitelist, args.start, args.end)
             if args.bars_stdin:
-                raw = _load_bars_stdin()
-                bars_source = "plf_mi_stdin_memory(end_time+1)"
+                raw, n_off_grid = _load_bars_stdin(main_grid_only=not args.keep_off_grid)
+                bars_source = "plf_mi_stdin_memory(end_time+1,main_grid)"
             elif args.bars_csv:
                 raw = pd.read_csv(args.bars_csv)
                 if not {"product", "bucket", "close"}.issubset(raw.columns):
@@ -242,6 +260,8 @@ def main() -> int:
             "bars_source": bars_source,
             "start": str(args.start), "end": str(args.end or "latest"),
             "data_quality": {
+                "main_grid_only": args.bars_stdin and not args.keep_off_grid,
+                "off_grid_bars_excluded": n_off_grid,
                 "roll_price_missing_policy": args.roll_price_missing,
                 "roll_price_missing_events": missing_price_events,
             },
