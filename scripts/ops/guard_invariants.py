@@ -14893,6 +14893,107 @@ def _c_plf_mi_shadow_fresh(c: Ctx) -> tuple[bool, str, str, str]:
             f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
+def _c_contract_daily_clean(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261223-02：contract_daily 年份错标与别名重复行已单列工单并清理源表。
+
+    1. 隔离表 l0_raw.contract_daily_dq_quarantine 存在（可回滚）；
+    2. l0_raw.data_quality_flag 已单列 contract_year_mismatch / contract_alias_duplicate
+       两类工单（suspect 保留复核单独记录）；
+    3. 近 30 日窗口内无强证据年份错标、无 5 位短码别名重复（窗口化，禁全表 GROUP BY）。
+    """
+    try:
+        q = c.scalar("""
+            SELECT count(*) FROM information_schema.tables
+            WHERE table_schema='l0_raw' AND table_name='contract_daily_dq_quarantine'
+        """)
+        reasons = {r[0] for r in c.rows("""
+            SELECT reason FROM l0_raw.data_quality_flag
+            WHERE table_name='l0_raw.contract_daily'
+              AND reason IN ('contract_year_mismatch','contract_year_suspect','contract_alias_duplicate')
+            GROUP BY 1
+        """)}
+        bad = c.scalar("""
+            WITH d AS (
+                SELECT symbol, product, trade_date, open, high, low, close, volume, oi,
+                    CASE
+                        WHEN symbol ~ '[0-9]{4}$' THEN substring(symbol from '([0-9]{4})$')
+                        WHEN symbol ~ '[0-9]{3}$' THEN
+                            (floor(extract(year from trade_date)/10)::int % 10)::text
+                            || substring(symbol from '([0-9]{3})$')
+                        ELSE NULL END AS n4
+                FROM l0_raw.contract_daily
+                WHERE trade_date >= CURRENT_DATE - 30
+            ), e AS (
+                SELECT *, (n4::int/100 + 2000) AS yy, (n4::int % 100) AS mm
+                FROM d WHERE n4 IS NOT NULL AND symbol !~ '(888|9998|9999)$'
+            ), mirror AS (
+                SELECT product, trade_date, open, high, low, close, volume, oi,
+                       bool_or(yy BETWEEN extract(year from trade_date)::int - 3
+                                      AND extract(year from trade_date)::int + 2
+                               AND mm BETWEEN 1 AND 12) AS has_good
+                FROM e GROUP BY 1,2,3,4,5,6,7,8
+            )
+            SELECT count(*) FROM e x
+            LEFT JOIN mirror m USING (product, trade_date, open, high, low, close, volume, oi)
+            WHERE (x.mm NOT BETWEEN 1 AND 12
+                   OR x.yy < extract(year from trade_date)::int - 3
+                   OR x.yy > extract(year from trade_date)::int + 3
+                   OR (x.yy = extract(year from trade_date)::int + 3
+                       AND coalesce(m.has_good, false)))
+               OR (x.yy BETWEEN extract(year from trade_date)::int - 3
+                            AND extract(year from trade_date)::int + 2
+                   AND x.mm BETWEEN 1 AND 12
+                   AND length(x.symbol) = 5
+                   AND EXISTS (SELECT 1 FROM e y
+                               WHERE y.product = x.product AND y.trade_date = x.trade_date
+                                 AND y.n4 = x.n4 AND length(y.symbol) = 6))
+        """)
+        need = {"contract_year_mismatch", "contract_alias_duplicate"}
+        ok = q >= 1 and need <= reasons and bad == 0
+        return ok, "contract_daily 年份错标/别名重复已单列工单且近 30 日无脏行", \
+            f"quarantine={q} reasons={sorted(reasons)} bad_30d={bad}", \
+            ("" if ok else "运行 scripts/ops/fix_contract_daily_dq.py --apply 修复源表")
+    except Exception as exc:  # noqa: BLE001
+        return False, "contract_daily 无年份错标与别名重复", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
+def _c_ops_plf_mi_auto_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261223-03：盘立方影子层自动刷新已挂 crontab 且异常不吞 returncode。
+
+    1. 字典 cron_plf_mi_map_daily enabled=true、executor=crontab、schedule 钉死；
+    2. 近 7 日有 success 流水且 task_runner 回填的 host_cron 与字典 schedule 一致；
+    3. 近 7 日不存在 status=success 但 exit_code<>0 的吞码假绿流水。
+    """
+    try:
+        d = c.rows("""
+            SELECT enabled::text, executor, schedule
+            FROM ops.scheduled_task WHERE task_id='cron_plf_mi_map_daily'
+        """)
+        if not d:
+            return False, "自动刷新任务已登记", "缺字典行", "补 ops.scheduled_task 行"
+        enabled, executor, schedule = d[0]
+        r = c.rows("""
+            SELECT count(*) FILTER (WHERE status='success' AND exit_code=0
+                                     AND payload->>'host_cron' = :sched) AS n_ok,
+                   count(*) FILTER (WHERE status='success'
+                                     AND (exit_code IS NULL OR exit_code <> 0)) AS n_swallow
+            FROM ops.scheduled_task_run
+            WHERE task_id='cron_plf_mi_map_daily'
+              AND started_at >= now() - interval '7 days'
+        """, sched=schedule)
+        n_ok, n_swallow = r[0]
+        ok = (enabled in ("t", "true", "1") and executor == "crontab"
+              and schedule == "45 18 * * 1-5" and n_ok >= 1 and n_swallow == 0)
+        return (ok, "影子层自动刷新已挂 crontab 且异常不吞 returncode",
+                f"enabled={enabled} executor={executor} schedule={schedule} "
+                f"ok_runs_7d={n_ok} swallowed_rc={n_swallow}",
+                "" if ok else "检查 crontab / ops.scheduled_task 与 task_runner 退出码传播")
+    except Exception as exc:  # noqa: BLE001
+        return False, "影子层自动刷新已挂 crontab 且异常不吞 returncode", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -15590,6 +15691,12 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_plf_mi_shadow_wired),
     ("PLF-MI-SHADOW-FRESH", "盘立方影子映射最新日追平 contract_daily 且覆盖白名单",
      "warn", _c_plf_mi_shadow_fresh),
+    # CL-20261223-02：源表年份错标与别名重复行单列工单并修复（窗口化断言）。
+    ("DATA-CONTRACT-DAILY-CLEAN", "contract_daily 年份错标/别名重复已单列工单且近30日无脏行",
+     "block", _c_contract_daily_clean),
+    # CL-20261223-03：影子层每日自动刷新调度 + 异常不吞 returncode。
+    ("OPS-PLF-MI-AUTO-WIRED", "影子层自动刷新已挂 crontab 且异常不吞 returncode",
+     "block", _c_ops_plf_mi_auto_wired),
 ]
 
 
