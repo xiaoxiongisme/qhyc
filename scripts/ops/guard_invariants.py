@@ -14835,7 +14835,7 @@ def _c_plf_mi_shadow_wired(c: Ctx) -> tuple[bool, str, str, str]:
     防「表建了没人读」与「规则被悄悄改参数」：
       1. l3_ref.plf_mi_map / l3_ref.v_plf_mi_roll_events 存在；
       2. 视图定义真引用 plf_mi_map；
-      3. 近 30 日 rule_k=2 且 rule_version='plf_vol_max_k2_v1'（实证 98.33% 口径）；
+      3. 近 30 日 rule_k=2 且 rule_version='plf_vol_max_k2_v2'（CL-20261223-04 阈值 +2→+3）；
       4. 近 30 日白名单品种覆盖率 >= 95%（窗口化查询，禁止全表 GROUP BY）。
     """
     try:
@@ -14853,8 +14853,8 @@ def _c_plf_mi_shadow_wired(c: Ctx) -> tuple[bool, str, str, str]:
                 f"table={tbl} view_ref={wired}", "缺表或视图未引用 plf_mi_map"
         wl = sorted(c.whitelist)
         stat = c.rows("""
-            SELECT count(*) FILTER (WHERE rule_k = 2
-                                     AND rule_version = 'plf_vol_max_k2_v1') AS n_ok,
+            SELECT                    count(*) FILTER (WHERE rule_k = 2
+                                     AND rule_version = 'plf_vol_max_k2_v2') AS n_ok,
                    count(*) AS n_all,
                    count(DISTINCT product) AS n_prod
             FROM l3_ref.plf_mi_map

@@ -15,6 +15,8 @@
 * 本脚本是**影子对齐层**，只写 l3_ref.plf_mi_map；绝不改动生产 X888 采集、
   l0_raw / l1_mkt / l2_adj、V5X 实盘回测与任何生产调度。
 * 数据源只用服务器已有的 l0_raw.contract_daily（不调用盘立方客户端、不保存 K 线）。
+* CL-20261223-04：未来年份过滤阈值由 +2 放宽至 +3，纳入 SC 原油 3 年远月
+  （CL-20261223-02 已单列 contract_year_suspect 工单确认系真实挂牌）。
 * 写入窗口内先 DELETE 再 INSERT，保证幂等重跑。
 
 用法
@@ -39,7 +41,7 @@ from psycopg2.extras import execute_values
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from pgconn import add_conn_args, conn_from_args  # noqa: E402
 
-RULE_VERSION = "plf_vol_max_k2_v1"
+RULE_VERSION = "plf_vol_max_k2_v2"  # CL-20261223-04：未来年份过滤阈值 +2→+3
 CONFIRM_K = 2
 NUM_SUFFIX = re.compile(r"(\d{3,4})$")
 EXCLUDE_SUFFIX = re.compile(r"(888|9998|9999)$")
@@ -157,9 +159,10 @@ def main() -> int:
                 continue
             yy = int(norm[-4:-2]) + 2000
             mm = int(norm[-2:])
-            # 剔除年份错标脏行：未来 >2 年（如 2017 年的 MA2705）、过期 >3 年
-            # （如 2025 年的 FG1601，与 FG2601 几乎同量同价重复）；不误伤合法在交易合约
-            if not (1 <= mm <= 12) or yy > td.year + 2 or yy < td.year - 3:
+            # 剔除年份错标脏行：未来 >3 年、过期 >3 年（与 CL-20261223-02 源表修复口径一致）。
+            # 未来恰好 3 年（如 SC 原油 3 年远月，CL-20261223-02 实证 1,539 行系真实挂牌、
+            # 成交 1~18 手）不再误滤；强证据错标行已在源表修复中隔离删除，无需 +2 保守阈值。
+            if not (1 <= mm <= 12) or yy > td.year + 3 or yy < td.year - 3:
                 continue
             key = (product, td)
             slot = by_pd.setdefault(key, {})
