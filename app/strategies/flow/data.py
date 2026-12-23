@@ -88,8 +88,8 @@ def load_roll_events(
                    symbol, trade_date, close
             FROM l0_raw.contract_daily
             WHERE product = ANY(:prods)
-              AND (:s IS NULL OR trade_date >= :s)
-              AND (:e IS NULL OR trade_date <= :e)
+              AND (:start IS NULL OR trade_date >= :start)
+              AND (:end IS NULL OR trade_date <= :end)
             ORDER BY symbol, trade_date, version DESC, created_at DESC
         )
         SELECT ev.trade_date, ev.product, ev.from_contract, ev.to_contract,
@@ -98,12 +98,12 @@ def load_roll_events(
         LEFT JOIN cd fc ON fc.symbol = ev.from_contract AND fc.trade_date = ev.trade_date
         LEFT JOIN cd tc ON tc.symbol = ev.to_contract   AND tc.trade_date = ev.trade_date
         WHERE ev.product = ANY(:prods)
-          AND (:s IS NULL OR ev.trade_date >= :s)
-          AND (:e IS NULL OR ev.trade_date <= :e)
+          AND (:start IS NULL OR ev.trade_date >= :start)
+          AND (:end IS NULL OR ev.trade_date <= :end)
         ORDER BY ev.product, ev.trade_date
     """
     rows = session.execute(text(sql), {
-        "prods": prods, "s": start, "e": end,
+        "prods": prods, "start": start, "end": end,
     }).fetchall()
     out: dict[str, list[RollEvent]] = {p: [] for p in prods}
     for dt, prod, frm, to, fc, tc, ver in rows:
@@ -136,11 +136,11 @@ def load_hourly_bars(
     """
     params: dict[str, Any] = {"sym": symbol}
     if start is not None:
-        sql += " AND bucket >= :s::timestamp"
+        sql += " AND bucket >= CAST(:s AS timestamp)"
         params["s"] = start.isoformat()
     if end is not None:
         # end 当日最后一个夜盘桶可到次日 02:30，故上界放宽 1 天
-        sql += " AND bucket < (:e::date + interval '2 days')"
+        sql += " AND bucket < (CAST(:e AS date) + interval '2 days')"
         params["e"] = end.isoformat()
     sql += " ORDER BY bucket"
     df = pd.read_sql(text(sql), session.bind, params=params)

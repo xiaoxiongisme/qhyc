@@ -20,9 +20,11 @@ import sys
 from collections import Counter
 from datetime import date
 from pathlib import Path
+from urllib.parse import quote
 
 import pandas as pd
-import psycopg2
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session as SASession
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -69,43 +71,47 @@ def main() -> int:
         raise ValueError("[fail-loud] plf 基准必须提供 --bars-csv；"
                          "服务器 l1_mkt.bar_60m 是 888 口径，不可冒充盘立方基准")
 
-    conn = psycopg2.connect(**conn_from_args(args))
+    d = conn_from_args(args)
+    url = (f"postgresql+psycopg2://{quote(d['user'])}:{quote(d['password'])}"
+           f"@{d['host']}:{d['port']}/{d['dbname']}")
+    engine = create_engine(url, pool_pre_ping=True)
     try:
-        whitelist = load_whitelist(conn)
-        margins = load_margin_rates(conn, whitelist)
-        gap_profile = load_gap_profile(conn, whitelist)
-        trading_days = load_trading_days(conn, args.start, args.end)
-        roll_events = load_roll_events(conn, whitelist, args.start, args.end)
-        if args.bars_csv:
-            raw = pd.read_csv(args.bars_csv)
-            if not {"product", "bucket", "close"}.issubset(raw.columns):
-                raise ValueError("[fail-loud] --bars-csv 需含 product,bucket,close 列")
-            raw = raw[raw["product"].isin(whitelist)]
-            raw["bucket"] = pd.to_datetime(raw["bucket"])
-            raw["close"] = raw["close"].astype(float)
-            raw["_date"] = raw["bucket"].dt.date
-            if args.start:
-                raw = raw[raw["_date"] >= args.start]
-            if args.end:
-                raw = raw[raw["_date"] <= args.end]
-            by_prod = {p: g.sort_values("bucket") for p, g in raw.groupby("product")}
-            total_bars = len(raw)
-        else:
-            by_prod = {}
-            total_bars = 0
-            for prod in whitelist:
-                df = load_hourly_bars(conn, f"{prod}888", args.start, args.end)
-                if not df.empty:
-                    df["_date"] = df["bucket"].dt.date
-                    by_prod[prod] = df
-                    total_bars += len(df)
+        with SASession(engine) as s:
+            whitelist = load_whitelist(s)
+            margins = load_margin_rates(s, whitelist)
+            gap_profile = load_gap_profile(s, whitelist)
+            trading_days = load_trading_days(s, args.start, args.end)
+            roll_events = load_roll_events(s, whitelist, args.start, args.end)
+            if args.bars_csv:
+                raw = pd.read_csv(args.bars_csv)
+                if not {"product", "bucket", "close"}.issubset(raw.columns):
+                    raise ValueError("[fail-loud] --bars-csv 需含 product,bucket,close 列")
+                raw = raw[raw["product"].isin(whitelist)]
+                raw["bucket"] = pd.to_datetime(raw["bucket"])
+                raw["close"] = raw["close"].astype(float)
+                raw["_date"] = raw["bucket"].dt.date
+                if args.start:
+                    raw = raw[raw["_date"] >= args.start]
+                if args.end:
+                    raw = raw[raw["_date"] <= args.end]
+                by_prod = {p: g.sort_values("bucket") for p, g in raw.groupby("product")}
+                total_bars = len(raw)
+            else:
+                by_prod = {}
+                total_bars = 0
+                for prod in whitelist:
+                    df = load_hourly_bars(s, f"{prod}888", args.start, args.end)
+                    if not df.empty:
+                        df["_date"] = df["bucket"].dt.date
+                        by_prod[prod] = df
+                        total_bars += len(df)
         missing = [p for p in whitelist if p not in margins or p not in gap_profile]
         if missing:
             raise RuntimeError(
                 f"[fail-loud] 保证金率/分档画像缺失：{missing}；"
                 "请执行 scripts/ops/build_flow_gap_profile.py --apply")
     finally:
-        conn.close()
+        engine.dispose()
 
     all_segments = []
     for prod, df in sorted(by_prod.items()):
