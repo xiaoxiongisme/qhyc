@@ -157,8 +157,9 @@ def main() -> int:
                 continue
             yy = int(norm[-4:-2]) + 2000
             mm = int(norm[-2:])
-            # 剔除历史年份错标脏行（如 2017 年的 MA2705）；不误伤当年合法远月合约
-            if not (1 <= mm <= 12) or yy > td.year + 2:
+            # 剔除年份错标脏行：未来 >2 年（如 2017 年的 MA2705）、过期 >3 年
+            # （如 2025 年的 FG1601，与 FG2601 几乎同量同价重复）；不误伤合法在交易合约
+            if not (1 <= mm <= 12) or yy > td.year + 2 or yy < td.year - 3:
                 continue
             key = (product, td)
             slot = by_pd.setdefault(key, {})
