@@ -14829,6 +14829,55 @@ def _c_s2_manual_tunnel_single(c: Ctx) -> tuple[bool, str, str, str]:
         "" if not bad else "；".join(bad))
 
 
+def _plf_clean_state(c: Ctx) -> tuple[bool | None, str]:
+    """CL-20261224-01：判定 plf 派生数据处于「已清理」「在用」还是「半清半留」。
+
+    返回 (state, detail)：
+      True  → 6 张表全空，应切到清理态断言；
+      False → 半清半留（异常，必须 fail）；
+      None  → 6 张表均有数据，走原口径断言（后续如需恢复须另立 CL）。
+    """
+    counts = [int(x) for x in c.rows("""
+        SELECT (SELECT count(*) FROM l3_ref.plf_mi_map),
+               (SELECT count(*) FROM l3_ref.flow_margin_snapshot),
+               (SELECT count(*) FROM l3_ref.flow_roll_gap_profile),
+               (SELECT count(*) FROM l3_ref.flow_params),
+               (SELECT count(*) FROM l3_ref.flow_plf_baseline),
+               (SELECT count(*) FROM l3_ref.flow_plf_baseline_pervar)
+    """)[0]]
+    n_zero = sum(1 for x in counts if x == 0)
+    if n_zero == 6:
+        return True, "6 表全空"
+    if n_zero == 0:
+        return None, "6 表均有数据"
+    return False, f"半清半留: {counts}"
+
+
+def _c_plf_data_clean(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261224-01：plf 新入库/派生数据已清空，自动刷新停用，表结构与代码保留。
+
+    若后续决定恢复 plf 数据，须另立 CL 修改本断言并恢复 6 条原口径守卫。
+    """
+    try:
+        tbls = c.scalar("""
+            SELECT count(*) FROM information_schema.tables
+            WHERE table_schema='l3_ref' AND table_name IN (
+                'plf_mi_map','flow_margin_snapshot','flow_roll_gap_profile',
+                'flow_params','flow_plf_baseline','flow_plf_baseline_pervar')
+        """)
+        en = c.scalar("""
+            SELECT enabled::text FROM ops.scheduled_task WHERE task_id='cron_plf_mi_map_daily'
+        """)
+        state, detail = _plf_clean_state(c)
+        ok = (tbls == 6 and en in ("f", "false", "0") and state is True)
+        return ok, "plf 派生表全空、自动刷新已停用、表结构保留", \
+            f"tables={tbls}/6, cron_enabled={en}, {detail}", (
+                "" if ok else "plf 数据未清干净或自动刷新仍在；检查 CL-20261224-01 备份与 crontab")
+    except Exception as exc:  # noqa: BLE001
+        return False, "plf 派生数据已清理", "查询失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
 def _c_plf_mi_shadow_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261223-01（方案A）：盘立方影子映射表已建且被换月事件视图真实引用，规则口径钉死。
 
@@ -14839,6 +14888,12 @@ def _c_plf_mi_shadow_wired(c: Ctx) -> tuple[bool, str, str, str]:
       4. 近 30 日白名单品种覆盖率 >= 95%（窗口化查询，禁止全表 GROUP BY）。
     """
     try:
+        clean, clean_msg = _plf_clean_state(c)
+        if clean is True:
+            return True, "CL-20261224-01 清理态：plf 派生数据已清空，原口径断言暂停", "clean", ""
+        if clean is False:
+            return False, "CL-20261224-01 清理态完整性：plf 派生表不得半清半留", clean_msg, \
+                "请核对 CL-20261224-01 备份并重建或清空全部 6 张表"
         wired = c.scalar("""
             SELECT count(*) FROM pg_views
             WHERE schemaname='l3_ref' AND viewname='v_plf_mi_roll_events'
@@ -14874,6 +14929,12 @@ def _c_plf_mi_shadow_wired(c: Ctx) -> tuple[bool, str, str, str]:
 def _c_plf_mi_shadow_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261223-01（方案A）：影子映射表最新交易日追平 contract_daily，且覆盖全部白名单。"""
     try:
+        clean, clean_msg = _plf_clean_state(c)
+        if clean is True:
+            return True, "CL-20261224-01 清理态：plf 派生数据已清空，原口径断言暂停", "clean", ""
+        if clean is False:
+            return False, "CL-20261224-01 清理态完整性：plf 派生表不得半清半留", clean_msg, \
+                "请核对 CL-20261224-01 备份并重建或清空全部 6 张表"
         wl = sorted(c.whitelist)
         src_d = c.scalar("""
             SELECT max(trade_date) FROM l0_raw.contract_daily
@@ -14966,6 +15027,12 @@ def _c_ops_plf_mi_auto_wired(c: Ctx) -> tuple[bool, str, str, str]:
     3. 近 7 日不存在 status=success 但 exit_code<>0 的吞码假绿流水。
     """
     try:
+        clean, clean_msg = _plf_clean_state(c)
+        if clean is True:
+            return True, "CL-20261224-01 清理态：plf 派生数据已清空，原口径断言暂停", "clean", ""
+        if clean is False:
+            return False, "CL-20261224-01 清理态完整性：plf 派生表不得半清半留", clean_msg, \
+                "请核对 CL-20261224-01 备份并重建或清空全部 6 张表"
         d = c.rows("""
             SELECT enabled::text, executor, schedule
             FROM ops.scheduled_task WHERE task_id='cron_plf_mi_map_daily'
@@ -14997,6 +15064,12 @@ def _c_ops_plf_mi_auto_wired(c: Ctx) -> tuple[bool, str, str, str]:
 def _c_flow_overlay_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261223-05：路径 A/B 叠加视图真实引用影子换月视图与分档画像表，防「表建了没人读」。"""
     try:
+        clean, clean_msg = _plf_clean_state(c)
+        if clean is True:
+            return True, "CL-20261224-01 清理态：plf 派生数据已清空，原口径断言暂停", "clean", ""
+        if clean is False:
+            return False, "CL-20261224-01 清理态完整性：plf 派生表不得半清半留", clean_msg, \
+                "请核对 CL-20261224-01 备份并重建或清空全部 6 张表"
         v = c.scalar("""
             SELECT count(*) FROM pg_views
             WHERE schemaname='l3_ref' AND viewname='v_flow_roll_overlay'
@@ -15038,6 +15111,12 @@ def _c_flow_overlay_wired(c: Ctx) -> tuple[bool, str, str, str]:
 def _c_flow_margin_caliber(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261223-05：用户保证金率快照口径钉死（38 品种均值 14.61%，AO=12% 兜底）。"""
     try:
+        clean, clean_msg = _plf_clean_state(c)
+        if clean is True:
+            return True, "CL-20261224-01 清理态：plf 派生数据已清空，原口径断言暂停", "clean", ""
+        if clean is False:
+            return False, "CL-20261224-01 清理态完整性：plf 派生表不得半清半留", clean_msg, \
+                "请核对 CL-20261224-01 备份并重建或清空全部 6 张表"
         wl = sorted(c.whitelist)
         stat = c.rows("""
             SELECT count(*) AS n_all,
@@ -15093,6 +15172,12 @@ def _c_flow_exec_gate(c: Ctx) -> tuple[bool, str, str, str]:
 def _c_flow_plf_baseline(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261223-06：plf 基准统计已注入、与锁定口径一致且无逐根K线落库。"""
     try:
+        clean, clean_msg = _plf_clean_state(c)
+        if clean is True:
+            return True, "CL-20261224-01 清理态：plf 派生数据已清空，原口径断言暂停", "clean", ""
+        if clean is False:
+            return False, "CL-20261224-01 清理态完整性：plf 派生表不得半清半留", clean_msg, \
+                "请核对 CL-20261224-01 备份并重建或清空全部 6 张表"
         tbls = c.scalar("""
             SELECT count(*) FROM information_schema.tables
             WHERE table_schema='l3_ref'
@@ -15859,6 +15944,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_flow_exec_gate),
     ("FLOW-PLF-BASELINE", "plf基准统计已注入且与锁定口径一致、无逐根K线落库、内存管道代码在位",
      "block", _c_flow_plf_baseline),
+    # CL-20261224-01：用户裁决清理新入库/派生的 plf 数据；恢复须另立 CL 并改本断言。
+    ("PLF-DATA-CLEAN", "plf派生表全空、自动刷新停用、表结构与代码保留",
+     "block", _c_plf_data_clean),
 ]
 
 
