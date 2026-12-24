@@ -43,7 +43,7 @@ CUTOFF = "2019-12-31 16:00:00+00"
 CUTOVER = "2026-10-30 08:00:00+00"
 START = "2015-01-01 00:00:00+00"
 
-PRE2020_DOUBLE = ("'SHFE'", "'DCE'", "'CZCE'", "'INE'")
+PRE2020_DOUBLE = "'SHFE','DCE','CZCE','INE'"
 L0_SRCS = "('local_csv_20261030','local_csv_synth_8888')"
 
 # 层顺序：先根治 L0，再按高周期优先重建一致性
