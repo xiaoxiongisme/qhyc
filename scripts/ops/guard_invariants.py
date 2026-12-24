@@ -14878,6 +14878,85 @@ def _c_plf_data_clean(c: Ctx) -> tuple[bool, str, str, str]:
             f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
+def _c_data_caliber_single_side_2020(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261224-02：L0 同合约跨 2020-01-01 量仓无 2 倍单双边断层。
+
+    窗口化查询 4 个代表合约（DCE/SHFE/CZCE 旧双边 + CFFEX 自始单边），
+    禁止对 l0_raw.minute_bar 做全表 GROUP BY（历史上曾把生产库打到 OOM）。
+    """
+    rows = c.rows("""
+        WITH b AS (
+          SELECT symbol,
+            avg(open_interest) FILTER (WHERE ts < '2019-12-31 16:00:00+00') AS oi_pre,
+            avg(open_interest) FILTER (WHERE ts >= '2019-12-31 16:00:00+00') AS oi_post,
+            sum(volume) FILTER (WHERE ts < '2019-12-31 16:00:00+00') AS vol_pre,
+            sum(volume) FILTER (WHERE ts >= '2019-12-31 16:00:00+00') AS vol_post
+          FROM l0_raw.minute_bar
+          WHERE symbol IN ('M2005','RB2005','MA005','IF2001')
+            AND ts >= '2019-12-30 00:00:00+00' AND ts < '2020-01-04 00:00:00+00'
+          GROUP BY symbol
+        )
+        SELECT symbol, round(oi_pre/NULLIF(oi_post,0),3), round(vol_pre/NULLIF(vol_post,0),3)
+        FROM b ORDER BY symbol
+    """)
+    if len(rows) < 4:
+        return False, "L0 代表合约跨 2020 量仓比 OI[0.8,1.25]/VOL[0.6,1.6]", \
+            f"仅取到 {len(rows)} 个", "代表合约在跨年窗口缺失"
+    bad = [(s, ro, rv) for s, ro, rv in rows
+           if ro is None or rv is None
+           or not (0.8 <= ro <= 1.25) or not (0.6 <= rv <= 1.6)]
+    obs = ", ".join(f"{s}:OI={ro}/VOL={rv}" for s, ro, rv in rows)
+    return (not bad), "L0 代表合约跨 2020 量仓比 OI[0.8,1.25]/VOL[0.6,1.6]", obs, (
+        "" if not bad else f"跨年断层: {bad}；检查 CL-20261224-02 单边归一是否覆盖")
+
+
+def _c_data_caliber_cross_year_oi(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261224-02：L1/L2 物化层与主连跨 2020 OI 连续（无 2 倍断层）。"""
+    out, bad = [], []
+    for tbl in ("l1_mkt.bar_60m", "l2_adj.bar_60m_ba"):
+        pre, post = c.rows(f"""
+            SELECT avg(open_interest) FILTER (WHERE bucket < '2019-12-31 16:00:00+00'),
+                   avg(open_interest) FILTER (WHERE bucket >= '2019-12-31 16:00:00+00')
+            FROM {tbl}
+            WHERE symbol = 'M888'
+              AND bucket >= '2019-12-30 00:00:00+00'
+              AND bucket < '2020-01-04 00:00:00+00'
+        """)[0]
+        r = round(float(pre) / float(post), 3) if pre and post else None
+        out.append(f"{tbl}={r}")
+        if r is None or not (0.8 <= r <= 1.25):
+            bad.append(f"{tbl}:{r}")
+    return (not bad), "L1/L2 M888 跨 2020 OI 比 ∈ [0.8,1.25]", ", ".join(out), (
+        "" if not bad else f"L1/L2 未按 CL-20261224-02 归一: {bad}")
+
+
+def _c_data_caliber_loader_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261224-02：loader 按 (exchange, ts) 分段归一且 volume/OI 双列齐平，caliber_oi 列在位。"""
+    try:
+        src = (_REPO_ROOT / "scripts" / "load_local_csv_1min.py").read_text(
+            encoding="utf-8", errors="ignore")
+        has_factor = ("PRE2020_DOUBLE_EXCH" in src
+                      and "SINGLE_SIDE_CUTOFF" in src
+                      and "def _single_side_factor" in src
+                      and src.count("fac = _single_side_factor(exchange, df[\"ts\"])") == 2)
+        no_static_dce = ('vol = vol / 2.0' not in src
+                         and 'if exchange == "DCE":' not in src)
+        has_meta = ('"caliber_oi": "single_side"' in src
+                    and '"caliber_oi",' in src)
+        col = c.scalar("""
+            SELECT count(*) FROM information_schema.columns
+            WHERE table_schema='l0_raw' AND table_name='minute_bar'
+              AND column_name='caliber_oi'
+        """)
+        ok = has_factor and no_static_dce and has_meta and col == 1
+        return ok, "loader 按 (exchange,ts) 分段归一 volume+OI，caliber_oi 列存在", \
+            f"factor={has_factor}, no_static_dce={no_static_dce}, meta={has_meta}, col={col}", (
+                "" if ok else "检查 CL-20261224-02 代码与 migration 122 是否已发布到生产")
+    except Exception as exc:  # noqa: BLE001
+        return False, "loader 单边口径接线", "检查失败", \
+            f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
 def _c_plf_mi_shadow_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261223-01（方案A）：盘立方影子映射表已建且被换月事件视图真实引用，规则口径钉死。
 
@@ -15947,6 +16026,13 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261224-01：用户裁决清理新入库/派生的 plf 数据；恢复须另立 CL 并改本断言。
     ("PLF-DATA-CLEAN", "plf派生表全空、自动刷新停用、表结构与代码保留",
      "block", _c_plf_data_clean),
+    # CL-20261224-02：2020-01-01 单双边口径切换全链路归一（L0/L1/L2 + loader 接线）。
+    ("DATA-CALIBER-SINGLE-SIDE-2020", "L0 同合约跨 2020 量仓无 2 倍断层",
+     "block", _c_data_caliber_single_side_2020),
+    ("DATA-CALIBER-CROSS-YEAR-OI", "L1/L2 物化层跨 2020 持仓量连续",
+     "block", _c_data_caliber_cross_year_oi),
+    ("DATA-CALIBER-LOADER-WIRED", "loader 按 (exchange,ts) 分段归一 volume+OI 且 caliber_oi 在位",
+     "block", _c_data_caliber_loader_wired),
 ]
 
 

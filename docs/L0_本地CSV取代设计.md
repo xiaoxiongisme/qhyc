@@ -18,6 +18,8 @@
 | Q6 | 覆盖缺口（9 品种） | 用户正在补数据；管道做成**品种无关**，补完自动纳入 |
 | Q7 | 增量机制 | **一次性 bulk CSV 补到今日**；之后**全量+增量数据均由 akshare 采集**，且**须增强 akshare 采集全合约** |
 
+> **2026-12-24 口径修订（CL-20261224-02，覆盖 Q4 的静态 DCE ÷2 结论）**：Q4 由 2025/2026 近端样本得出「DCE 量为双边」，未考虑 2020-01-01 交易所口径切换。源 CSV 忠实保留历史口径（2020 前 SHFE/DCE/CZCE/INE 双边，2020 起五所全部单边；CFFEX 自始、GFEX 设立即为单边）。现统一为**按 `(exchange, ts)` 分段归一到现行单边**：2020-01-01 前四所 `volume` 与 `open_interest` 均 ÷2，2020-01-01 起全所保持源原值（取消 DCE 静态 ÷2）。同步新增 `caliber_oi` 元数据列（migration 122），并对 L0/L1/L2 存量按同规则重写。不变量守卫：`DATA-CALIBER-SINGLE-SIDE-2020` / `DATA-CALIBER-CROSS-YEAR-OI` / `DATA-CALIBER-LOADER-WIRED`。
+
 ---
 
 ## 1. 现状真值（已核实，非假设）

@@ -16,9 +16,13 @@
         （实证：RB2701 与主连同日按 +1min 对齐后 OHLC 四项 100.0% 全等，
           0min 仅 6.5%，-1min 4.2%。未归一会导致 L0 内两层不可 JOIN、
           8888 整体前移 1 分钟、L2 的 cc 与 idx_delta 比较错开窗口）
-  * DCE 量 ÷2 归单边 —— **主连与合约都要除**：实证同日主连 Σvol 与当日主力合约
-    Σvol 原值完全相同（M 853,445=853,445 / RB 954,895=954,895），两层同量纲；
-    只除合约会造成 M888=2×M8888 的口径断裂（V3 实测比值 2.00）
+  * 量仓口径按 (exchange, ts) 分段统一归一到现行「单边」（CL-20261224-02）：
+      2020-01-01 前 SHFE/DCE/CZCE/INE 的 volume 与 open_interest 均 ÷2
+      （源 CSV 忠实保留交易所旧双边口径）；2020-01-01 起全所保持源单边原值，
+      不再对 DCE 静态 ÷2。主连与合约必须同因子，否则 M888=2×M8888。
+      实证：同合约跨 2020-01-01 持仓量 M2005 3,385,712→1,664,267(2.03x)、
+      RB2005 2,948,358→1,433,723(2.06x)，CFFEX IF2001 1.00x；盘立方实测
+      2019 末根恰为生产库 0.5000、2020 为 1.0067，自身跨年比 1.0104/1.0211。
   * 合约层 amount = 源原生额；CZCE 未含合约乘数 → caliber_amt='no_multiplier'，
     其余 'true'（真额）。下游跨品种比额须先按乘数折算。
   * 主连层 amount → amount_raw（源原生，语义不同，禁与合约层混算），amount=NULL，caliber_amt='raw'
@@ -80,9 +84,26 @@ CONT_COLS = ["日期", "开盘价", "最高价", "最低价", "收盘价", "成�
 OUT_COLS = ["symbol", "ts", "open", "high", "low", "close", "volume", "amount",
             "open_interest", "high_limit", "low_limit", "pre_close", "settle_price",
             "contract", "src", "ts_end", "layer", "exchange", "variety_code",
-            "caliber_vol", "caliber_amt", "amount_raw", "raw_type"]
+            "caliber_vol", "caliber_oi", "caliber_amt", "amount_raw", "raw_type"]
 
 SH_FMT = "%Y-%m-%d %H:%M:%S%z"  # 2025-01-02 09:01:00+0000（UTC）
+
+# CL-20261224-02：单双边口径切换（2020-01-01 起三家商品所 + INE 由双边改单边）
+# CFFEX 自始单边、GFEX 设立即为单边，故不参与 2020 前 ÷2。
+PRE2020_DOUBLE_EXCH = frozenset({"SHFE", "DCE", "CZCE", "INE"})
+# 2020-01-01 00:00 Asia/Shanghai 对应的 UTC 时刻（主连/合约 df['ts'] 均为 UTC tz-aware）
+SINGLE_SIDE_CUTOFF = pd.Timestamp("2019-12-31 16:00:00+00")
+
+
+def _single_side_factor(exchange, ts):
+    """逐行单边归乘因子：2020 前四所 0.5（双→单），其余 1.0（保持源单边原值）。
+
+    同时作用于 volume 与 open_interest；主连层与合约层共用，保证两层同量纲。
+    """
+    if exchange not in PRE2020_DOUBLE_EXCH:
+        return 1.0
+    pre = pd.to_datetime(ts, utc=True) < SINGLE_SIDE_CUTOFF
+    return np.where(pre, 0.5, 1.0)
 
 SRC = "local_csv_20261030"
 COPY_CHUNK = 500_000          # 每批 COPY 行数（控内存峰值，全库外推约 5 亿行）
@@ -224,12 +245,9 @@ def build_main_df(path, exchange, variety):
     df = df.dropna(subset=["close", "eob"]).copy()
     df["symbol"] = variety + "888"
     df["ts"] = _norm_ts_main(df["eob"])
-    vol = df["volume"].fillna(0).astype("float64")
-    if exchange == "DCE":
-        # DCE 为双边计数。实证：同日主连 Σvol 与当日主力合约 Σvol **原值完全相同**
-        # （M 853,445 = 853,445；RB 954,895 = 954,895）→ 两层同量纲。
-        # 若只对合约 ÷2 而不对主连 ÷2，M888 的量会是 M8888/RB888 的 2 倍（V3 实测比值 2.00）。
-        vol = vol / 2.0
+    fac = _single_side_factor(exchange, df["ts"])
+    vol = df["volume"].fillna(0).astype("float64") * fac
+    oi = df["position"].astype("float64") * fac
     out = pd.DataFrame({
         "symbol": df["symbol"],
         # ts/ts_end 保持 datetime64（8B/行）；字符串化推迟到 COPY 分块内完成，
@@ -238,7 +256,7 @@ def build_main_df(path, exchange, variety):
         "open": df["open"], "high": df["high"], "low": df["low"], "close": df["close"],
         "volume": _safe_vol(vol),
         "amount": np.nan,                         # 主连真额不可得
-        "open_interest": df["position"],
+        "open_interest": oi,
         "high_limit": np.nan, "low_limit": np.nan,
         "pre_close": np.nan, "settle_price": np.nan,
         "contract": df["symbol"],                 # 主连行 contract=自身 symbol
@@ -247,7 +265,8 @@ def build_main_df(path, exchange, variety):
         "layer": "continuous",
         "exchange": exchange,
         "variety_code": variety,
-        "caliber_vol": "single_side",             # 全库统一单边（DCE 已÷2）
+        "caliber_vol": "single_side",             # 全库统一单边（按 exchange+ts 归一）
+        "caliber_oi": "single_side",
         "caliber_amt": "raw",                     # 主连原生额不可比
         "amount_raw": df["amount"],               # 源原生额
         "raw_type": pd.to_numeric(df["type"], errors="coerce").astype("Int64"),
@@ -271,16 +290,16 @@ def build_contract_df(source, exchange, variety, amt_caliber="true"):
     symbol = base.upper()                         # m2611 → M2611
     df["symbol"] = symbol
     df["ts"] = _norm_ts_cont(df["日期"])          # +1min → end-time
-    vol = df["成交量"].fillna(0).astype("float64")
-    if exchange == "DCE":
-        vol = vol / 2.0                           # DCE 双边 → 单边
+    fac = _single_side_factor(exchange, df["ts"])
+    vol = df["成交量"].fillna(0).astype("float64") * fac
+    oi = df["持仓量"].astype("float64") * fac
     out = pd.DataFrame({
         "symbol": df["symbol"],
         "ts": df["ts"],                           # datetime64，同 build_main_df（见其注释）
         "open": df["开盘价"], "high": df["最高价"], "low": df["最低价"], "close": df["收盘价"],
         "volume": _safe_vol(vol),
         "amount": df["成交额"],                   # 源原生额（CZCE 未含乘数）
-        "open_interest": df["持仓量"],
+        "open_interest": oi,
         "high_limit": np.nan, "low_limit": np.nan,
         "pre_close": np.nan, "settle_price": np.nan,
         "contract": df["symbol"],
@@ -290,6 +309,7 @@ def build_contract_df(source, exchange, variety, amt_caliber="true"):
         "exchange": exchange,
         "variety_code": variety,
         "caliber_vol": "single_side",
+        "caliber_oi": "single_side",
         "caliber_amt": amt_caliber,
         "amount_raw": np.nan,
         "raw_type": np.nan,
@@ -372,6 +392,7 @@ def synth_8888(cur, exchange, variety, amt_caliber="true", front=None, carry=Non
         "exchange": exchange,
         "variety_code": variety,
         "caliber_vol": "single_side",
+        "caliber_oi": "single_side",
         "caliber_amt": amt_caliber,
         "amount_raw": np.nan,
         "raw_type": np.nan,
@@ -386,7 +407,8 @@ def check_volume_scale(cur, front):
     """按年对比『主连 Σvol』与『当年 front 合约 Σvol』，返回异常年份列表。
 
     预期比值≈1。实证：两层同量纲（同日主连 Σvol 与当日主力合约 Σvol 原值完全相同），
-    故 loader 对 DCE 的**主连与合约同时 ÷2**，归一后所有交易所比值都应≈1。
+    故 loader 对 2020 前四所的**主连与合约同时按 (exchange, ts) 归一为单边**，
+    归一后所有交易所比值都应≈1。
     越界即判定该年源数据量纲异常（如 IC 2015 Σvol 放大 850 倍），交由调用方决定告警或拒绝。
 
     【流式改造】主连 Σvol 由 SQL 按年汇总；front Σvol 由已取回的 front 序列按年汇总，
