@@ -256,6 +256,8 @@ def main() -> int:
     ap.add_argument("--layers", default="l0,l1,l2", help="逗号分隔：l0,l1,l2")
     ap.add_argument("--max-chunks", type=int, default=0, help="本轮最多处理 chunk 数（0=不限）")
     ap.add_argument("--only-chunk", default="", help="只处理指定 chunk_name")
+    ap.add_argument("--chunk-shard", default="",
+                    help="固定分片 i/n（如 0/2、1/2）：按全量 chunk 序号取模，多进程分片绝不重叠")
     ap.add_argument("--verify", action="store_true", help="只打印每个 chunk 当前统计，不做变换")
     args = ap.parse_args()
     direction = "rollback" if args.rollback else "forward"
@@ -277,6 +279,9 @@ def main() -> int:
     total = 0
     for table in tables:
         chunks = chunk_list(cur, table)
+        if args.chunk_shard and direction == "forward":
+            sh, nsh = (int(x) for x in args.chunk_shard.split("/"))
+            chunks = [c for idx, c in enumerate(chunks) if idx % nsh == sh]
         done = set() if args.force else done_chunks(cur, table, direction)
         if direction == "rollback":
             # 回滚只处理已有 forward 记录的 chunk，按逆序；且跳过已回滚的
