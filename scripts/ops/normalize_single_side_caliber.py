@@ -259,6 +259,8 @@ def main() -> int:
     ap.add_argument("--chunk-shard", default="",
                     help="固定分片 i/n（如 0/2、1/2）：按全量 chunk 序号取模，多进程分片绝不重叠")
     ap.add_argument("--verify", action="store_true", help="只打印每个 chunk 当前统计，不做变换")
+    ap.add_argument("--vacuum-each", action="store_true",
+                    help="每处理 1 个 chunk 后立即 VACUUM 回收尾部空页，防磁盘写满")
     args = ap.parse_args()
     direction = "rollback" if args.rollback else "forward"
 
@@ -306,6 +308,12 @@ def main() -> int:
                 return 0
             process_chunk(conn, table, cs, cn, rs, re_, direction, True, args.verify)
             total += 1
+            if args.vacuum_each and table in L0_TABLES:
+                conn.autocommit = True
+                try:
+                    conn.cursor().execute(f"VACUUM ANALYZE {cs}.{cn}")
+                finally:
+                    conn.autocommit = False
     cur.close()
     conn.close()
     print(f"\n[done] {CHANGE_ID}: 本轮处理 {total} 个 chunk", flush=True)
