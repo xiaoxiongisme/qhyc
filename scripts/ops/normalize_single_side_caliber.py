@@ -332,8 +332,13 @@ def main() -> int:
 
     if args.compact_overlay:
         conn.autocommit = True
-        cur.execute("SELECT chunk_schema, chunk_name FROM _timescaledb_catalog.chunk "
-                    "WHERE hypertable_id = 73 AND status <> 1 ORDER BY id")
+        cur.execute("""
+            SELECT s.schema_name, c.table_name
+            FROM _timescaledb_catalog.chunk c
+            JOIN _timescaledb_catalog.schema s ON s.id = c.schema_id
+            WHERE c.hypertable_id = 73 AND c.status <> 1
+            ORDER BY c.id
+        """)
         targets = cur.fetchall()
         conn.autocommit = False
         print(f"\n=== compact-overlay: {len(targets)} chunks ===", flush=True)
