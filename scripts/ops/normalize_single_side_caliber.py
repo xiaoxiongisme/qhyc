@@ -204,6 +204,56 @@ def params(table: str, direction: str, rs, re_):
     return (CUTOFF, CUTOFF, CUTOVER, CUTOFF, rs, re_, CUTOFF, CUTOFF, CUTOVER)
 
 
+def compact_chunk(conn, cs: str, cn: str) -> str:
+    """压缩 chunk 就地 UPDATE 会留下未压缩 overlay 行（status=9，堆/索引约 1GB/chunk）。
+
+    先 recompress 把 overlay 合并进压缩表（status→1），再 VACUUM 回收死元组，
+    否则 90+ chunk 的重复存储会写满生产磁盘并触发 PostgreSQL PANIC。
+    """
+    cur = conn.cursor()
+    conn.autocommit = True
+    try:
+        cur.execute("SELECT status FROM _timescaledb_catalog.chunk WHERE table_name = %s", (cn,))
+        row = cur.fetchone()
+        if row is None:
+            return "no_meta"
+        status = row[0]
+        if status != 1:
+            cur.execute("SET work_mem = '256MB'")
+            cur.execute("SELECT compress_chunk(%s::regclass, true, true)",
+                        (f"{cs}.{cn}",))
+            cur.fetchone()
+            cur.execute("RESET work_mem")
+            status = 1
+        cur.execute(f"VACUUM (ANALYZE) {cs}.{cn}")
+        return "recompressed" if status == 1 else "vacuumed"
+    finally:
+        cur.close()
+        conn.autocommit = False
+
+
+def kill_stale_idle_tx(conn, min_age_s: int = 120):
+    """终止长时间 idle in transaction 的泄漏连接，避免其 xmin 阻塞 VACUUM 回收。"""
+    cur = conn.cursor()
+    conn.autocommit = True
+    try:
+        cur.execute("""
+            SELECT pg_terminate_backend(pid)
+            FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND state = 'idle in transaction'
+              AND xact_start < now() - make_interval(secs => %s)
+              AND pid <> pg_backend_pid()
+        """, (min_age_s,))
+        killed = [r[0] for r in cur.fetchall() if r[0]]
+    finally:
+        cur.close()
+        conn.autocommit = False
+    if killed:
+        print(f"  [vacuum-guard] terminated stale idle-in-transaction: {killed}", flush=True)
+    return killed
+
+
 def process_chunk(conn, table: str, cs: str, cn: str, rs, re_, direction: str,
                   apply_change: bool, verify_only: bool = False):
     chunk_rel = f"{cs}.{cn}"
@@ -260,7 +310,9 @@ def main() -> int:
                     help="固定分片 i/n（如 0/2、1/2）：按全量 chunk 序号取模，多进程分片绝不重叠")
     ap.add_argument("--verify", action="store_true", help="只打印每个 chunk 当前统计，不做变换")
     ap.add_argument("--vacuum-each", action="store_true",
-                    help="每处理 1 个 chunk 后立即 VACUUM 回收尾部空页，防磁盘写满")
+                    help="每处理 1 个 chunk 后立即重压缩+VACUUM 回收 overlay，防磁盘写满")
+    ap.add_argument("--compact-overlay", action="store_true",
+                    help="仅对 L0 已处理 chunk 做 recompress+VACUUM 空间回收，不做数据变换")
     args = ap.parse_args()
     direction = "rollback" if args.rollback else "forward"
 
@@ -277,6 +329,36 @@ def main() -> int:
     cur = conn.cursor()
     ensure_audit(cur)
     conn.commit()
+
+    if args.compact_overlay:
+        conn.autocommit = True
+        cur.execute("SELECT chunk_schema, chunk_name FROM _timescaledb_catalog.chunk "
+                    "WHERE hypertable_id = 73 AND status <> 1 ORDER BY id")
+        targets = cur.fetchall()
+        conn.autocommit = False
+        print(f"\n=== compact-overlay: {len(targets)} chunks ===", flush=True)
+        for cs, cn in targets:
+            kill_stale_idle_tx(conn)
+            t0 = time.monotonic()
+            sz0 = None
+            conn.autocommit = True
+            try:
+                cur.execute("SELECT pg_size_pretty(pg_total_relation_size(%s::regclass))",
+                            (f"{cs}.{cn}",))
+                sz0 = cur.fetchone()[0]
+            finally:
+                conn.autocommit = False
+            act = compact_chunk(conn, cs, cn)
+            conn.autocommit = True
+            try:
+                cur.execute("SELECT pg_size_pretty(pg_total_relation_size(%s::regclass))",
+                            (f"{cs}.{cn}",))
+                sz1 = cur.fetchone()[0]
+            finally:
+                conn.autocommit = False
+            print(f"  [compact] {cn:28s} {sz0} -> {sz1} ({act}, {time.monotonic()-t0:.1f}s)",
+                  flush=True)
+        return 0
 
     total = 0
     for table in tables:
@@ -309,11 +391,9 @@ def main() -> int:
             process_chunk(conn, table, cs, cn, rs, re_, direction, True, args.verify)
             total += 1
             if args.vacuum_each and table in L0_TABLES:
-                conn.autocommit = True
-                try:
-                    conn.cursor().execute(f"VACUUM ANALYZE {cs}.{cn}")
-                finally:
-                    conn.autocommit = False
+                kill_stale_idle_tx(conn)
+                act = compact_chunk(conn, cs, cn)
+                print(f"  [compact] {cn:28s} {act}", flush=True)
     cur.close()
     conn.close()
     print(f"\n[done] {CHANGE_ID}: 本轮处理 {total} 个 chunk", flush=True)
