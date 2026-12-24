@@ -333,11 +333,11 @@ def main() -> int:
     if args.compact_overlay:
         conn.autocommit = True
         cur.execute("""
-            SELECT s.schema_name, c.table_name
-            FROM _timescaledb_catalog.chunk c
-            JOIN _timescaledb_catalog.schema s ON s.id = c.schema_id
-            WHERE c.hypertable_id = 73 AND c.status <> 1
-            ORDER BY c.id
+            SELECT ch.chunk_schema, ch.chunk_name
+            FROM timescaledb_information.chunks ch
+            JOIN _timescaledb_catalog.chunk c ON c.table_name = ch.chunk_name
+            WHERE ch.hypertable_name = 'minute_bar' AND c.status <> 1
+            ORDER BY ch.range_start
         """)
         targets = cur.fetchall()
         conn.autocommit = False
