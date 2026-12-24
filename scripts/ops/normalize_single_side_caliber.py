@@ -215,11 +215,13 @@ def process_chunk(conn, table: str, cs: str, cn: str, rs, re_, direction: str,
             print(f"  [check] {cn[:28]:28s} rows={n0:>9,} vol={v0} oi={o0}", flush=True)
             return
         if apply_change:
-            cur.execute("SELECT decompress_chunk(%s::regclass, true)", (chunk_rel,))
+            # 直接 UPDATE 压缩 chunk：TimescaleDB 2.17 按压缩段就地重写并保持压缩，
+            # 实测 122 万行 chunk 53s，比 decompress+UPDATE+compress(~80s) 更省内存/磁盘。
+            # 必须解除默认 100000 行解压上限，否则报 tuple decompression limit exceeded。
+            cur.execute("SET LOCAL timescaledb.max_tuples_decompressed_per_dml_transaction = 0")
             cur.execute(update_sql(table, direction),
                         params(table, direction, rs, re_))
             updated = cur.rowcount
-            cur.execute("SELECT compress_chunk(%s::regclass, true)", (chunk_rel,))
             n1, v1, o1 = stats(cur, chunk_rel)
             elapsed = round(time.monotonic() - t0, 2)
             cur.execute(f"""
