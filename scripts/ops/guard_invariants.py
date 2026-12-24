@@ -14892,7 +14892,7 @@ def _c_data_caliber_single_side_2020(c: Ctx) -> tuple[bool, str, str, str]:
             sum(volume) FILTER (WHERE ts < '2019-12-31 16:00:00+00') AS vol_pre,
             sum(volume) FILTER (WHERE ts >= '2019-12-31 16:00:00+00') AS vol_post
           FROM l0_raw.minute_bar
-          WHERE symbol IN ('M2005','RB2005','MA005','IF2001')
+          WHERE symbol IN ('M2005','RB2005','MA2005','IF2001')
             AND ts >= '2019-12-30 00:00:00+00' AND ts < '2020-01-04 00:00:00+00'
           GROUP BY symbol
         )
