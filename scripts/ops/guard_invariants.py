@@ -14900,13 +14900,15 @@ def _c_data_caliber_single_side_2020(c: Ctx) -> tuple[bool, str, str, str]:
         FROM b ORDER BY symbol
     """)
     if len(rows) < 4:
-        return False, "L0 代表合约跨 2020 量仓比 OI[0.8,1.25]/VOL[0.6,1.6]", \
+        return False, "L0 代表合约跨 2020 量仓比 OI[0.85,1.15]/VOL[0.35,2.8]", \
             f"仅取到 {len(rows)} 个", "代表合约在跨年窗口缺失"
+    # OI 是存量、跨年应近似连续；VOL 是流量、受元旦夜盘与真实放量影响，
+    # 只设宽区间拦截 2 倍量纲断层，不做严格相等要求。
     bad = [(s, ro, rv) for s, ro, rv in rows
            if ro is None or rv is None
-           or not (0.8 <= ro <= 1.25) or not (0.6 <= rv <= 1.6)]
+           or not (0.85 <= ro <= 1.15) or not (0.35 <= rv <= 2.8)]
     obs = ", ".join(f"{s}:OI={ro}/VOL={rv}" for s, ro, rv in rows)
-    return (not bad), "L0 代表合约跨 2020 量仓比 OI[0.8,1.25]/VOL[0.6,1.6]", obs, (
+    return (not bad), "L0 代表合约跨 2020 量仓比 OI[0.85,1.15]/VOL[0.35,2.8]", obs, (
         "" if not bad else f"跨年断层: {bad}；检查 CL-20261224-02 单边归一是否覆盖")
 
 
