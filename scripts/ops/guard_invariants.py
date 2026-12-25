@@ -15536,6 +15536,50 @@ def _c_s2_session_boundary_skip(c: Ctx) -> tuple[bool, str, str, str]:
         f"skip={n_skip}/3 branch={n_branch}/3 fail_loud={n_loud}/3 post_close={n_lunch}"), (
         "" if not bad else "；".join(bad))
 
+def _c_s2_dual_track_recon_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-01：S2 三口径对账旁路表/脚本/作业/披露真实接线。
+
+    防「表建了没人读」「口径声明了却没对账」：以已收盘且有真实订单的 plan
+    为分母断言旁路覆盖率 100%，并静态钉死脚本不反写 public 交易表。
+    """
+    label = "S2 双轨口径对账接线与口径披露（CL-20261226-01）"
+    root = Path(__file__).resolve().parents[2]
+    src = (root / "scripts/ops/s2_dual_track_recon.py").read_text(encoding="utf-8")
+    bad: list[str] = []
+    for token in ("live_fill", "signal_close", "next_open", "caliber_disclosed", "ops.s2_dual_track_recon"):
+        if token not in src:
+            bad.append(f"对账脚本缺少 {token}")
+    for forbidden in ("INSERT INTO public.", "UPDATE public.", "DELETE FROM public."):
+        if forbidden in src:
+            bad.append(f"对账脚本越权写交易表：{forbidden}")
+    cols = {r[0] for r in c.rows(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema='ops' AND table_name='s2_dual_track_recon'")}
+    need = {"live_pnl", "signal_close_pnl", "next_open_pnl", "caliber_disclosed",
+            "is_baseline", "max_dev_r", "recon_status"}
+    miss = sorted(need - cols)
+    if miss:
+        bad.append("旁路表缺列 " + ",".join(miss))
+    job = c.scalar("SELECT enabled FROM ops.scheduled_task WHERE task_id='cron_s2_dual_track_recon'")
+    if not job:
+        bad.append("T+1 对账作业 cron_s2_dual_track_recon 未注册")
+    row = c.rows("""
+        SELECT count(*) FILTER (WHERE p.open_order_id IS NOT NULL AND p.close_order_id IS NOT NULL),
+               count(*) FILTER (WHERE p.open_order_id IS NOT NULL AND p.close_order_id IS NOT NULL
+                                  AND r.plan_id IS NOT NULL),
+               count(*) FILTER (WHERE r.caliber_disclosed IS NOT TRUE)
+        FROM public.five_min_exit_plan p
+        LEFT JOIN ops.s2_dual_track_recon r ON r.plan_id = p.id
+        WHERE p.status = 'CLOSED'
+    """)
+    denom, covered, undisclosed = (row[0] if row else (0, 0, 0))
+    if denom and covered < denom:
+        bad.append(f"已成交已收盘计划对账覆盖 {covered}/{denom}")
+    if undisclosed:
+        bad.append(f"口径未披露 {undisclosed} 行")
+    return (not bad), label, f"covered={covered}/{denom} undisclosed={undisclosed} job={bool(job)}", (
+        "" if not bad else "；".join(bad))
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -16273,6 +16317,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_guard_utc_semi_open),
     ("OPS-S2-SESSION-BOUNDARY-SKIP", "S2 收盘边界快退与非边界 fail-loud 保留（CL-20261225-15）",
      "block", _c_s2_session_boundary_skip),
+    ("S2-DUAL-TRACK-RECON-WIRED", "S2 双轨口径对账接线与口径披露（CL-20261226-01）",
+     "block", _c_s2_dual_track_recon_wired),
 ]
 
 
