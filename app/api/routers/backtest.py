@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
+from sqlalchemy import text
 from pydantic import BaseModel, Field
 
 from app.api.routers.health import _readiness
@@ -15,6 +16,8 @@ from app.backtest.robustness import run_six_checks
 # （CL-20261108-27），只是不再成为本路由的模块级加载前置条件。
 from app.core.db import session_scope
 from app.core.logging import logger
+from app.ops.plf_protocol import (begin_operation, capability_envelope,
+                                  cleanup_report, finish_operation, require_capabilities)
 from app.repositories.task_repo import TaskRepository
 
 router = APIRouter()
@@ -235,7 +238,8 @@ class V5XBacktestRequest(BaseModel):
 @router.get("/v5x/profile")
 def v5x_live_like_profile():
     """返回 live-like 回测口径（纯常量，零计算），供前端展示/对账。"""
-    return {"strategy": "V5X.3", "profile": V5X_LIVE_LIKE_PROFILE}
+    return capability_envelope({"strategy": "V5X.3", "profile": V5X_LIVE_LIKE_PROFILE},
+                               profile=V5X_LIVE_LIKE_PROFILE, strategy="V5X.3")
 
 
 @router.post("/v5x/live-like")
@@ -247,9 +251,10 @@ def run_v5x_live_like(req: V5XBacktestRequest, bg: BackgroundTasks):
       ``live.py`` 常量 + E1-C 成交口径，调用方无法覆盖——这是防止「拿另一套
       策略的回测数字对比实盘」的硬约束（CL-20261117-03）。
     """
-    from app.backtest.v5x_backtest import V5XBacktestParams, run_v5x_backtest
-
     rd = _readiness()
+    require_capabilities({"readiness": bool(rd.get("ready")),
+                          "profile_pinned": bool(V5X_LIVE_LIKE_PROFILE)},
+                         "V5X live-like 回测")
     if not rd.get("ready"):
         raise HTTPException(503, detail={"message": "数据未就绪，拒绝回测", "readiness": rd})
 
@@ -274,15 +279,29 @@ def run_v5x_live_like(req: V5XBacktestRequest, bg: BackgroundTasks):
             logger.exception(f"[v5x_live_like_backtest] failed: {e}")
             return {"error": str(e)}
 
+    def _data_asof():
+        with session_scope() as s:
+            v = s.execute(text("SELECT max(bucket) FROM l2_adj.bar_60m_ba")).scalar()
+        return str(v) if v is not None else None
+
     def _wrap(result):
         if isinstance(result, dict) and "error" not in result:
             result = {**result, "profile": V5X_LIVE_LIKE_PROFILE,
                       "strategy": "V5X.3", "disclaimer": "回测为下一根开盘成交假设，非实盘成交；口径与 V5X 实盘信号生成同源"}
+            result = cleanup_report(result, cleanup_ok=True)
+            result = capability_envelope(result, profile=V5X_LIVE_LIKE_PROFILE,
+                                         strategy="V5X.3", data_asof=_data_asof())
         return result
 
     if req.async_run:
+        with session_scope() as s:
+            op_id = begin_operation(s, "v5x_live_like_backtest",
+                                    {"symbols": req.symbols, "start": req.start, "end": req.end})
+            finish_operation(s, op_id, "ACCEPTED", {"strategy": "V5X.3"})
         bg.add_task(lambda: _wrap(_task()))
-        return {"status": "scheduled", "profile": V5X_LIVE_LIKE_PROFILE}
+        return capability_envelope({"status": "scheduled", "operation_id": op_id},
+                                   profile=V5X_LIVE_LIKE_PROFILE, strategy="V5X.3",
+                                   data_asof=_data_asof())
     return _wrap(_task())
 
 

@@ -361,6 +361,10 @@ def wait_closed_bucket_ready(target_bucket,
                 return "round_done", last
             # CL-20261225-15：收盘桶上源分钟不再推进，短宽限后干净快退；
             # 若源确已给出目标桶（上面 cov >= tb 分支），仍正常执行不漏扫。
+            # CL-20261226-02 机制#3：结构化错误码分级，边界跳过属 boundary_skip 不可重试
+            from app.ops.plf_protocol import classify_error
+            _cls = classify_error("SESSION_CLOSE_BOUNDARY")
+            assert _cls["category"] == "boundary_skip" and not _cls["retryable"]
             if at_close and _time.monotonic() >= grace_until:
                 logger.info(
                     "[5M-P0A] 会话收盘边界 {} 源分钟停留在 {} → 跳过本轮（非采集故障）",

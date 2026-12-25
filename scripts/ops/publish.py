@@ -394,6 +394,10 @@ def main() -> int:
          f"head -n 40 {DEPLOY_MARK} 2>/dev/null; }} > {DEPLOY_MARK}.tmp "
          f"&& mv {DEPLOY_MARK}.tmp {DEPLOY_MARK}")
     print(f"部署标记 {DEPLOY_MARK} = {head}（首行；历史部署已下沉）")
+    # CL-20261226-02 机制#1：把当前部署 SHA 同步到容器可读运行时目录，
+    # 供回测 API capability_envelope 提供可信 git_sha（容器内无 .git/git 命令）。
+    _ssh("printf '%s\\n' " + head +
+         " > /home/ubuntu/qhyc_work/share/runtime/deployed.sha", check=False)
     print(f"\n✓ 发布完成：本地 = 生产 = GitHub = {head}")
     return 0
 

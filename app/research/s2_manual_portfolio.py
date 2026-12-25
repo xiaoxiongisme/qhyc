@@ -29,6 +29,7 @@ import pandas as pd
 from sqlalchemy import text
 
 from app.data import barstore
+from app.ops.plf_protocol import actual_bars_only
 from app.data.cost import fee_per_lot, fee_yuan_per_lot
 from app.execution.roll_policy import select_real_contract
 from app.research.trade_metrics import max_drawdown, max_drawdown_pct, profit_factor, win_rate
@@ -165,6 +166,8 @@ def load_market_data(session, start: date, end: date,
             "signals": int(len(sigs)), "entry_events": n_symbol_events,
         }
         print(f"[s2-manual] loaded {sym}: bars={len(ctx):,} events={n_symbol_events}", flush=True)
+    actual_bars_only(list(series.values()), min_bars=1,
+                     context="s2_manual_portfolio.load_market_data")
     events.sort(key=lambda e: (e.fill_dt, e.symbol))
     return series, events, coverage
 
