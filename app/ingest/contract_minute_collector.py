@@ -59,13 +59,15 @@ SRC = "akshare_1min_contract"
 _INSERT = text(
     "INSERT INTO l0_raw.minute_bar AS mb "
     "(symbol, ts, open, high, low, close, volume, amount, open_interest, "
-    " contract, src, layer, exchange, variety_code) "
+    " contract, src, layer, exchange, variety_code, caliber_amt) "
     "VALUES (:symbol, :ts, :open, :high, :low, :close, :volume, :amount, "
-    "        :open_interest, :contract, :src, 'contract', :exchange, :variety_code) "
+    "        :open_interest, :contract, :src, 'contract', :exchange, :variety_code, "
+    "        :caliber_amt) "
     "ON CONFLICT (symbol, ts) DO UPDATE SET "
     "  open=EXCLUDED.open, high=EXCLUDED.high, low=EXCLUDED.low, "
     "  close=EXCLUDED.close, volume=EXCLUDED.volume, "
     "  amount=COALESCE(EXCLUDED.amount, mb.amount), "
+    "  caliber_amt=EXCLUDED.caliber_amt, "
     "  open_interest=COALESCE(EXCLUDED.open_interest, mb.open_interest) "
     "WHERE mb.src = EXCLUDED.src "
     "  AND mb.ts >= now() - INTERVAL '7 days' "
@@ -139,6 +141,8 @@ def _fetch_one(spec: dict[str, Any]) -> tuple[str, list[dict], str | None]:
             "open": float(o), "high": float(h), "low": float(l), "close": float(c),
             "volume": volume,
             "amount": None,
+            # CL-20261225-04：akshare 1min 合约 K 无成交额，显式标不可用。
+            "caliber_amt": "unavailable",
             "open_interest": int(oi) if oi is not None else None,
             "contract": sym,
             "src": SRC,

@@ -15368,6 +15368,76 @@ def _c_flow_plf_baseline(c: Ctx) -> tuple[bool, str, str, str]:
             f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
+def _c_no_volume_sentinel(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261225-02：L0/L1/L2 不得存在负成交量（源 CSV 2^63 溢出成 INT64_MIN 的防复发）。"""
+    label = "L0/L1/L2 无负成交量哨兵（INT64_MIN 溢出防复发）"
+    tables = [
+        "l0_raw.minute_bar",
+        "l1_mkt.bar_5m", "l1_mkt.bar_15m", "l1_mkt.bar_30m", "l1_mkt.bar_60m",
+        "l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba", "l2_adj.bar_30m_ba", "l2_adj.bar_60m_ba",
+    ]
+    bad = []
+    for t in tables:
+        try:
+            r = c.scalar(f"SELECT 1 FROM {t} WHERE volume < 0 LIMIT 1")
+            if r is not None:
+                bad.append(t)
+        except Exception as exc:  # noqa: BLE001
+            bad.append(f"{t}:{type(exc).__name__}")
+    return (not bad), label, ("9 张表无负成交量" if not bad else "存在负量"), (
+        "；".join(bad) if bad else "CL-20261225-02 已清洗 AU888 2013-07-09 哨兵")
+
+
+def _c_ohlc_self_consistent(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261225-03：L1/L2 存量 OHLC 自洽（high/low 覆盖 open/close）。"""
+    label = "L1/L2 OHLC 自洽（high/low 覆盖 open/close）"
+    tables = ["l1_mkt.bar_5m", "l1_mkt.bar_15m",
+              "l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba"]
+    bad = []
+    for t in tables:
+        try:
+            r = c.scalar(
+                f"SELECT 1 FROM {t} WHERE high < greatest(open, close) "
+                f"OR low > least(open, close) OR high < low LIMIT 1")
+            if r is not None:
+                bad.append(t)
+        except Exception as exc:  # noqa: BLE001
+            bad.append(f"{t}:{type(exc).__name__}")
+    return (not bad), label, ("4 张表自洽" if not bad else "存在违例"), (
+        "；".join(bad) if bad else "CL-20261225-03 已清洗存量并备份")
+
+
+def _c_amount_caliber_consistent(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261225-04：akshare 1min 新源无成交额，采集器须显式标 unavailable。
+
+    2026-10-30 换源后 akshare 1min 不提供成交额，库默认 caliber_amt='true'
+    导致 amount 全 NULL 却标「真实单边额」。根因修复在采集器写入
+    ``caliber_amt='unavailable'``；存量标记沿用语义降级（不重写 870 万行压缩块），
+    本断言同时防「amount 非 NULL 却标 unavailable」的倒挂。
+    """
+    label = "新源成交额口径显式降级（采集器 unavailable + 无倒挂）"
+    root = _REPO_ROOT
+    wired = []
+    for rel in ("app/ingest/minute_collector.py",
+                "app/ingest/contract_minute_collector.py"):
+        p = root / rel
+        txt = p.read_text(encoding="utf-8", errors="ignore") if p.exists() else ""
+        if '"caliber_amt": "unavailable"' in txt:
+            wired.append(rel)
+    try:
+        bad_n = c.scalar(
+            "SELECT count(*) FROM l0_raw.minute_bar "
+            "WHERE ts >= now() - interval '7 days' "
+            "AND amount IS NOT NULL AND caliber_amt = 'unavailable'")
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+    ok = len(wired) == 2 and int(bad_n or 0) == 0
+    return ok, label, f"采集器接线 {len(wired)}/2 / 倒挂 {int(bad_n or 0)}", (
+        "缺 caliber_amt='unavailable' 接线" if len(wired) != 2 else
+        "存在 amount 非 NULL 却标 unavailable 的倒挂" if int(bad_n or 0) else
+        "CL-20261225-04 已显式降级，存量语义同步降级")
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -16094,6 +16164,13 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_data_caliber_cross_year_oi),
     ("DATA-CALIBER-LOADER-WIRED", "loader 按 (exchange,ts) 分段归一 volume+OI 且 caliber_oi 在位",
      "block", _c_data_caliber_loader_wired),
+    # CL-20261225-02/03/04：哨兵、OHLC 自洽、新源成交额口径降级防复发。
+    ("DATA-NO-VOLUME-SENTINEL", "L0/L1/L2 无负成交量哨兵",
+     "block", _c_no_volume_sentinel),
+    ("DATA-OHLC-SELF-CONSISTENT", "L1/L2 OHLC 自洽",
+     "block", _c_ohlc_self_consistent),
+    ("DATA-AMOUNT-CALIBER-CONSISTENT", "新源成交额口径显式降级",
+     "warn", _c_amount_caliber_consistent),
 ]
 
 

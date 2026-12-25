@@ -346,6 +346,9 @@ class MinuteCollector:
                     "close": float(c),
                     "volume": int(vol) if vol is not None else 0,
                     "amount": None,  # akshare 1 分钟 K 无成交额字段
+                    # CL-20261225-04：显式标不可用，避免沿用库默认 caliber_amt='true'
+                    # 让下游把 NULL 误当「真实单边成交额」。
+                    "caliber_amt": "unavailable",
                     "open_interest": int(oi) if oi is not None else None,
                     "high_limit": None,
                     "low_limit": None,
@@ -386,6 +389,7 @@ class MinuteCollector:
         update_cols = (
             "open", "high", "low", "close", "volume", "amount", "open_interest",
             "high_limit", "low_limit", "pre_close", "settle_price", "contract",
+            "caliber_amt",
         )
         n = 0
         for i in range(0, len(kept), 4000):
