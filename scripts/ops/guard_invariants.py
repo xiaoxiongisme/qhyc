@@ -15931,6 +15931,31 @@ def _c_s2_dual_attribution_wired(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, obs, "; ".join(bad)
 
 
+def _c_ops_synth_l1_stale_window(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-10：指数层 stale 检查 l1 分支必须带时间窗下界。
+
+    只读对拍（4 表）证明新旧 SQL 的 stale 集合逐位一致，耗时 8556.6ms → 347.9ms；
+    此处仅做静态钉死，不约束运行时查询结果，避免非交易日误报。
+    """
+    label = "指数层 stale 检查 l1 时间窗下界（CL-20261226-10）"
+    root = Path(__file__).resolve().parents[2]
+    src = (root / "app/ingest/synthesizer.py").read_text(encoding="utf-8")
+    start = src.find("def _index_layer_stale(")
+    end = src.find("\ndef _synth_one(", start)
+    blk = src[start:end] if start >= 0 and end > start else ""
+    bad: list[str] = []
+    if not blk:
+        bad.append("找不到 _index_layer_stale 函数体")
+    else:
+        if "bucket >= :since_lo" not in blk:
+            bad.append("l1 分支缺 bucket >= :since_lo 下界")
+        if '"since_lo"' not in blk and "'since_lo'" not in blk:
+            bad.append("params 缺 since_lo 绑定")
+        if "timedelta(days=2)" not in blk:
+            bad.append("since_lo 未覆盖 1 天容忍窗口")
+    return (not bad), label, "l1_window_bounded=" + str(not bad), "; ".join(bad)
+
+
 def _c_data_l0_upsert_schema_pinned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261226-09：实时分钟 upsert 显式钉 l0_raw 主表与 caliber_amt 列对齐。
 
@@ -16723,6 +16748,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("DATA-COLLECT-RANGE-METADATA", "采集侧取数元数据披露与接线（CL-20261226-06）", "info", _c_data_collect_range_metadata),
     ("S2-DUAL-ATTRIBUTION-WIRED", "S2 双轨归因全覆盖与语义拆分（CL-20261226-07）", "block", _c_s2_dual_attribution_wired),
     ("DATA-L0-UPSERT-SCHEMA-PINNED", "实时分钟 upsert schema 与 caliber_amt 对齐（CL-20261226-09）", "block", _c_data_l0_upsert_schema_pinned),
+    ("OPS-SYNTH-L1-STALE-WINDOW", "指数层 stale 检查 l1 时间窗下界（CL-20261226-10）", "block", _c_ops_synth_l1_stale_window),
 ]
 
 

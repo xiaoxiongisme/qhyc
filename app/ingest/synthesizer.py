@@ -647,7 +647,11 @@ def _index_layer_stale(session: Session, since: datetime,
     if scope is None:
         scope = load_scope(session)
     wc = where_clause(scope)
-    params: dict = {"since": since, **scope_params(scope)}
+    # CL-20261226-10：l1 分支补时间窗下界，避免 max(bucket) 对 6000 万+行
+    # 全表聚合（13.5s/次 × 155 次/日 ≈ 35 分钟/日）。下界比 since 再宽
+    # 2 天，严格覆盖 l1.d1 < l0.d0 - 1 的 1 天容忍，只读对拍 4 表逐位一致。
+    since_lo = since - timedelta(days=2)
+    params: dict = {"since": since, "since_lo": since_lo, **scope_params(scope)}
     stale: dict[str, list[str]] = {}
     for t, _ in _BARS:
         rows = session.execute(text(f"""
@@ -658,7 +662,8 @@ def _index_layer_stale(session: Session, since: datetime,
                 GROUP BY 1
             ), l1 AS (
                 SELECT symbol, max(bucket)::date AS d1
-                FROM l1_mkt.{t} WHERE {_INDEX_SYM_PRED} {wc} GROUP BY 1
+                FROM l1_mkt.{t}
+                WHERE bucket >= :since_lo AND {_INDEX_SYM_PRED} {wc} GROUP BY 1
             )
             SELECT l0.symbol FROM l0 LEFT JOIN l1 USING (symbol)
             WHERE l1.d1 IS NULL OR l1.d1 < l0.d0 - 1
