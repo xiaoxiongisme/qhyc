@@ -80,6 +80,9 @@ def _sh_day_utc_bounds(target):
     return sh0.astimezone(timezone.utc), (sh0 + timedelta(days=1)).astimezone(timezone.utc)
 
 
+from app.core.db import session_scope  # noqa: E402
+
+
 OPEN_STATUS = ("proposed", "approved", "in_progress", "deferred")
 
 
@@ -346,6 +349,12 @@ FIVE_MIN_POOL = (
     "EB888", "SR888", "FG888", "JD888", "MA888",
     "M888", "UR888", "PP888", "A888", "BU888",
 )
+
+
+try:
+    _FIVE_MIN_ROOT = Path(__file__).resolve().parents[2]
+except (NameError, IndexError):  # 支持通过 stdin 在生产容器内跑单次只读校验
+    _FIVE_MIN_ROOT = Path.cwd()
 
 
 def _5m_switch(c: Ctx, key: str) -> bool:
