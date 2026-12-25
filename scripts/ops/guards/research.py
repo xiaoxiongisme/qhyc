@@ -2097,7 +2097,10 @@ def _c_s2_manual_tunnel_single(c: Ctx) -> tuple[bool, str, str, str]:
         ).stdout.strip().splitlines()
         # 允许出现在本守卫自身（负向探测串）；注释里提到 trycloudflare 不算违规，
         # 只有真实 URL 字面量才算「还在用临时隧道」。
-        offenders = [p for p in src if "guard_invariants.py" not in p]
+        # 守卫包内负向探测串（含 trycloudflare 字面量）不是生产引用；
+        # 拆分后守卫位于 scripts/ops/guards/，须一并排除避免自匹配。
+        offenders = [p for p in src
+                     if "guard_invariants.py" not in p and "/scripts/ops/guards/" not in p]
         if offenders:
             bad.append("仓库仍引用 trycloudflare：" + ", ".join(offenders[:4]))
     except Exception as exc:  # noqa: BLE001

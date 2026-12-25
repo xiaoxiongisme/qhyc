@@ -489,3 +489,17 @@ def _plf_clean_state(c: Ctx) -> tuple[bool | None, str]:
 
 def _plf_src(c: Ctx, rel: str) -> str:
     return (Path(__file__).resolve().parents[2] / rel).read_text(encoding="utf-8", errors="ignore")
+
+
+def guard_source() -> str:
+    """CL-20261226-11：守卫按域拆模块后的等价源码聚合视图（供静态自读断言）。
+
+    口径：入口 + 公共基础 + 7 个域模块全文拼接，与原单文件逐节点等价；
+    守卫内凡「读自身源码做静态防回退」的断言一律走本视图，不读 1286 行薄入口。
+    """
+    _root = Path(__file__).resolve().parents[2]
+    _dir = _root / "scripts/ops/guards"
+    parts = [(_root / "scripts/ops/guard_invariants.py").read_text(encoding="utf-8", errors="ignore")]
+    for _n in ("common", "scope", "data", "ops", "research", "plf", "evidence", "misc"):
+        parts.append((_dir / f"{_n}.py").read_text(encoding="utf-8", errors="ignore"))
+    return "\n".join(parts)

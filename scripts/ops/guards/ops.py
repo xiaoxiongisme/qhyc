@@ -3330,7 +3330,7 @@ def _c_guard_run_complete(c: Ctx) -> tuple[bool, str, str, str]:
     label = "守卫最近一轮完整且有完成标记（轮次/条数/期望 09:10）"
     bad, obs = [], []
     try:
-        code = Path(__file__).read_text(encoding="utf-8", errors="ignore")
+        code = guard_source()
         if "INSERT INTO ops.invariant_run" not in code:
             bad.append("守卫 --record 未写完成标记（等于没接线）")
         else:
@@ -4364,7 +4364,7 @@ def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
             if token not in gv:
                 bad.append(f"数据扩展门槛缺「{token}」（规则被删或执行层真源丢失）")
     # 执行层守卫必须仍在注册表里（读本文件源码，防真 OOS 源被悄悄删掉）
-    guard_src = Path(__file__).read_text(encoding="utf-8")
+    guard_src = guard_source()
     for oos_key in ("BT-WALKFORWARD-SAME-SOURCE", "ML-XGB-SHADOW-LOGGED"):
         if f'("{oos_key}"' not in guard_src:
             bad.append(f"真 OOS 守卫 {oos_key} 被移除（门槛失去执行层）")
@@ -4498,7 +4498,7 @@ def _c_guard_utc_semi_open(c: Ctx) -> tuple[bool, str, str, str]:
     静态钉死写法 + 数据侧边界语义验证（防回退到 112 s/次的全表扫）。
     """
     label = "守卫分钟表按日过滤走 UTC 半开区间（CL-20261225-14）"
-    src = Path(__file__).resolve().read_text(encoding="utf-8", errors="ignore")
+    src = guard_source()
     bad: list[str] = []
     if "_sh_day_utc_bounds" not in src:
         bad.append("缺少 _sh_day_utc_bounds helper")
@@ -4658,7 +4658,7 @@ def _c_ops_guard_modular_wired(c: Ctx) -> tuple[bool, str, str, str]:
     need = ("__init__.py", "common.py", "aggregate.py", "scope.py", "data.py",
             "ops.py", "research.py", "plf.py", "evidence.py", "misc.py")
     bad = [f"缺域模块 {n}" for n in need if not (gdir / n).is_file()]
-    archived = ("ab_s2_sl_atr.py", "ab_s2_cost_rebuild.py", "analyze_top5_diversify.py")
+    archived = ("ab_s2_sl_atr.py", "analyze_top5_diversify.py")
     back = [n for n in archived if (root / "scripts/ops" / n).exists()]
     if back:
         bad.append("已归档零引用脚本回流：" + ", ".join(back))

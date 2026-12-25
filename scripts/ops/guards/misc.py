@@ -2943,7 +2943,7 @@ def _c_roll_min5_no_fake_jump(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "白名单为空", "l3_ref.tradable_variety 无有效品种"
     # CL-20261211-02：静态防回退——本函数源码必须保留 chunk 剪枝写法，
     # 否则退回开放区间 LATERAL 会重现 109s 慢查询 + signal 9 OOM。
-    _self_src = Path(__file__).read_text(encoding="utf-8", errors="ignore")
+    _self_src = guard_source()
     _fn_src = _self_src.split("def _c_roll_min5_no_fake_jump", 1)[-1].split("\ndef ", 1)[0]
     _regress = []
     if "b.bucket = ANY(ARRAY(SELECT seg_start FROM bd))" not in _fn_src:
@@ -3981,7 +3981,7 @@ def _c_5m_freshness_isolated(c: Ctx) -> tuple[bool, str, str, str]:
         "safe_returns_ok_only": "return [r.symbol for r in checked if r.ok], checked" in safe,
         "runner_uses_safe": "require_fresh_safe(" in runner,
         "strict_gate_kept": "raise BarFreshnessError" in strict,
-        "independent_guard_kept": "def _c_5m_bar_fresh" in (_FIVE_MIN_ROOT / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8"),
+        "independent_guard_kept": "def _c_5m_bar_fresh" in guard_source(),
     }
     bad = [k for k, v in checks.items() if not v]
     return not bad, "5m 扫描新鲜度门逐品种隔离且严格门保留", \
@@ -4032,7 +4032,7 @@ def _c_5m_complete_gate(c: Ctx) -> tuple[bool, str, str, str]:
         # 严格版 require_fresh 仍在门模块中保留，供严格口径调用方使用。
         "runner.calls_gate": "require_fresh_safe(" in runner,
         "gate.has_safe": "def require_fresh_safe" in gate,
-        "guard.per_symbol": "FIVE_MIN_POOL" in (_FIVE_MIN_ROOT / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8"),
+        "guard.per_symbol": "FIVE_MIN_POOL" in guard_source(),
     }
     bad = [k for k, v in checks.items() if not v]
     return not bad, "5m 完备性门存在且被扫描器真实调用", \
