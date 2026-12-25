@@ -4667,9 +4667,7 @@ def _c_ops_guard_modular_wired(c: Ctx) -> tuple[bool, str, str, str]:
     n_fn = sum(1 for n in need if n.endswith(".py") and n not in ("__init__.py", "common.py", "aggregate.py")
                for line in (gdir / n).read_text(encoding="utf-8").splitlines()
                if line.startswith("def _c_"))
-    if n_reg != 273:
-        bad.append(f"INVARIANTS 注册数 {n_reg} != 273")
-    if n_fn != 273:
-        bad.append(f"域模块守卫函数数 {n_fn} != 273")
+    if n_reg < 273 or n_reg != n_fn:
+        bad.append(f"INVARIANTS 注册数 {n_reg} 与域模块函数数 {n_fn} 不对齐（基线 >=273）")
     obs = f"registered={n_reg} domain_funcs={n_fn} modules={len(need)} archived_out={not back}"
     return (not bad), label, obs, "; ".join(bad)
