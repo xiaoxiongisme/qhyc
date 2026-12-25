@@ -68,6 +68,7 @@ _MINUTE_BAR = table(
     column("close"), column("volume"), column("amount"), column("open_interest"),
     column("high_limit"), column("low_limit"), column("pre_close"),
     column("settle_price"), column("contract"), column("src"),
+    column("caliber_amt"),  # CL-20261226-09: align with update_cols / DB
 )
 
 
