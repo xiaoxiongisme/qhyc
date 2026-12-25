@@ -363,7 +363,7 @@ def wait_closed_bucket_ready(target_bucket,
             # 若源确已给出目标桶（上面 cov >= tb 分支），仍正常执行不漏扫。
             if at_close and _time.monotonic() >= grace_until:
                 logger.info(
-                    "[5M-P0A] 会话收盘边界 %s 源分钟停留在 %s → 跳过本轮（非采集故障）",
+                    "[5M-P0A] 会话收盘边界 {} 源分钟停留在 {} → 跳过本轮（非采集故障）",
                     tb.strftime("%m-%d %H:%M"), cov)
                 return "session_close_boundary", last
         if _time.monotonic() >= deadline:
