@@ -69,6 +69,7 @@ _MINUTE_BAR = table(
     column("high_limit"), column("low_limit"), column("pre_close"),
     column("settle_price"), column("contract"), column("src"),
     column("caliber_amt"),  # CL-20261226-09: align with update_cols / DB
+    schema="l0_raw",  # CL-20261226-09: 直写主表，避免 public.minute_bar 兼容视图缺新列
 )
 
 
