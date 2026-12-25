@@ -3386,29 +3386,25 @@ def _c_l1_session_grid(c: Ctx) -> tuple[bool, str, str, str]:
         "bar_15m": ["09:00", "10:30", "13:30", "21:00"],
         "bar_5m":  ["09:00", "10:20", "10:25", "10:30", "13:30", "21:00"],
     }
-    hits: list[str] = []
-    total = 0
+    from .data import _chunk_lifecycle_check
+    pred = ("symbol = ANY(:syms) "
+            "AND bucket >= timestamptz '2015-01-01 00:00+08' "
+            "AND to_char(bucket, 'HH24:MI') = ANY(:labs)")
+    bad: list[str] = []
+    n_comp = n_base = n_uncomp = 0
     for tbl, labs in bad_labels.items():
-        try:
-            n = c.scalar(
-                f"SELECT count(*) FROM l1_mkt.{tbl} "
-                " WHERE symbol = ANY(:syms) "
-                "   AND bucket >= timestamptz '2015-01-01 00:00+08' "
-                "   AND to_char(bucket, 'HH24:MI') = ANY(:labs)",
-                syms=syms, labs=labs) or 0
-        except Exception as exc:                          # noqa: BLE001
-            return False, label, f"{tbl} 查询失败 {type(exc).__name__}: {str(exc)[:70]}", (
-                "查询失败 → 无法判定（不要当成通过）")
-        total += int(n)
-        if n:
-            hits.append(f"{tbl}={int(n):,}")
-    return total == 0, label, (
-        f"{len(syms)} 个 symbol / 2015-01-01 起 / 旧网格残留 {total:,} 根"
-        + (f"（{', '.join(hits)}）" if hits else "")
-    ), ("" if total == 0 else
-        "仍有旧网格 bucket（time_bucket 左沿）→ 该区间未按会话网格重建，"
-        "或重建脚本的 DELETE 窗口漏了边界。见 CL-20261109-14 / "
-        "scripts/ops/rebuild_l1_grid.py")
+        b, (nc, nb, nu) = _chunk_lifecycle_check(
+            c, (f"l1_mkt.{tbl}",), pred, "l1_session_grid",
+            {"syms": syms, "labs": labs})
+        bad += [f"{tbl}:{x}" for x in b]
+        n_comp += nc
+        n_base += nb
+        n_uncomp += nu
+    return (not bad), label, (
+        f"{len(syms)} 个 symbol / 2015-01-01 起 / "
+        f"压缩块基线 {n_base}/{n_comp} / 活跃块实时扫 {n_uncomp}"), (
+        "；".join(bad[:12]) if bad else
+        "CL-20261109-14 已重建 2015+ 会话网格；CL-20261226-13 分层审计")
 
 
 def _c_push_log_retired(c: Ctx) -> tuple[bool, str, str, str]:

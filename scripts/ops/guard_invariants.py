@@ -105,6 +105,7 @@ from scripts.ops.guards.data import (  # noqa: F401
     _c_amount_caliber_consistent,
     _c_data_collect_range_metadata,
     _c_data_l0_upsert_schema_pinned,
+    _c_data_chunk_baseline_pinned,
 )
 from scripts.ops.guards.ops import (  # noqa: F401
     _c_push_delivery_healthy,
@@ -1114,6 +1115,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-SYNTH-L1-STALE-WINDOW", "指数层 stale 检查 l1 时间窗下界（CL-20261226-10）", "block", _c_ops_synth_l1_stale_window),
     ("OPS-GUARD-MODULAR-WIRED", "守卫按域拆模块接线与死脚本归档（CL-20261226-11）", "block", _c_ops_guard_modular_wired),
     ("OPS-COLLECT-CONCURRENCY-BOUNDED", "采集并发度上界与并发抓取/串行落库结构（CL-20261226-12）", "block", _c_ops_collect_concurrency_bounded),
+    # CL-20261226-13 · 守卫同族全表扫一次清零
+    ("DATA-CHUNK-BASELINE-PINNED", "守卫 chunk 生命周期分层与压缩块基线钉住（CL-20261226-13）", "block", _c_data_chunk_baseline_pinned),
 ]
 
 

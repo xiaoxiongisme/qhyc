@@ -1644,43 +1644,81 @@ def _c_contract_daily_clean(c: Ctx) -> tuple[bool, str, str, str]:
             f"{type(exc).__name__}: {str(exc)[:120]}"
 
 
-def _c_no_volume_sentinel(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261225-02：L0/L1/L2 不得存在负成交量（源 CSV 2^63 溢出成 INT64_MIN 的防复发）。"""
-    label = "L0/L1/L2 无负成交量哨兵（INT64_MIN 溢出防复发）"
-    tables = [
-        "l0_raw.minute_bar",
-        "l1_mkt.bar_5m", "l1_mkt.bar_15m", "l1_mkt.bar_30m", "l1_mkt.bar_60m",
-        "l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba", "l2_adj.bar_30m_ba", "l2_adj.bar_60m_ba",
-    ]
-    bad = []
+_CL13_VOLUME_TABLES = (
+    "l0_raw.minute_bar",
+    "l1_mkt.bar_5m", "l1_mkt.bar_15m", "l1_mkt.bar_30m", "l1_mkt.bar_60m",
+    "l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba",
+    "l2_adj.bar_30m_ba", "l2_adj.bar_60m_ba",
+)
+_CL13_OHLC_TABLES = (
+    "l1_mkt.bar_5m", "l1_mkt.bar_15m",
+    "l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba",
+)
+_CL13_BASELINE_TABLE = "ops.dq_chunk_baseline"
+_CL13_OHLC_PRED = ("high < greatest(open, close) "
+                   "OR low > least(open, close) OR high < low")
+
+
+def _chunk_lifecycle_check(c: Ctx, tables, pred: str, check_type: str,
+                           params: dict | None = None):
+    """CL-20261226-13：chunk 生命周期分层不变量检查。
+
+    已压缩 chunk 不可变 → 一次性全量审计留证在 ops.dq_chunk_baseline，
+    守卫只断言「无漏审压缩块」；未压缩 chunk 为活跃写入窗口 → 实时逐块扫谓词。
+    返回 (bad 列表, (压缩块数, 已基线数, 活跃块数))。
+    """
+    bad: list[str] = []
+    n_comp = n_base = n_uncomp = 0
     for t in tables:
+        hs, ht = t.split(".", 1)
         try:
-            r = c.scalar(f"SELECT 1 FROM {t} WHERE volume < 0 LIMIT 1")
-            if r is not None:
-                bad.append(t)
+            chunks = c.rows(
+                "SELECT chunk_schema, chunk_name, is_compressed "
+                "FROM timescaledb_information.chunks "
+                "WHERE hypertable_schema = :hs AND hypertable_name = :ht",
+                hs=hs, ht=ht)
+            baseline = {r[0] for r in c.rows(
+                f"SELECT chunk_name FROM {_CL13_BASELINE_TABLE} "
+                "WHERE hypertable_schema = :hs AND hypertable_name = :ht "
+                "AND check_type = :ct", hs=hs, ht=ht, ct=check_type)}
+            for cs, cn, comp in chunks:
+                if comp:
+                    n_comp += 1
+                    if cn in baseline:
+                        n_base += 1
+                    else:
+                        bad.append(f"{t}:{cn}:未审计压缩块")
+                else:
+                    n_uncomp += 1
+                    r = c.scalar(f"SELECT 1 FROM {cs}.{cn} WHERE {pred} LIMIT 1",
+                                 **(params or {}))
+                    if r is not None:
+                        bad.append(f"{t}:{cn}:活跃块脏行")
         except Exception as exc:  # noqa: BLE001
             bad.append(f"{t}:{type(exc).__name__}")
-    return (not bad), label, ("9 张表无负成交量" if not bad else "存在负量"), (
-        "；".join(bad) if bad else "CL-20261225-02 已清洗 AU888 2013-07-09 哨兵")
+    return bad, (n_comp, n_base, n_uncomp)
+
+
+def _c_no_volume_sentinel(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261225-02 / CL-20261226-13：L0/L1/L2 不得存在负成交量哨兵。"""
+    label = "L0/L1/L2 无负成交量哨兵（INT64_MIN 溢出防复发）"
+    bad, (n_comp, n_base, n_uncomp) = _chunk_lifecycle_check(
+        c, _CL13_VOLUME_TABLES, "volume < 0", "volume_nonneg")
+    return (not bad), label, (
+        f"压缩块基线 {n_base}/{n_comp} / 活跃块实时扫 {n_uncomp}"), (
+        "；".join(bad) if bad else
+        "CL-20261225-02 已清洗 AU888 2013-07-09 哨兵；CL-20261226-13 分层审计")
 
 
 def _c_ohlc_self_consistent(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261225-03：L1/L2 存量 OHLC 自洽（high/low 覆盖 open/close）。"""
+    """CL-20261225-03 / CL-20261226-13：L1/L2 存量 OHLC 自洽。"""
     label = "L1/L2 OHLC 自洽（high/low 覆盖 open/close）"
-    tables = ["l1_mkt.bar_5m", "l1_mkt.bar_15m",
-              "l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba"]
-    bad = []
-    for t in tables:
-        try:
-            r = c.scalar(
-                f"SELECT 1 FROM {t} WHERE high < greatest(open, close) "
-                f"OR low > least(open, close) OR high < low LIMIT 1")
-            if r is not None:
-                bad.append(t)
-        except Exception as exc:  # noqa: BLE001
-            bad.append(f"{t}:{type(exc).__name__}")
-    return (not bad), label, ("4 张表自洽" if not bad else "存在违例"), (
-        "；".join(bad) if bad else "CL-20261225-03 已清洗存量并备份")
+    bad, (n_comp, n_base, n_uncomp) = _chunk_lifecycle_check(
+        c, _CL13_OHLC_TABLES, _CL13_OHLC_PRED, "ohlc_self_consistent")
+    return (not bad), label, (
+        f"压缩块基线 {n_base}/{n_comp} / 活跃块实时扫 {n_uncomp}"), (
+        "；".join(bad) if bad else
+        "CL-20261225-03 已清洗存量并备份；CL-20261226-13 分层审计")
 
 
 def _c_amount_caliber_consistent(c: Ctx) -> tuple[bool, str, str, str]:
@@ -1794,3 +1832,51 @@ def _c_data_l0_upsert_schema_pinned(c: Ctx) -> tuple[bool, str, str, str]:
         if sch == "public" and has:
             bad.append("public.minute_bar 视图列定义已变化，需复核 schema 钉死")
     return (not bad), label, "schema=l0_raw caliber_amt_aligned=" + str(not bad), "; ".join(bad)
+
+
+def _c_data_chunk_baseline_pinned(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-13：chunk 生命周期分层审计接线与防全表扫回退。
+
+    钉住三件事：① 所有相关已压缩 chunk 均有一次性全量审计留证；
+    ② 两个存量守卫真实走 _chunk_lifecycle_check 且旧全表扫写法不回流；
+    ③ 采集侧入口对负量/INT64 溢出有防线（根因层防复发）。
+    """
+    label = "守卫 chunk 生命周期分层与压缩块基线钉住（CL-20261226-13）"
+    from .common import guard_source
+    bad: list[str] = []
+    has_tbl = c.scalar(
+        "SELECT count(*) FROM information_schema.tables "
+        "WHERE table_schema='ops' AND table_name='dq_chunk_baseline'")
+    if not has_tbl:
+        return False, label, "缺 ops.dq_chunk_baseline", "缺 ops.dq_chunk_baseline 基线表"
+    for ct, tables in (("volume_nonneg", _CL13_VOLUME_TABLES),
+                       ("ohlc_self_consistent", _CL13_OHLC_TABLES),
+                       ("l1_session_grid",
+                        tuple(f"l1_mkt.{t}" for t in
+                              ("bar_5m", "bar_15m", "bar_30m", "bar_60m")))):
+        rows = c.rows("""
+            SELECT ch.chunk_schema, ch.chunk_name
+            FROM timescaledb_information.chunks ch
+            LEFT JOIN ops.dq_chunk_baseline b
+              ON b.hypertable_schema = ch.hypertable_schema
+             AND b.hypertable_name = ch.hypertable_name
+             AND b.chunk_name = ch.chunk_name
+             AND b.check_type = :ct
+            WHERE ch.is_compressed
+              AND (b.chunk_name IS NULL OR b.cl_ref IS NULL)
+              AND (ch.hypertable_schema || '.' || ch.hypertable_name) = ANY(:tables)
+        """, ct=ct, tables=list(tables))
+        if rows:
+            bad.append(f"{ct} 漏审压缩块 {len(rows)} 个")
+    src = guard_source()
+    n_call = src.count("_chunk_lifecycle_check(")
+    if n_call < 4:  # 1 处定义 + 3 处守卫调用
+        bad.append(f"_chunk_lifecycle_check 出现 {n_call} 处（应 >= 4）")
+    n_old = src.count("SELECT 1 FROM {t} WHERE volume < 0 LIMIT 1")
+    if n_old > 1:  # 1 次为本守卫自身的静态检查字面量
+        bad.append(f"仍存在旧全表扫写法 {n_old} 处")
+    mc = (Path(__file__).resolve().parents[2] / "app/ingest/minute_collector.py").read_text(
+        encoding="utf-8")
+    if "n_bad_vol" not in mc or "9_223_372_036_854_775_807" not in mc:
+        bad.append("采集侧负量/INT64 溢出入口防线缺失")
+    return (not bad), label, f"漏审=0 / 分层调用={n_call} / 旧全表扫={n_old - 1}", "; ".join(bad)

@@ -335,6 +335,7 @@ class MinuteCollector:
             return []
         rows: list[dict] = []
         n_offhour = 0
+        n_bad_vol = 0
         for _, r in df.iterrows():
             dt = _parse_ak_minute_dt(r.get("datetime"))
             o = r.get("open"); h = r.get("high"); l = r.get("low"); c = r.get("close")
@@ -352,6 +353,16 @@ class MinuteCollector:
                 n_offhour += 1
                 continue
             vol = r.get("volume")
+            # CL-20261226-13 写入侧防线：源 CSV 2^63 溢出成 INT64_MIN 会污染
+            # L0 负量哨兵并传导到 L1/L2 量汇总；在入库前逐根拒绝并记录，
+            # 避免事后靠 3.8 亿行全表扫守卫才发现。
+            try:
+                vol_i = int(vol) if vol is not None else 0
+            except (TypeError, ValueError):
+                vol_i = -1
+            if vol_i < 0 or vol_i > 9_223_372_036_854_775_807:
+                n_bad_vol += 1
+                continue
             oi = r.get("hold")
             rows.append(
                 {
@@ -361,7 +372,7 @@ class MinuteCollector:
                     "high": float(h),
                     "low": float(l),
                     "close": float(c),
-                    "volume": int(vol) if vol is not None else 0,
+                    "volume": vol_i,
                     "amount": None,  # akshare 1 分钟 K 无成交额字段
                     # CL-20261225-04：显式标不可用，避免沿用库默认 caliber_amt='true'
                     # 让下游把 NULL 误当「真实单边成交额」。
@@ -379,6 +390,10 @@ class MinuteCollector:
             logger.warning(
                 f"[minute] {spec.symbol} 丢弃 {n_offhour} 根非交易时段 bar"
                 f"（休市期合成 bar，CL-20261109-04）")
+        if n_bad_vol:
+            logger.warning(
+                f"[minute] {spec.symbol} 丢弃 {n_bad_vol} 根负量/INT64 溢出 bar"
+                f"（写入侧防线，CL-20261226-13）")
         # ★ CL-20261112-09：在逐根过滤**之后**裁切。先裁切再过滤会被尾部的
         # 非交易时段合成 bar 吃掉窗口，导致有效根数不足。
         limit = realtime_bars_limit() if bars is None else bars
