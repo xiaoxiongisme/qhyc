@@ -10290,6 +10290,61 @@ def _c_guard_run_complete(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, label, " / ".join(obs), "；".join(bad)
 
 
+def _c_pgdata_bind_mount(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261225-09：PGDATA bind mount 必须真实生效且 fstab 持久化。
+
+    宿主 ops_monitor.py 每 10 分钟探测 findmnt/fstab 并写 /app/runtime/
+    pgdata_mount_health.json（容器无法直接 findmnt 宿主挂载命名空间）。
+    若 bind 失效，88G 数据库会静默回落根盘并数小时内再次写满系统盘。
+    """
+    label = "PGDATA 宿主 bind mount 生效且已 fstab 持久化"
+    p = Path("/app/runtime/pgdata_mount_health.json")
+    if not p.exists():
+        return False, label, "无健康快照", "缺 /app/runtime/pgdata_mount_health.json（ops_monitor 未接线）"
+    try:
+        st = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "快照不可解析", f"健康快照解析失败 {type(exc).__name__}"
+    bad, obs = [], []
+    obs.append(f"source={st.get('pgdata_source') or '未知'} fstab={st.get('fstab_bind_ok')}")
+    if st.get("pgdata_source") != "/dev/vdb[/qhyc_pgdata]":
+        bad.append(f"pgdata 挂载源 {st.get('pgdata_source')!r} ≠ /dev/vdb[/qhyc_pgdata]")
+    if not st.get("pgdata_mount_ok"):
+        bad.append("ops_monitor 判定 pgdata bind mount 异常")
+    if not st.get("fstab_bind_ok"):
+        bad.append("fstab 缺 bind 持久化行（重启即回落根盘）")
+    return not bad, label, " / ".join(obs), "；".join(bad)
+
+
+def _c_data_disk_safe(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261225-09：数据库所在 /data 卷水位受控且宿主监控新鲜。"""
+    label = "/data 卷水位受控且宿主监控新鲜"
+    p = Path("/app/runtime/pgdata_mount_health.json")
+    if not p.exists():
+        return False, label, "无健康快照", "缺 /app/runtime/pgdata_mount_health.json"
+    try:
+        import datetime as dt  # noqa: PLC0415
+        st = json.loads(p.read_text(encoding="utf-8"))
+        at = dt.datetime.fromisoformat(str(st.get("updated_at") or ""))
+        age_h = (dt.datetime.now(dt.timezone.utc) - at).total_seconds() / 3600
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "快照不可解析", f"健康快照解析失败 {type(exc).__name__}"
+    bad, obs = [], []
+    d_pct = st.get("data_disk_pct")
+    d_free = st.get("data_disk_free_gb")
+    obs.append(f"/data={d_pct}% free={d_free}G age={age_h:.1f}h")
+    if age_h > 2:
+        bad.append(f"宿主监控快照已 {age_h:.1f}h 未刷新（>2h，监控可能停摆）")
+    if d_pct is None or d_free is None:
+        bad.append("缺 /data 水位指标")
+    else:
+        if float(d_pct) >= 93.0:
+            bad.append(f"/data 已用 {d_pct}% 达严重线 93%")
+        if float(d_free) < 20.0:
+            bad.append(f"/data 可用 {d_free}G 低于安全线 20G")
+    return not bad, label, " / ".join(obs), "；".join(bad)
+
+
 def _c_backup_capacity_safe(c: Ctx) -> tuple[bool, str, str, str]:
     """备份不得把系统盘撑爆，且状态必须可见（CL-20261112-06 P1）。
 
@@ -15953,6 +16008,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      _c_guard_run_complete),
     ("OPS-BACKUP-CAPACITY-SAFE", "周全量备份容量受控且状态可见", "block",
      _c_backup_capacity_safe),
+    ("OPS-PGDATA-BIND-MOUNT", "PGDATA 宿主 bind mount 生效且已持久化", "block",
+     _c_pgdata_bind_mount),
+    ("OPS-DATA-DISK-SAFE", "/data 卷水位受控且宿主监控新鲜", "block",
+     _c_data_disk_safe),
     ("OPS-PUSH-GUARD-R3", "推送额度 DB 持久化 + 备用通道真接线", "block",
      _c_push_guard_r3),
     # CL-20261116-01：少数面发现独立分区。两条 block 级防漂移——

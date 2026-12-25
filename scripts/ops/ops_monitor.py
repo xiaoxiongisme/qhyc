@@ -61,6 +61,16 @@ LOAD_WARN_RATIO = 1.5      # load5 > cores × 1.5
 MEM_WARN = 85.0            # %
 DISK_WARN = 85.0           # %
 DISK_CRIT = 93.0           # %
+# CL-20261225-09：CL-20261225-08 将 PGDATA 迁至 /data 后，必须独立监控数据库所在卷
+# 的水位与 bind mount 持久性 —— 仅看根盘 / 会漏掉「/data 写满」与「bind 失效导致
+# 88G 数据库静默回落根盘」两种故障（迁移前根盘 94%/8G 可用曾使周备份空间预检 ABORT）。
+DATA_DISK_WARN = 85.0      # %
+DATA_DISK_CRIT = 93.0      # %
+PGDATA_MOUNT_TARGET = "/var/lib/docker/volumes/qhyc_pgdata/_data"
+PGDATA_EXPECTED_SOURCE = "/dev/vdb[/qhyc_pgdata]"
+PGDATA_FSTAB_BIND = "/data/qhyc_pgdata /var/lib/docker/volumes/qhyc_pgdata/_data none bind 0 0"
+BACKUP_OFFSITE_STATE = os.path.expanduser("~/qhyc_work/share/runtime/backup_offsite.json")
+BACKUP_OFFSITE_MAX_AGE_DAYS = 9
 DATA_LAG_WARN = 2          # 天（自然日；仅在交易日真源不可用时兜底）
 DATA_LAG_TRADE_WARN = 0    # 个交易日；落后 >0 即报（期望值已扣除未收盘的今天）
 # 日线入库截止小时（CL-20261211-04）
@@ -206,6 +216,12 @@ def sample_system() -> dict:
     total, used, free = shutil.disk_usage("/")
     disk_pct = used / total * 100
     disk_free_gb = round(free / 1024 ** 3, 1)
+    data_disk_pct = None
+    data_disk_free_gb = None
+    if os.path.isdir("/data"):
+        d_total, d_used, d_free = shutil.disk_usage("/data")
+        data_disk_pct = round(d_used / d_total * 100, 1)
+        data_disk_free_gb = round(d_free / 1024 ** 3, 1)
     meminfo: dict[str, int] = {}
     try:
         for line in open("/proc/meminfo", encoding="utf-8"):
@@ -227,10 +243,96 @@ def sample_system() -> dict:
         "cores": cores,
         "disk_pct": round(disk_pct, 1),
         "disk_free_gb": disk_free_gb,
+        "data_disk_pct": data_disk_pct,
+        "data_disk_free_gb": data_disk_free_gb,
         "mem_pct": round(mem_pct, 1),
         "mem_total_gb": mem_total_gb,
         "swap_pct": swap_pct,
     }
+
+
+PGDATA_HEALTH_FILE = os.path.expanduser("~/qhyc_work/share/runtime/pgdata_mount_health.json")
+
+
+def write_health_snapshot(metrics: dict, issues: list) -> None:
+    """CL-20261225-09：把宿主侧挂载/磁盘/异地备份观测写入共享 runtime。
+
+    容器内守卫通过 bind mount 读这份状态（容器无法直接 findmnt 宿主挂载命名空间），
+    使「pgdata bind mount 有效 + /data 水位受控」成为机器可断言的不变量。
+    """
+    import datetime as dt  # noqa: PLC0415
+    import json  # noqa: PLC0415
+    src = ""
+    rc, out = sh(["findmnt", "-no", "SOURCE", "-T", PGDATA_MOUNT_TARGET])
+    if rc == 0:
+        src = out.strip()
+    rc2, _ = sh(["grep", "-qF", PGDATA_FSTAB_BIND, "/etc/fstab"])
+    payload = {
+        "updated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "pgdata_mount_ok": bool(metrics.get("pgdata_mount_ok")),
+        "pgdata_source": src,
+        "fstab_bind_ok": rc2 == 0,
+        "data_disk_pct": metrics.get("data_disk_pct"),
+        "data_disk_free_gb": metrics.get("data_disk_free_gb"),
+        "root_disk_pct": metrics.get("disk_pct"),
+        "root_disk_free_gb": metrics.get("disk_free_gb"),
+        "backup_offsite_ok": bool(metrics.get("backup_offsite_ok")),
+        "issue_keys": [k for _, k, _ in issues],
+    }
+    try:
+        os.makedirs(os.path.dirname(PGDATA_HEALTH_FILE), exist_ok=True)
+        tmp = PGDATA_HEALTH_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, PGDATA_HEALTH_FILE)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[monitor] 健康快照写入失败：{type(exc).__name__}: {exc}")
+
+
+def _check_pgdata_mount(sh_fn) -> tuple[bool, str]:
+    """CL-20261225-09：核验 PGDATA bind mount 与 fstab 持久化。
+
+    bind mount 失效时 PostgreSQL 会把 88G 数据写回根盘，系统盘数小时内再次写满；
+    因此「当前挂载源」与「重启后能自动恢复」必须同时成立，任一不满足即 CRIT。
+    """
+    rc, out = sh_fn(["findmnt", "-no", "SOURCE", "-T", PGDATA_MOUNT_TARGET])
+    src = (out or "").strip()
+    if rc != 0 or src != PGDATA_EXPECTED_SOURCE:
+        return False, ("pgdata bind mount 当前源={0!r}（期望 {1}）；"
+                       "数据库可能已回落根盘").format(src or "未挂载", PGDATA_EXPECTED_SOURCE)
+    rc2, _ = sh_fn(["grep", "-qF", PGDATA_FSTAB_BIND, "/etc/fstab"])
+    if rc2 != 0:
+        return False, "fstab 缺 bind 持久化行，重启后 pgdata 会回落根盘"
+    return True, f"{PGDATA_MOUNT_TARGET} ← {src}（fstab 已持久化）"
+
+
+def _check_backup_offsite() -> tuple[bool, str]:
+    """CL-20261225-09：云端中转模式下异地副本必须新鲜且已校验（9 天红线）。"""
+    import datetime as dt  # noqa: PLC0415
+    import json  # noqa: PLC0415
+    if not os.path.isfile(BACKUP_OFFSITE_STATE):
+        return False, "缺 backup_offsite.json，无法确认异地副本存在"
+    try:
+        st = json.load(open(BACKUP_OFFSITE_STATE, encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return False, f"backup_offsite.json 不可解析（{type(exc).__name__}）"
+    at = str(st.get("updated_at") or "")
+    cp = int(st.get("local_copies") or 0)
+    ver = bool(st.get("verified"))
+    age = 999
+    if at:
+        try:
+            t = dt.datetime.fromisoformat(at.replace("Z", "+00:00"))
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=dt.timezone.utc)
+            age = int((dt.datetime.now(dt.timezone.utc) - t).total_seconds() // 86400)
+        except ValueError:
+            age = 999
+    if cp >= 1 and ver and age <= BACKUP_OFFSITE_MAX_AGE_DAYS:
+        return True, f"异地副本 {cp} 份 / {age} 天前 / verified=true"
+    return False, ("异地副本失效：{0} 份 / {1} 天前 / verified={2}"
+                   "（超过 {3} 天即判备份链断裂，请检查本机 qhyc_pull_backup.sh）").format(
+                       cp, age, str(ver).lower(), BACKUP_OFFSITE_MAX_AGE_DAYS)
 
 
 def collect(sh_fn=None, psql_fn=None, system_fn=None) -> dict:
@@ -268,6 +370,32 @@ def collect(sh_fn=None, psql_fn=None, system_fn=None) -> dict:
 
     if sm.get("swap_pct") is not None:
         m["swap_pct"] = sm["swap_pct"]
+
+    # 1a. /data 卷水位（CL-20261225-09：PGDATA 迁移后的主数据盘）
+    if sm.get("data_disk_pct") is not None:
+        d_pct = sm["data_disk_pct"]
+        d_free = sm.get("data_disk_free_gb")
+        m["data_disk_pct"] = d_pct
+        m["data_disk_free_gb"] = d_free
+        if d_pct >= DATA_DISK_CRIT:
+            issues.append(("crit", "disk_data",
+                           f"/data 已用 {d_pct:.1f}%（剩余 {d_free} GB）"))
+        elif d_pct >= DATA_DISK_WARN:
+            issues.append(("warn", "disk_data",
+                           f"/data 已用 {d_pct:.1f}%（剩余 {d_free} GB）"))
+
+    # 1b. PGDATA bind mount 与 fstab 持久化（CL-20261225-09）
+    mnt_ok, mnt_desc = _check_pgdata_mount(sh_fn)
+    m["pgdata_mount_ok"] = mnt_ok
+    if not mnt_ok:
+        issues.append(("crit", "pgdata_mount",
+                       mnt_desc + " —— 见 CL-20261225-08，请立即核查挂载"))
+
+    # 1c. 异地备份副本新鲜度（CL-20261225-09：补宿主侧即时告警）
+    bok, bdesc = _check_backup_offsite()
+    m["backup_offsite_ok"] = bok
+    if not bok:
+        issues.append(("warn", "backup_offsite", bdesc))
 
     # 2. 容器
     down = []
@@ -482,8 +610,11 @@ def render_alert(issues, metrics) -> str:
         lines.append(f"- {'**严重**' if level == 'crit' else '警告'}：{desc}")
     lines += ["", "---",
               f"负载 {metrics.get('load5')}（{metrics.get('cores')} 核）｜"
-              f"内存 {metrics.get('mem_pct')}%｜磁盘 {metrics.get('disk_pct')}%｜"
-              f"剩余 {metrics.get('disk_free_gb')} GB"]
+              f"内存 {metrics.get('mem_pct')}%｜根盘 {metrics.get('disk_pct')}%"
+              f"（剩余 {metrics.get('disk_free_gb')} GB）｜"
+              f"/data {metrics.get('data_disk_pct')}%"
+              f"（剩余 {metrics.get('data_disk_free_gb')} GB）｜"
+              f"pgdata挂载={'OK' if metrics.get('pgdata_mount_ok') else '异常'}"]
     if metrics.get("data_lag_trade") is not None:
         lines.append(f"数据最新 {metrics.get('latest_data_date')}"
                      f"（落后 {metrics.get('data_lag_trade')} 个交易日，"
@@ -498,7 +629,10 @@ def render_daily(metrics, issues) -> str:
     lines = [f"## 📊 qhyc 云端日报 {datetime.now(SH):%Y-%m-%d}", "",
              f"- 负载(5min)：**{metrics.get('load5')}** / {metrics.get('cores')} 核",
              f"- 内存：{metrics.get('mem_pct')}% （总 {metrics.get('mem_total_gb')} GB）",
-             f"- 磁盘：{metrics.get('disk_pct')}% （剩余 {metrics.get('disk_free_gb')} GB）",
+             f"- 根盘 /：{metrics.get('disk_pct')}% （剩余 {metrics.get('disk_free_gb')} GB）",
+             f"- 数据盘 /data：{metrics.get('data_disk_pct')}% "
+             f"（剩余 {metrics.get('data_disk_free_gb')} GB）"
+             f"｜pgdata bind mount：{'OK' if metrics.get('pgdata_mount_ok') else '异常'}",
              f"- 容器：{'全部正常' if not metrics.get('containers_down') else '异常 ' + str(metrics.get('containers_down'))}",
              f"- 系统服务：{'全部正常' if not metrics.get('units_down') else '异常 ' + str(metrics.get('units_down'))}",
              f"- API /health：{metrics.get('api_code')}｜DB：{'ok' if metrics.get('db_ok') else 'DOWN'}",
@@ -528,6 +662,7 @@ def main() -> int:
     token = load_token()
     data = collect()
     metrics, issues = data["metrics"], data["issues"]
+    write_health_snapshot(metrics, issues)
 
     # 监控自身的健康状况也算一项检查：冷却状态写不进去 ⇒ 「不重复打扰」这个承诺
     # 已经失效，必须让用户知道，而不是让它在日志里静默一个月。
