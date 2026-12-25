@@ -15834,6 +15834,103 @@ def _c_ops_repo_hygiene_audit(c: Ctx) -> tuple[bool, str, str, str]:
         f"c6_wired={'C6 仓库根卫生' in sync} cl05={cl5[0][0] if cl5 else 'MISSING'}"), (
         "; ".join(bad))
 
+def _c_data_collect_range_metadata(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-06：采集侧取数元数据旁路落库与真实引用（宽松，不误伤动态写法）。
+
+    只钉「元数据字段/记录器/采集侧真实调用 + 已有记录的枚举合法性」，
+    不要求必须有记录，也不约束 policy 的具体取值，避免规则过严误伤
+    合法动态采集（临时补数、手工回放、非常规周期）。
+    """
+    label = "采集侧取数元数据披露与接线（CL-20261226-06）"
+    root = Path(__file__).resolve().parents[2]
+    mod = root / "app/ops/collect_range_meta.py"
+    src = (root / "app/ingest/minute_collector.py").read_text(encoding="utf-8")
+    bad: list[str] = []
+    if not mod.exists():
+        bad.append("缺少 app/ops/collect_range_meta.py")
+    else:
+        mtxt = mod.read_text(encoding="utf-8")
+        for token in ("history_exhaustion", "correction_count",
+                      "data_range_policy", "def record_range_meta"):
+            if token not in mtxt:
+                bad.append(f"collect_range_meta.py 缺少 {token}")
+    for token in ("record_range_meta(", "infer_exhaustion("):
+        if token not in src:
+            bad.append(f"minute_collector.py 未真实引用 {token}")
+    cols = {r[0] for r in c.rows(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema='ops' AND table_name='collect_range_metadata'")}
+    need = {"history_exhaustion", "correction_count", "data_range_policy"}
+    miss = sorted(need - cols)
+    if miss:
+        bad.append("ops.collect_range_metadata 缺列 " + ",".join(miss))
+    rows = c.rows("""
+        SELECT count(*),
+               count(*) FILTER (WHERE data_range_policy NOT IN
+                   ('actual_bars','calendar_forced','unknown')),
+               count(*) FILTER (WHERE history_exhaustion < 0 OR correction_count < 0),
+               max(history_exhaustion), max(correction_count)
+        FROM ops.collect_range_metadata
+        WHERE recorded_at >= now() - interval '30 days'
+    """)
+    n, bad_policy, bad_cnt, max_exh, max_corr = (rows[0] if rows else (0, 0, 0, None, None))
+    if bad_policy:
+        bad.append(f"近30天非法 data_range_policy {bad_policy} 条")
+    if bad_cnt:
+        bad.append(f"近30天负计数 {bad_cnt} 条")
+    obs = (f"records_30d={n} bad_policy={bad_policy} max_exhaustion={max_exh} "
+           f"max_correction={max_corr}")
+    return (not bad), label, obs, "; ".join(bad)
+
+
+def _c_s2_dual_attribution_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-07：双轨归因 T+1 全覆盖与 MISSING_FILL 语义拆分。
+
+    宽松断言：钉「归因模块/作业真实引用 + 不反写交易主表 + 每条对账记录都有归因」，
+    不约束归因码取值集合，允许合法的动态归因扩展。
+    """
+    label = "S2 双轨归因全覆盖与语义拆分（CL-20261226-07）"
+    root = Path(__file__).resolve().parents[2]
+    mod = root / "app/ops/s2_dual_attribution.py"
+    src = (root / "scripts/ops/s2_dual_track_recon.py").read_text(encoding="utf-8")
+    bad: list[str] = []
+    if not mod.exists():
+        bad.append("缺少 app/ops/s2_dual_attribution.py")
+    else:
+        mtxt = mod.read_text(encoding="utf-8")
+        for forbidden in ("INSERT INTO public.", "UPDATE public.", "DELETE FROM public."):
+            if forbidden in mtxt:
+                bad.append(f"归因模块越权写交易表：{forbidden}")
+    for token in ("from app.ops.s2_dual_attribution import attribute_plans",
+                  "attribute_plans(session"):
+        if token not in src:
+            bad.append(f"对账作业未真实引用 {token}")
+    cols = {r[0] for r in c.rows(
+        "SELECT column_name FROM information_schema.columns "
+        "WHERE table_schema='ops' AND table_name='s2_dual_attribution'")}
+    miss = sorted({"missing_reason", "attribution_code", "evidence"} - cols)
+    if miss:
+        bad.append("ops.s2_dual_attribution 缺列 " + ",".join(miss))
+    row = c.rows("""
+        SELECT count(*),
+               count(*) FILTER (WHERE a.plan_id IS NULL),
+               count(*) FILTER (WHERE r.recon_status='MISSING_FILL'
+                                  AND r.missing_reason IS NOT NULL)
+        FROM ops.s2_dual_track_recon r
+        LEFT JOIN ops.s2_dual_attribution a ON a.plan_id = r.plan_id
+    """)
+    total, unattr, split = (row[0] if row else (0, 0, 0))
+    if unattr:
+        bad.append(f"未归因对账记录 {unattr}/{total}")
+    if total and split == 0 and c.scalar(
+        "SELECT count(*) FROM ops.s2_dual_track_recon WHERE recon_status='MISSING_FILL'"
+    ):
+        bad.append("MISSING_FILL 语义未拆分（missing_reason 全空）")
+    obs = (f"recon_rows={total} attributed={total - unattr} "
+           f"missing_reason_filled={split}")
+    return (not bad), label, obs, "; ".join(bad)
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -16589,6 +16686,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("EVID-BRAKE-DECLARATION-HONESTY", "组合熔断声明 vs 实际生效诚实暴露（CL-20261226-03）", "block", _c_evid_brake_declaration_honesty),
     ("OPS-OVERLAY-COLD-RECLAIM", "冷 overlay 单块串行回收机制（CL-20261226-04）", "block", _c_ops_overlay_cold_reclaim),
     ("OPS-REPO-HYGIENE-AUDIT", "代码库卫生 C6 接线与台账（CL-20261226-05）", "block", _c_ops_repo_hygiene_audit),
+    # CL-20261226-06/07 · 采集取数元数据 + 双轨归因全覆盖
+    ("DATA-COLLECT-RANGE-METADATA", "采集侧取数元数据披露与接线（CL-20261226-06）", "info", _c_data_collect_range_metadata),
+    ("S2-DUAL-ATTRIBUTION-WIRED", "S2 双轨归因全覆盖与语义拆分（CL-20261226-07）", "block", _c_s2_dual_attribution_wired),
 ]
 
 

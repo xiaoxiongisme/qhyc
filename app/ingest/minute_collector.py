@@ -40,7 +40,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Iterable
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import and_, column, func, or_, table, text
+from sqlalchemy import and_, column, func, literal_column, or_, table, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -54,6 +54,9 @@ from app.ingest.l0_write_guard import (
     tail_bars,
 )
 from app.ingest.trading_window import is_collection_window
+from app.ops.collect_range_meta import (
+    POLICY_ACTUAL_BARS, infer_exhaustion, record_range_meta,
+)
 
 _SH_TZ = ZoneInfo("Asia/Shanghai")
 
@@ -131,6 +134,7 @@ class MinuteCollector:
             "n_symbols": 0, "n_candidates": 0, "n_written": 0,
             "n_skipped_cross_src": 0, "max_lookback_bars": 0,
             "min_ts": None, "max_ts": None, "guard_failed": False,
+            "correction_count": 0, "upsert_touched": 0,  # CL-20261226-06
         }
         # CL-20261215-11：逐品种最新分钟（本轮实际抓取到的最大 ts），用于判定
         # 「所有仍在交易的品种」是否都拿到了闭合桶最后一分钟，而不是只看全局 max。
@@ -230,15 +234,26 @@ class MinuteCollector:
         logger.info(f"[minute] collect_all done: {ok}/{len(results)} symbols")
         # 独立事务写审计：即使本轮全部失败也要留痕，守卫才不会把「采集停了」
         # 误判成「跨源冲突已消失」。
-        record_ingest_audit(
-            "continuous",
-            self._guard,
-            {
-                "ok": ok,
-                "total": len(results),
-                "bars_limit": realtime_bars_limit(),
-                "guard_failed": bool(self._guard.get("guard_failed")),
-            },
+        extra = {
+            "ok": ok,
+            "total": len(results),
+            "bars_limit": realtime_bars_limit(),
+            "guard_failed": bool(self._guard.get("guard_failed")),
+        }
+        record_ingest_audit("continuous", self._guard, extra)
+        # CL-20261226-06：旁路落取数元数据（独立事务，失败不影响采集）。
+        # 与盘立方账号权限零耦合；无智策权限时照样记录。
+        record_range_meta(
+            chain="continuous",
+            collect_key="continuous:" + datetime.now(_SH_TZ).strftime("%Y%m%d%H%M%S"),
+            source="akshare_1min",
+            bar_count=int(self._guard.get("n_candidates") or 0),
+            completed_windows=ok,
+            history_exhaustion=infer_exhaustion(
+                int(self._guard.get("max_lookback_bars") or 0), 1024),
+            correction_count=int(self._guard.get("correction_count") or 0),
+            data_range_policy=POLICY_ACTUAL_BARS,
+            extra=extra,
         )
         return results
 
@@ -410,7 +425,12 @@ class MinuteCollector:
                     diff,
                 ),
             )
-            self.session.execute(stmt)
+            # CL-20261226-06：RETURNING 区分 INSERT(xmax=0) 与同源修订 UPDATE，
+            # 精确统计 correction_count，供 ops.collect_range_metadata 披露。
+            ret = stmt.returning(literal_column("xmax = 0").label("is_insert"))
+            rows_ret = self.session.execute(ret).all()
+            self._guard["correction_count"] += sum(1 for r in rows_ret if not r[0])
+            self._guard["upsert_touched"] += len(rows_ret)
             n += len(batch)
         self.session.commit()
         if n_skipped:

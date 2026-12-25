@@ -189,11 +189,24 @@ def reconcile(session, *, lookback_days: int, all_plans: bool, baseline: bool,
             "VALUES (" + placeholders + ") "
             "ON CONFLICT (plan_id) DO UPDATE SET " + updates), out)
 
+    # CL-20261226-07：与对账同一 T+1 作业内自动归因，覆盖后续所有已收盘计划；
+    # 同时补齐历史尚未归因的记录，dry_run 不写归因旁路表。
+    attribution: dict = {"n": 0, "by_code": {}}
+    if not dry_run:
+        from app.ops.s2_dual_attribution import attribute_plans
+
+        attribution = attribute_plans(session, [r["plan_id"] for r in out])
+        backlog = attribute_plans(session)
+        attribution["n"] += backlog["n"]
+        for k, v in backlog["by_code"].items():
+            attribution["by_code"][k] = attribution["by_code"].get(k, 0) + v
+
     by_status: dict[str, int] = {}
     for r in out:
         by_status[r["recon_status"]] = by_status.get(r["recon_status"], 0) + 1
     summary = {
         "n_plans": len(out), "by_status": by_status,
+        "attribution": attribution,
         "dry_run": dry_run, "baseline": baseline,
         "thresholds_r": {"warn": warn_r, "alert": alert_r},
         "sum_live_pnl": round(sum(r.get("live_pnl") or 0 for r in out), 2),
