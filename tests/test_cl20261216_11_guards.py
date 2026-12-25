@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """CL-20261216-11：8888 滞后阈值收紧(2交易日->1天) + ROLL-SEG-PENDING 换月段待落候选守卫。"""
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 from pathlib import Path
 
@@ -8,7 +9,7 @@ _REPO = Path(__file__).resolve().parents[1]
 
 
 def _src() -> str:
-    return (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8")
+    return guard_source()
 
 
 def _fn(name: str) -> str:

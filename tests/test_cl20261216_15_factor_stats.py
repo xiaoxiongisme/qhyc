@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """CL-20261216-15：因子表统计健康守卫（防 autovacuum 阈值静默失效）。"""
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 from pathlib import Path
 
@@ -8,7 +9,7 @@ _REPO = Path(__file__).resolve().parents[1]
 
 
 def _guard_src() -> str:
-    return (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8")
+    return guard_source()
 
 
 def test_factor_stats_guard_registered():

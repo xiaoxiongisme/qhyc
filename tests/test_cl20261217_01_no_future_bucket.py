@@ -1,4 +1,5 @@
 """CL-20261217-01：60m/30m 上午尾段不得被打成下午未来桶。"""
+from scripts.ops.guards.aggregate import guard_source
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +24,7 @@ def test_rebuild_has_am_clamp():
 
 
 def test_guard_registered():
-    src = GUARD.read_text(encoding="utf-8")
+    src = guard_source()
     assert "def _c_l1_no_future_bucket" in src
     assert '"DATA-L1-NO-FUTURE-BUCKET"' in src
 

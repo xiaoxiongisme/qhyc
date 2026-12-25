@@ -6,6 +6,7 @@
 新判据：兜底品种必须全部 ∉ cfg_products；任一配置内品种走兜底才是真故障。
 """
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 from pathlib import Path
 
@@ -13,7 +14,7 @@ _REPO = Path(__file__).resolve().parents[1]
 
 
 def _guard_src() -> str:
-    return (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8")
+    return guard_source()
 
 
 def _fn_src() -> str:

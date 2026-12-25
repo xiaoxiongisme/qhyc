@@ -1,4 +1,5 @@
 """CL-20261217-02：补数 SQL ranked 必须有 c.ts 时间窗 + 直接等值 JOIN。"""
+from scripts.ops.guards.aggregate import guard_source
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,6 +25,6 @@ def test_join_uses_direct_equality():
 
 
 def test_guard_asserts_window():
-    src = GUARD.read_text(encoding="utf-8")
+    src = guard_source()
     assert "c.ts >= now() - interval '1 day'" in src
     assert "g.ts = c.ts" in src

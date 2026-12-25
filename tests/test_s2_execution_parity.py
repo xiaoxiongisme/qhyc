@@ -9,6 +9,7 @@
   5. migration 与不变量守卫真实存在。
 """
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 import ast
 from pathlib import Path
@@ -110,7 +111,7 @@ def test_migration_and_guard_are_wired():
     assert "ALTER COLUMN tp_px DROP NOT NULL" in mig
     assert "five_min_exit_plan_tp_mode_chk" in mig
     assert mig.count("ADD COLUMN IF NOT EXISTS sim_") == 2
-    guard = (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8")
+    guard = guard_source()
     assert '"5M-S2-EXEC-PARITY"' in guard
     assert "def _c_5m_s2_exec_parity" in guard
     executor = (_REPO / "app" / "strategies" / "five_min" / "exit_executor.py").read_text(

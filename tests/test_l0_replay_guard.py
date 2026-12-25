@@ -7,6 +7,7 @@
 3. **真实接线**（防「表建了没人读」「函数写了没人调」——本项目最贵的失效模式）。
 """
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -191,9 +192,7 @@ def test_eod_job_is_registered_and_never_overwrites():
 
 
 def test_invariants_registered():
-    g = (_ROOT / "scripts" / "ops" / "guard_invariants.py").read_text(
-        encoding="utf-8"
-    )
+    g = guard_source()
     for key in (
         "OPS-L0-CROSS-SRC-QUIET",
         "OPS-L0-REPLAY-BOUNDED",

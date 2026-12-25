@@ -10,6 +10,7 @@ main_contract_map / dim_main_contract_inferred 三表同步停在 T-1，而既�
 fail-loud」「已齐则幂等跳过」「收敛链路真实接线」「绝对基准守卫已注册」。
 """
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 import datetime as dt
 import importlib.util
@@ -174,8 +175,7 @@ def test_writer_chain_and_fail_loud_not_removed():
 
 def test_guard_invariants_registered():
     """绝对新鲜度断言必须以 block 级注册，防再次被相对比较掩盖。"""
-    src = (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(
-        encoding="utf-8")
+    src = guard_source()
     assert '("DATA-DAILY-DERIVED-FRESH"' in src
     assert '"block", _c_daily_derived_fresh)' in src
     assert "def _c_daily_derived_fresh" in src

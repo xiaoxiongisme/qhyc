@@ -5,6 +5,7 @@
 「真产出（覆盖配置品种）+ 新鲜（≤5 天）+ 真引用（pipeline 仍读）」。
 """
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 from pathlib import Path
 
@@ -13,12 +14,12 @@ _GUARD = _REPO / "scripts" / "ops" / "guard_invariants.py"
 
 
 def _fn() -> str:
-    src = _GUARD.read_text(encoding="utf-8")
+    src = guard_source()
     return src.split("def _c_data_smooth_ext_fresh", 1)[1].split("\ndef ", 1)[0]
 
 
 def test_guard_registered_as_block():
-    src = _GUARD.read_text(encoding="utf-8")
+    src = guard_source()
     assert '"DATA-SMOOTH-EXT-FRESH"' in src
     assert "_c_data_smooth_ext_fresh" in src
     line = [l for l in src.splitlines() if '"DATA-SMOOTH-EXT-FRESH"' in l][0]

@@ -1,4 +1,5 @@
 """CL-20261217-03：index 冷层用最近已收盘交易日口径，白盘不误报。"""
+from scripts.ops.guards.aggregate import guard_source
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -7,7 +8,7 @@ GUARD = ROOT / "scripts" / "ops" / "guard_invariants.py"
 
 
 def test_guard_uses_cold_layer_caliber():
-    src = GUARD.read_text(encoding="utf-8")
+    src = guard_source()
     assert "CL-20261217-03" in src
     assert "idx_target = days[1]" in src, "盘中应取上一交易日作 index 基准"
     assert 'if layer == "index":' in src

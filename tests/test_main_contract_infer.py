@@ -9,6 +9,7 @@
 并锁住写入链路 / 守卫断言不许再次消失（本次事故的根因就是「写入方不见了」）。
 """
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 import datetime as dt
 import importlib.util
@@ -155,8 +156,7 @@ def test_normal_conf_mad_is_kept():
 
 def test_guard_invariants_registered():
     """两条 block 断言必须注册进 INVARIANTS（防止口径加完却没挂守卫）。"""
-    guard = os.path.join(_REPO, "scripts", "ops", "guard_invariants.py")
-    src = open(guard, encoding="utf-8").read()
+    src = guard_source()
     for key, fn in (("DATA-MAIN-CONTRACT-INFER-FRESH", "_c_main_contract_infer_fresh"),
                     ("DATA-MAIN-CONTRACT-FOLLOW", "_c_main_contract_follow")):
         assert f'("{key}"' in src, key

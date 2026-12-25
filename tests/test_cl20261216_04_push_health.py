@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """CL-20261216-04：推送投递健康断言接线 + spool 同指纹返回值修复单测。"""
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 import json
 from pathlib import Path
@@ -23,7 +24,7 @@ def test_spool_write_duplicate_returns_same_path(tmp_path, monkeypatch):
 
 
 def test_push_delivery_health_guard_registered():
-    src = (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8")
+    src = guard_source()
     assert '"OPS-PUSH-DELIVERY-HEALTHY"' in src
     assert "def _c_push_delivery_healthy" in src
     assert "ops.push_send_ledger" in src

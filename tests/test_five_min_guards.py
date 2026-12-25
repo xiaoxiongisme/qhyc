@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """P2 · 5M-* 守卫：注册与默认兼容行为单测（离线）。"""
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 import ast
 import sys
@@ -58,7 +59,7 @@ EXPECTED_KEYS = {
 
 
 def test_nine_guards_registered_as_block():
-    src = (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8")
+    src = guard_source()
     tree = ast.parse(src)
     registered: dict[str, str] = {}
     for node in ast.walk(tree):

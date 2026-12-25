@@ -257,7 +257,9 @@ def main() -> int:
     # ---- C6 代码库卫生（CL-20261226-05）----
     _HIST = ("dce_member_position_rank.csv", "guard_full_20261214.log",
              ".workbuddy_cl06_guards_full.log", ".workbuddy_s2_cost_run.log",
-             ".bak_ba_proc_202612082032.sql", "docker-compose.cloud.yml.bak_20261206")
+             ".bak_ba_proc_202612082032.sql", "docker-compose.cloud.yml.bak_20261206",
+             "scripts/ops/ab_s2_sl_atr.py", "scripts/ops/ab_s2_cost_rebuild.py",
+             "scripts/ops/analyze_top5_diversify.py")
     left = [n for n in _HIST if (Path(args.repo) / n).exists()]
     if left:
         problems.append("C6 仓库根残留历史归档产物：" + ", ".join(left))

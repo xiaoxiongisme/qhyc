@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """CL-20261216-12：主连分钟缺口自愈作业 + MINUTE-CONTINUOUS-CONTINUITY 守卫。"""
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 from pathlib import Path
 
@@ -12,7 +13,7 @@ def _src(rel: str) -> str:
 
 
 def test_guard_registered_and_gate_aligned_with_job():
-    guard = _src("scripts/ops/guard_invariants.py")
+    guard = guard_source()
     assert '"MINUTE-CONTINUOUS-CONTINUITY"' in guard
     fn = guard.split("def _c_minute_continuous_continuity", 1)[1].split("\ndef ", 1)[0]
     sched = _src("app/scheduler.py")

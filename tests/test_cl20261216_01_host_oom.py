@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """CL-20261216-01：宿主内核 cgroup OOM kill 采集 + 守卫接线单测。"""
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 import importlib.util
 import json
@@ -62,7 +63,7 @@ def test_build_sql_heartbeat_and_upsert():
 
 
 def test_guard_registered_and_reads_event_table():
-    src = (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8")
+    src = guard_source()
     assert '"OPS-DB-OOM-KILL-WATCH"' in src
     assert "def _c_db_oom_kill_watch" in src
     assert "ops.host_oom_event" in src

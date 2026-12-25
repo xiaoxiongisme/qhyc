@@ -6,6 +6,7 @@
 只识别非注释代码中对构建环境变量的真实读取。
 """
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 import ast
 from pathlib import Path
@@ -17,7 +18,7 @@ _API = _REPO / "web" / "src" / "api.jsx"
 
 def _helper():
     """从守卫源码中取出纯函数并隔离执行，避免导入整个守卫模块。"""
-    tree = ast.parse(_GUARD.read_text(encoding="utf-8"))
+    tree = ast.parse(guard_source())
     node = next(
         n for n in tree.body
         if isinstance(n, ast.FunctionDef) and n.name == "_frontend_bundles_api_key"
@@ -56,7 +57,7 @@ def test_real_bracket_read_is_flagged():
 
 
 def test_guard_uses_helper_not_substring():
-    src = _GUARD.read_text(encoding="utf-8")
+    src = guard_source()
     fn = src.split("def _c_auth_fail_closed", 1)[1].split("\ndef ", 1)[0]
     assert "_frontend_bundles_api_key(wajs)" in fn
     assert '"VITE_API_KEY" in wajs' not in fn

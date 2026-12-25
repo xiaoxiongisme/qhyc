@@ -6,6 +6,7 @@ minute_and_bars 从 21:55 起等待。本测试钉死加固四件套：锁外同
 锁内 statement_timeout、持锁时长告警、流水留痕。
 """
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 from pathlib import Path
 
@@ -58,6 +59,6 @@ def test_lock_hold_is_observable():
 
 
 def test_guard_registers_key():
-    src = _GUARD.read_text(encoding="utf-8")
+    src = guard_source()
     assert '"OPS-GAP-BACKFILL-LOCK-GUARD"' in src
     assert "def _c_gap_backfill_lock_guard" in src

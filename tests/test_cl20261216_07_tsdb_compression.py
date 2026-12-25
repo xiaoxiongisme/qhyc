@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """CL-20261216-07：TimescaleDB 压缩策略健康断言 + worker 配置调优单测。"""
 from __future__ import annotations
+from scripts.ops.guards.aggregate import guard_source
 
 from pathlib import Path
 
@@ -10,7 +11,7 @@ _REPO = Path(__file__).resolve().parents[1]
 
 
 def test_tsdb_compression_guard_registered():
-    src = (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8")
+    src = guard_source()
     assert '"OPS-TSDB-COMPRESSION-HEALTHY"' in src
     assert "def _c_tsdb_compression_healthy" in src
     assert "timescaledb_information.job_errors" in src
@@ -19,7 +20,7 @@ def test_tsdb_compression_guard_registered():
 
 
 def test_tsdb_compression_guard_checks_stale_chunks_and_status():
-    src = (_REPO / "scripts" / "ops" / "guard_invariants.py").read_text(encoding="utf-8")
+    src = guard_source()
     fn = src.split("def _c_tsdb_compression_healthy", 1)[1].split("\ndef _c_", 1)[0]
     assert "interval '7 days'" in fn
     assert "last_run_status" in fn
