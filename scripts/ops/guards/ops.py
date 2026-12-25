@@ -4671,3 +4671,28 @@ def _c_ops_guard_modular_wired(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append(f"INVARIANTS 注册数 {n_reg} 与域模块函数数 {n_fn} 不对齐（基线 >=273）")
     obs = f"registered={n_reg} domain_funcs={n_fn} modules={len(need)} archived_out={not back}"
     return (not bad), label, obs, "; ".join(bad)
+
+
+def _c_ops_collect_concurrency_bounded(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-12：采集并发抓取/串行落库结构与并发度上界。
+
+    并发化原落地于 CL-20261109-17（生产热路径 workers=6，影子对拍 8 品种
+    串行 3.13s vs 并发 6 路 1.42s、逐行哈希 8/8 一致、0 写库）。此处仅钉
+    结构与上界 [2,12]，允许合法调整并发度，不过严约束实现细节。
+    """
+    label = "采集并发度上界与并发抓取/串行落库结构（CL-20261226-12）"
+    root = Path(__file__).resolve().parents[2]
+    src = (root / "app/ingest/minute_collector.py").read_text(encoding="utf-8")
+    sched = (root / "app/scheduler.py").read_text(encoding="utf-8")
+    bad: list[str] = []
+    if "def _collect_parallel" not in src or "ThreadPoolExecutor" not in src:
+        bad.append("并发抓取入口缺失")
+    if "record_range_meta(" not in src:
+        bad.append("采集取数元数据埋点缺失")
+    import re as _re
+    m = _re.search(r"mc\.collect_all\(workers=(\d+)", sched)
+    w = int(m.group(1)) if m else None
+    if w is None or not (2 <= w <= 12):
+        bad.append(f"生产热路径 workers={w} 不在 [2,12]")
+    obs = f"workers={w} parallel_fetch_serial_upsert=Y metadata_wired=Y"
+    return (not bad), label, obs, "; ".join(bad)

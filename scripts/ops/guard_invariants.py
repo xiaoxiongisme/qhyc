@@ -187,6 +187,7 @@ from scripts.ops.guards.ops import (  # noqa: F401
     _c_ops_repo_hygiene_audit,
     _c_ops_synth_l1_stale_window,
     _c_ops_guard_modular_wired,
+    _c_ops_collect_concurrency_bounded,
 )
 from scripts.ops.guards.research import (  # noqa: F401
     _c_s2_manual_isolated,
@@ -1112,6 +1113,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("DATA-L0-UPSERT-SCHEMA-PINNED", "实时分钟 upsert schema 与 caliber_amt 对齐（CL-20261226-09）", "block", _c_data_l0_upsert_schema_pinned),
     ("OPS-SYNTH-L1-STALE-WINDOW", "指数层 stale 检查 l1 时间窗下界（CL-20261226-10）", "block", _c_ops_synth_l1_stale_window),
     ("OPS-GUARD-MODULAR-WIRED", "守卫按域拆模块接线与死脚本归档（CL-20261226-11）", "block", _c_ops_guard_modular_wired),
+    ("OPS-COLLECT-CONCURRENCY-BOUNDED", "采集并发度上界与并发抓取/串行落库结构（CL-20261226-12）", "block", _c_ops_collect_concurrency_bounded),
 ]
 
 
