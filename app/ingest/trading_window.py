@@ -121,6 +121,33 @@ def is_bucket_close_boundary(now: datetime | None = None) -> bool:
     return bool(day or night)
 
 
+#: 已知「源分钟在收盘桶处不再推进」的会话收盘边界（Asia/Shanghai, 当日 HH:MM）。
+#: 10:15 日盘小节休市 / 11:30 上午收盘（午休）/ 15:00 日盘收盘 / 02:30 夜盘最晚收盘。
+#: CL-20261225-15：这些桶上 akshare 分钟源停在上一根，等待 75 s 必然 fail-loud；
+#: 只对这些确定边界启用快退，其余时点（如 09:25 / 23:10）仍保留 fail-loud。
+SESSION_CLOSE_BOUNDARIES: dict[int, str] = {
+    2 * 60 + 30: "夜盘收盘（02:30）",
+    10 * 60 + 15: "日盘小节休市（10:15）",
+    11 * 60 + 30: "上午收盘/午休（11:30）",
+    15 * 60: "日盘收盘（15:00）",
+}
+
+
+def is_session_close_boundary(now: datetime | None = None) -> bool:
+    """当前墙钟是否为「源分钟不再推进」的会话收盘 5m 桶终点。
+
+    仅用于闭合桶等待的边界快退，不替代 :func:`is_bucket_close_boundary`。
+    """
+    if now is None:
+        now = datetime.now(_SH_TZ)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=_SH_TZ)
+    n = now.astimezone(_SH_TZ)
+    if n.minute % 5 != 0:
+        return False
+    return (n.hour * 60 + n.minute) in SESSION_CLOSE_BOUNDARIES
+
+
 def describe(now: datetime | None = None) -> str:
     """给日志用的一句话说明（含时段与星期）。"""
     if now is None:

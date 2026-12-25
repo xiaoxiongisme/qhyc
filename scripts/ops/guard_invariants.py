@@ -58,6 +58,23 @@ sys.path.insert(0, str(_REPO_ROOT))
 
 from sqlalchemy import text  # noqa: E402
 
+def _sh_day_utc_bounds(target):
+    """上海自然日 D 映射为 UTC 半开区间 [D 00:00+08, (D+1) 00:00+08)。
+
+    CL-20261225-14：在 l0_raw.minute_bar 上用
+    ``(ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)``
+    包裹列会使索引与 TimescaleDB chunk 剪枝失效（实测 112.29 s/次，
+    pg_stat_statements 第一）。改为 ``ts >= :lo AND ts < :hi`` 后 0.05 s
+    （2080x），2026-12-24 影子对拍 (53,53)/missing=0 逐位一致。
+    """
+    from datetime import time as _dtime, timezone
+    from zoneinfo import ZoneInfo
+    d = (target if isinstance(target, date) and not isinstance(target, datetime)
+         else date.fromisoformat(str(target)[:10]))
+    sh0 = datetime.combine(d, _dtime.min, tzinfo=ZoneInfo("Asia/Shanghai"))
+    return sh0.astimezone(timezone.utc), (sh0 + timedelta(days=1)).astimezone(timezone.utc)
+
+
 from app.core.db import session_scope  # noqa: E402
 
 # 未完成状态 = 允许豁免（欠债已挂账）
@@ -505,6 +522,7 @@ def _c_l0_index_coverage(c: Ctx) -> tuple[bool, str, str, str]:
     else:
         return False, "官方交易日历可用", "futures_rule 无交易日", "无法选定基准交易日"
 
+    lo, hi = _sh_day_utc_bounds(target)
     row = c.rows("""
         WITH sc AS (
           SELECT symbol FROM l3_ref.v_tradable_scope WHERE symbol LIKE '%8888'
@@ -512,15 +530,14 @@ def _c_l0_index_coverage(c: Ctx) -> tuple[bool, str, str, str]:
           SELECT b.symbol, count(*) AS n
           FROM l0_raw.minute_bar b JOIN sc USING (symbol)
           WHERE b.layer = 'index'
-            AND b.ts >= now() - interval '14 days'
-            AND (b.ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)
+            AND b.ts >= :lo AND b.ts < :hi
           GROUP BY 1
         )
         SELECT (SELECT count(*) FROM sc),
                (SELECT count(*) FROM per WHERE n >= 30),
                (SELECT coalesce(array_agg(symbol ORDER BY symbol), ARRAY[]::text[])
                 FROM sc WHERE symbol NOT IN (SELECT symbol FROM per WHERE n >= 30))
-    """, target=target)
+    """, lo=lo, hi=hi)
     scope_n, active_n, missing = (row[0] if row else (0, 0, []))
     missing = list(missing or [])
     ratio = active_n / scope_n if scope_n else 0.0
@@ -9755,13 +9772,14 @@ def _c_l0_realtime_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     if not mains:
         return False, "cloud.yaml 主连可读", "无主连配置", "main_contracts 为空"
     csv = ",".join(mains)
+    lo, hi = _sh_day_utc_bounds(target)
     row = c.rows("""
         WITH mv AS (SELECT unnest(string_to_array(:csv, ',')::text[]) AS symbol),
         per AS (
           SELECT b.symbol, count(*) AS n
           FROM l0_raw.minute_bar b JOIN mv ON b.symbol = mv.symbol
           WHERE b.layer = 'continuous' AND b.src = 'akshare_1min'
-            AND (b.ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)
+            AND b.ts >= :lo AND b.ts < :hi
           GROUP BY 1
         )
         SELECT (SELECT count(*) FROM mv),
@@ -9770,7 +9788,7 @@ def _c_l0_realtime_fresh(c: Ctx) -> tuple[bool, str, str, str]:
                                 ARRAY[]::text[])
                   FROM mv WHERE mv.symbol NOT IN
                         (SELECT symbol FROM per WHERE n >= 100))
-    """, csv=csv, target=target)
+    """, csv=csv, lo=lo, hi=hi)
     scope_n, active_n, missing = (row[0] if row else (0, 0, []))
     missing = list(missing or [])
     ok = scope_n >= 1 and not missing
@@ -15438,6 +15456,86 @@ def _c_amount_caliber_consistent(c: Ctx) -> tuple[bool, str, str, str]:
         "CL-20261225-04 已显式降级，存量语义同步降级")
 
 
+def _c_guard_utc_semi_open(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261225-14：守卫按日过滤 l0_raw.minute_bar 必须走 UTC 半开区间。
+
+    静态钉死写法 + 数据侧边界语义验证（防回退到 112 s/次的全表扫）。
+    """
+    label = "守卫分钟表按日过滤走 UTC 半开区间（CL-20261225-14）"
+    src = Path(__file__).resolve().read_text(encoding="utf-8", errors="ignore")
+    bad: list[str] = []
+    if "_sh_day_utc_bounds" not in src:
+        bad.append("缺少 _sh_day_utc_bounds helper")
+    n_bad = src.count("(b.ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)")
+    if n_bad > 1:  # 1 次为本守卫自身的静态检查字面量
+        bad.append("仍有时区函数包裹列的按日谓词")
+    n_semi = src.count("b.ts >= :lo AND b.ts < :hi")
+    if n_semi < 2:
+        bad.append(f"UTC 半开区间调用仅 {n_semi} 处（应 >= 2）")
+    days = [r[0] for r in c.rows(
+        "SELECT DISTINCT trade_date FROM futures_rule "
+        "WHERE trade_date < CURRENT_DATE ORDER BY trade_date DESC LIMIT 1")]
+    drift = 0
+    if days:
+        lo, hi = _sh_day_utc_bounds(days[0])
+        drift = int(c.scalar(
+            "SELECT count(*) FROM l0_raw.minute_bar "
+            "WHERE ts >= :lo AND ts < :hi "
+            "AND (ts AT TIME ZONE 'Asia/Shanghai')::date <> CAST(:d AS date)",
+            lo=lo, hi=hi, d=days[0]) or 0)
+        if drift:
+            bad.append(f"{days[0]} 半开区间与上海自然日边界漂移 {drift} 行")
+    return (not bad), label, f"semi_open_calls={n_semi} boundary_drift={drift}", (
+        "" if not bad else "；".join(bad))
+
+def _c_s2_session_boundary_skip(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261225-15：会话收盘边界快退已接线，非边界 fail-loud 保留。
+
+    13 次/7日失败回放：11 次集中在 11:30 上午收盘桶（covered 停在 11:25/11:22）；
+    另 2 次为 12-23 09:25 与 12-24 23:10 的非边界真实源缺口——必须继续 fail-loud。
+    """
+    label = "S2 收盘边界快退与非边界 fail-loud 保留（CL-20261225-15）"
+    root = Path(__file__).resolve().parents[2]
+    tw = (root / "app/ingest/trading_window.py").read_text(encoding="utf-8")
+    bg = (root / "app/data/bar5m_gate.py").read_text(encoding="utf-8")
+    sch = (root / "app/scheduler.py").read_text(encoding="utf-8")
+    bad: list[str] = []
+    if "SESSION_CLOSE_BOUNDARIES" not in tw or "11 * 60 + 30" not in tw:
+        bad.append("trading_window 缺少会话收盘边界表")
+    if "session_close_skip" not in bg or '"session_close_boundary"' not in bg:
+        bad.append("bar5m_gate 缺少收盘边界快退")
+    n_skip = sch.count("session_close_skip=True")
+    n_branch = sch.count('wait_state == "session_close_boundary"')
+    n_loud = len(re.findall(r'raise RuntimeError\(\s*f"\[fail-loud\] 5m ', sch))
+    if n_skip < 3 or n_branch < 3:
+        bad.append(f"调度接线不全：skip={n_skip}/3 branch={n_branch}/3")
+    if n_loud < 3:
+        bad.append(f"非边界 fail-loud 被削弱：{n_loud}/3")
+    from app.ingest.trading_window import is_session_close_boundary
+    from zoneinfo import ZoneInfo
+    sh = ZoneInfo("Asia/Shanghai")
+    for hm, exp in (("11:30", True), ("15:00", True), ("11:25", False),
+                    ("09:25", False), ("23:10", False)):
+        got = is_session_close_boundary(
+            datetime.strptime("2026-12-25 " + hm, "%Y-%m-%d %H:%M").replace(tzinfo=sh))
+        if got != exp:
+            bad.append(f"边界语义错判 {hm}: got={got} exp={exp}")
+    vat = c.scalar("SELECT verified_at FROM ops.change_log WHERE change_id='CL-20261225-15'")
+    n_lunch = 0
+    if vat:
+        n_lunch = int(c.scalar(
+            "SELECT count(*) FROM ops.scheduled_task_run "
+            "WHERE status='failed' AND started_at >= :vat "
+            "AND task_id IN ('five_min_s2_scan','five_min_exit_scan') "
+            "AND message LIKE '%水位就绪超时%' "
+            "AND to_char(started_at AT TIME ZONE 'Asia/Shanghai','HH24:MI') "
+            "    IN ('11:30','15:00','10:15','02:30')", vat=vat) or 0)
+        if n_lunch:
+            bad.append(f"CL 收口后收盘边界仍 fail-loud {n_lunch} 次")
+    return (not bad), label, (
+        f"skip={n_skip}/3 branch={n_branch}/3 fail_loud={n_loud}/3 post_close={n_lunch}"), (
+        "" if not bad else "；".join(bad))
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -16171,6 +16269,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_ohlc_self_consistent),
     ("DATA-AMOUNT-CALIBER-CONSISTENT", "新源成交额口径显式降级",
      "warn", _c_amount_caliber_consistent),
+    ("OPS-GUARD-UTC-SEMI-OPEN", "守卫分钟表按日过滤走 UTC 半开区间（CL-20261225-14）",
+     "block", _c_guard_utc_semi_open),
+    ("OPS-S2-SESSION-BOUNDARY-SKIP", "S2 收盘边界快退与非边界 fail-loud 保留（CL-20261225-15）",
+     "block", _c_s2_session_boundary_skip),
 ]
 
 

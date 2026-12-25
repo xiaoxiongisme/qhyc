@@ -1686,11 +1686,17 @@ def _five_min_scan_job() -> None:
         logger.debug(f"[scheduler] 5m sim scan {now:%m-%d %H:%M} 非 5m 闭合桶时点，跳过")
         return
     target_bucket = floor_5m(now)
-    wait_state, covered = wait_closed_bucket_ready(target_bucket, timeout_sec=75.0)
+    wait_state, covered = wait_closed_bucket_ready(
+        target_bucket, timeout_sec=75.0, session_close_skip=True)
     if wait_state == "round_done":
         logger.info(
             f"[scheduler] 5m sim scan {target_bucket:%m-%d %H:%M} 本轮无新闭合桶"
             f"（水位 {covered}，数据源缺分钟）→ 跳过本轮")
+        return
+    if wait_state == "session_close_boundary":
+        logger.info(
+            f"[scheduler] 5m sim scan {target_bucket:%m-%d %H:%M} 会话收盘边界"
+            f"（水位 {covered}）→ 跳过本轮（CL-20261225-15）")
         return
     if wait_state != "ready":
         raise RuntimeError(
@@ -1816,11 +1822,17 @@ def _five_min_s2_scan_job() -> None:
         logger.debug(f"[scheduler] 5m S2 sim scan {now:%m-%d %H:%M} 非 5m 闭合桶时点，跳过")
         return
     target_bucket = floor_5m(now)
-    wait_state, covered = wait_closed_bucket_ready(target_bucket, timeout_sec=75.0)
+    wait_state, covered = wait_closed_bucket_ready(
+        target_bucket, timeout_sec=75.0, session_close_skip=True)
     if wait_state == "round_done":
         logger.info(
             f"[scheduler] 5m S2 sim scan {target_bucket:%m-%d %H:%M} 本轮无新闭合桶"
             f"（水位 {covered}，数据源缺分钟）→ 跳过本轮")
+        return
+    if wait_state == "session_close_boundary":
+        logger.info(
+            f"[scheduler] 5m S2 sim scan {target_bucket:%m-%d %H:%M} 会话收盘边界"
+            f"（水位 {covered}）→ 跳过本轮（CL-20261225-15）")
         return
     if wait_state != "ready":
         raise RuntimeError(
@@ -1969,13 +1981,20 @@ def _five_min_exit_job() -> None:
         return {"exit_plan_failed": 0, "exit_plan_ok": 0, "exit_plan_eval": 0,
                 "exit_plan_failed_detail": [], "skipped": "not_bucket_close_boundary"}
     target_bucket = floor_5m(now)
-    wait_state, covered = wait_closed_bucket_ready(target_bucket, timeout_sec=75.0)
+    wait_state, covered = wait_closed_bucket_ready(
+        target_bucket, timeout_sec=75.0, session_close_skip=True)
     if wait_state == "round_done":
         logger.info(
             f"[scheduler] 5m exit scan {target_bucket:%m-%d %H:%M} 本轮无新闭合桶"
             f"（水位 {covered}，数据源缺分钟）→ 跳过本轮")
         return {"exit_plan_failed": 0, "exit_plan_ok": 0, "exit_plan_eval": 0,
                 "exit_plan_failed_detail": [], "skipped": "round_done"}
+    if wait_state == "session_close_boundary":
+        logger.info(
+            f"[scheduler] 5m exit scan {target_bucket:%m-%d %H:%M} 会话收盘边界"
+            f"（水位 {covered}）→ 跳过本轮（CL-20261225-15）")
+        return {"exit_plan_failed": 0, "exit_plan_ok": 0, "exit_plan_eval": 0,
+                "exit_plan_failed_detail": [], "skipped": "session_close_boundary"}
     if wait_state != "ready":
         raise RuntimeError(
             f"[fail-loud] 5m exit scan 等待闭合桶 {target_bucket:%m-%d %H:%M} 水位就绪超时"

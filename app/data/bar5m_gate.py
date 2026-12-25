@@ -296,7 +296,9 @@ GROUP BY symbol
 
 def wait_closed_bucket_ready(target_bucket,
                              timeout_sec: float = 75.0,
-                             poll_sec: float = 0.5) -> tuple[str, datetime | None]:
+                             poll_sec: float = 0.5,
+                             *, session_close_skip: bool = False,
+                             grace_sec: float = 10.0) -> tuple[str, datetime | None]:
     """等待本轮目标闭合桶的合成水位就绪（CL-20261215-10）。
 
     扫描作业与 ``minute_and_bars`` 同在 */5 触发；扫描必须先等这一轮合成完成，
@@ -333,7 +335,11 @@ def wait_closed_bucket_ready(target_bucket,
     tb = _aware(target_bucket)
     if tb is None:
         return "timeout", None
-    deadline = _time.monotonic() + max(0.1, float(timeout_sec))
+    from app.ingest.trading_window import is_session_close_boundary
+    started = _time.monotonic()
+    at_close = bool(session_close_skip and is_session_close_boundary(datetime.now(sh)))
+    grace_until = started + max(0.0, float(grace_sec))
+    deadline = started + max(0.1, float(timeout_sec))
     last = None
     while True:
         try:
@@ -353,6 +359,13 @@ def wait_closed_bucket_ready(target_bucket,
             done = _aware(row[1])
             if done is not None and done >= tb:
                 return "round_done", last
+            # CL-20261225-15：收盘桶上源分钟不再推进，短宽限后干净快退；
+            # 若源确已给出目标桶（上面 cov >= tb 分支），仍正常执行不漏扫。
+            if at_close and _time.monotonic() >= grace_until:
+                logger.info(
+                    "[5M-P0A] 会话收盘边界 %s 源分钟停留在 %s → 跳过本轮（非采集故障）",
+                    tb.strftime("%m-%d %H:%M"), cov)
+                return "session_close_boundary", last
         if _time.monotonic() >= deadline:
             return "timeout", last
         _time.sleep(max(0.05, float(poll_sec)))
