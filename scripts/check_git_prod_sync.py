@@ -254,6 +254,16 @@ def main() -> int:
             f"C3 工作树有 {len(tracked_dirty)} 处已跟踪改动（疑似生产手工热修）："
             + "; ".join(tracked_dirty[:5]))
 
+    # ---- C6 代码库卫生（CL-20261226-05）----
+    _HIST = ("dce_member_position_rank.csv", "guard_full_20261214.log",
+             ".workbuddy_cl06_guards_full.log", ".workbuddy_s2_cost_run.log",
+             ".bak_ba_proc_202612082032.sql", "docker-compose.cloud.yml.bak_20261206")
+    left = [n for n in _HIST if (Path(args.repo) / n).exists()]
+    if left:
+        problems.append("C6 仓库根残留历史归档产物：" + ", ".join(left))
+    else:
+        print("[sync]   C6 仓库根卫生：无历史大文件/备份残留")
+
     # ---- C4/C5 运行态 ----
     if args.allow_runtime_drift:
         print("[sync] ⚠ M5 紧急通道：本轮跳过 C4/C5 —— 必须 24h 内在 "
@@ -268,7 +278,7 @@ def main() -> int:
         problems.extend(rt_bad)
 
     if not problems:
-        print("[sync] OK：仓库 C1–C3 一致，运行态 C4/C5 与磁盘同步")
+        print("[sync] OK：仓库 C1–C3/C6 一致，运行态 C4/C5 与磁盘同步")
         return 0
 
     content = "\n".join(f"{i + 1}. {p}" for i, p in enumerate(problems))

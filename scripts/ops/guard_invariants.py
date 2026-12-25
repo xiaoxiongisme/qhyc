@@ -15742,6 +15742,98 @@ def _c_plf_mech10_equity_curve(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("已实现/浮动曲线被混写")
     return (not bad), "机制#10 资金曲线口径纪律", "primary=static_equity separated=True", "; ".join(bad)
 
+def _c_evid_waiver_decision_gate(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-03：每条 WAIVED 必须有 CL + decision_note + 明确解除门槛。"""
+    rows = c.rows("""
+        SELECT DISTINCT ON (check_key) check_key, waiver_ref
+        FROM ops.invariant_check
+        WHERE status = 'WAIVED' AND waiver_ref IS NOT NULL
+          AND checked_at >= now() - interval '2 days'
+        ORDER BY check_key, checked_at DESC
+    """)
+    bad: list[str] = []
+    for key, ref in rows:
+        cl = c.rows(
+            "SELECT status, decision_note FROM ops.change_log WHERE change_id = :ref",
+            ref=ref)
+        if not cl:
+            bad.append(f"{key} 豁免 {ref} 无台账")
+            continue
+        note = str(cl[0][1] or "")
+        if len(note) < 20:
+            bad.append(f"{key} {ref} 缺 decision_note")
+        elif not any(w in note for w in ("窗口", "恢复", "滚出", "门槛", "决策", "实证", "禁止")):
+            bad.append(f"{key} {ref} 缺明确解除门槛")
+    return (not bad), "WAIVED 决策门槛证据链（CL-20261226-03）", (
+        f"waived_with_cl={len(rows)}"), ("；".join(bad) if bad else "")
+
+
+def _c_evid_brake_declaration_honesty(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-03：开关声明=t 但样本/新鲜度不足时，强制暴露「空转」而非已开启。"""
+    sw = bool(c.scalar(
+        "SELECT enabled FROM cfg_feature_switch WHERE switch_key='portfolio_brake_enabled'"))
+    row = c.rows("SELECT count(*), max(trade_date) FROM public.portfolio_equity")
+    n = int(row[0][0] or 0) if row else 0
+    latest = row[0][1] if row else None
+    age = (date.today() - latest).days if latest else None
+    effective = sw and n >= 20 and age is not None and age <= 7
+    inert = sw and not effective
+    note = str(c.scalar(
+        "SELECT decision_note FROM ops.change_log WHERE change_id='CL-20261225-10'") or "")
+    bad: list[str] = []
+    if inert and not any(w in note for w in ("空转", "影子")):
+        bad.append("熔断声明开启但实际空转，CL-20261225-10 未诚实披露")
+    obs = (f"declared={'ON' if sw else 'OFF'} actual={'ACTIVE' if effective else 'INERT'}"
+           f" sample={n}/20 age={age}d")
+    return (not bad), "组合熔断声明 vs 实际生效诚实暴露（CL-20261226-03）", obs, (
+        "；".join(bad) if bad else "" if not inert else
+        "开关=t 但权益样本/新鲜度不足 → 熔断空转；按 CL-20261225-10 维持影子跟踪")
+
+def _c_ops_overlay_cold_reclaim(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-04：冷 chunk overlay 单块串行回收机制与零行数失配。"""
+    src = (Path(__file__).resolve().parents[2]
+           / "scripts/ops/reclaim_cold_overlay_chunks.py").read_text(encoding="utf-8")
+    bad: list[str] = []
+    for token in ("c.status = 9", "creation_time < now() - make_interval",
+                  "compress_chunk(CAST(:chunk AS regclass), true, true)",
+                  "idle in transaction", "rows_after != rows_before",
+                  "ops.overlay_reclaim_audit"):
+        if token not in src:
+            bad.append(f"回收脚本缺少 {token}")
+    if "recompress_chunk" in src:
+        bad.append("仍使用已弃用 recompress_chunk")
+    if not c.scalar("SELECT to_regclass('ops.overlay_reclaim_audit')"):
+        bad.append("ops.overlay_reclaim_audit 未落库")
+    row = c.rows("""
+        SELECT count(*) FILTER (WHERE outcome = 'RECLAIMED'),
+               count(*) FILTER (WHERE rows_before <> rows_after OR outcome = 'FAILED'),
+               coalesce(sum(bytes_before - bytes_after) FILTER (WHERE outcome='RECLAIMED'), 0)
+        FROM ops.overlay_reclaim_audit
+    """)
+    n_ok, n_bad, freed = (row[0] if row else (0, 0, 0))
+    if n_bad:
+        bad.append(f"回收审计存在 {n_bad} 条行数失配/失败")
+    n_left = int(c.scalar("SELECT count(*) FROM _timescaledb_catalog.chunk WHERE status=9") or 0)
+    return (not bad), "冷 overlay 单块串行回收机制（CL-20261226-04）", (
+        f"reclaimed={n_ok} freed={round(freed/1048576)}MB left={n_left} mismatch={n_bad}"), (
+        "; ".join(bad))
+
+def _c_ops_repo_hygiene_audit(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-05：宿主一致性守卫 C6 钉死仓库根卫生，历史产物已归档。"""
+    sync = (Path(__file__).resolve().parents[2]
+            / "scripts/check_git_prod_sync.py").read_text(encoding="utf-8", errors="ignore")
+    bad: list[str] = []
+    for token in ("C6 仓库根卫生", "dce_member_position_rank.csv",
+                  ".bak_ba_proc_202612082032.sql"):
+        if token not in sync:
+            bad.append(f"check_git_prod_sync.py 缺少 C6 卫生项 {token}")
+    cl5 = c.rows("SELECT status FROM ops.change_log WHERE change_id='CL-20261226-05'")
+    if not cl5:
+        bad.append("CL-20261226-05 缺失")
+    return (not bad), "代码库卫生 C6 接线与台账（CL-20261226-05）", (
+        f"c6_wired={'C6 仓库根卫生' in sync} cl05={cl5[0][0] if cl5 else 'MISSING'}"), (
+        "; ".join(bad))
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -16492,6 +16584,11 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("PLF-MECH-08-UNIQUE-RESOLVE", "机制#8 标的目录唯一解析不猜测", "block", _c_plf_mech08_unique_resolve),
     ("PLF-MECH-09-NO-WORKAROUND", "机制#9 禁止规避掩盖协议故障", "block", _c_plf_mech09_no_workaround),
     ("PLF-MECH-10-EQUITY-CURVE", "机制#10 资金曲线口径纪律", "block", _c_plf_mech10_equity_curve),
+    # CL-20261226-03 · 证据链自动化（声明 vs 实际）
+    ("EVID-WAIVER-DECISION-GATE", "WAIVED 决策门槛证据链（CL-20261226-03）", "block", _c_evid_waiver_decision_gate),
+    ("EVID-BRAKE-DECLARATION-HONESTY", "组合熔断声明 vs 实际生效诚实暴露（CL-20261226-03）", "block", _c_evid_brake_declaration_honesty),
+    ("OPS-OVERLAY-COLD-RECLAIM", "冷 overlay 单块串行回收机制（CL-20261226-04）", "block", _c_ops_overlay_cold_reclaim),
+    ("OPS-REPO-HYGIENE-AUDIT", "代码库卫生 C6 接线与台账（CL-20261226-05）", "block", _c_ops_repo_hygiene_audit),
 ]
 
 
@@ -16645,7 +16742,7 @@ def main() -> int:
             for r in waived:
                 print(f"  {r.waiver_ref} ← {r.key}：{r.detail[:110] or r.observed}")
         if blocked:
-            print("\n❌ 未挂账的阻断项：" + ", ".join(r.key for r in blocked))
+            print("\n❌ 验收模式下未豁免的阻断项（豁免已禁用）：" + ", ".join(r.key for r in blocked))
 
     if args.alert and (blocked or waived):
         try:
