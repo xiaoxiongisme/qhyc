@@ -15931,6 +15931,39 @@ def _c_s2_dual_attribution_wired(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, obs, "; ".join(bad)
 
 
+def _c_data_l0_upsert_schema_pinned(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-09：实时分钟 upsert 显式钉 l0_raw 主表与 caliber_amt 列对齐。
+
+    根因复盘：CL-20261225-04 在 l0_raw.minute_bar 与 update_cols 加了
+    caliber_amt，但 _MINUTE_BAR 未限定 schema（经 public.minute_bar 兼容视图
+    写，缺列）且 table() 定义缺列，导致 continuous 采集 ok=0/53。
+    此处只做静态与列存在性钉死，不约束运行时采集成功，避免非交易时段误报。
+    """
+    label = "实时分钟 upsert schema 与 caliber_amt 对齐（CL-20261226-09）"
+    root = Path(__file__).resolve().parents[2]
+    src = (root / "app/ingest/minute_collector.py").read_text(encoding="utf-8")
+    start = src.find("_MINUTE_BAR = table(")
+    end = src.find("\n)", start)
+    blk = src[start:end] if start >= 0 and end > start else ""
+    bad: list[str] = []
+    if 'schema="l0_raw"' not in blk:
+        bad.append("_MINUTE_BAR 未显式 schema=l0_raw")
+    if 'column("caliber_amt")' not in blk:
+        bad.append("_MINUTE_BAR 缺 column(caliber_amt)")
+    if '"caliber_amt"' not in src.split("update_cols = (", 1)[-1].split(")", 1)[0]:
+        bad.append("update_cols 缺 caliber_amt")
+    for sch in ("l0_raw", "public"):
+        has = c.scalar(
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_schema=:s AND table_name='minute_bar' "
+            "AND column_name='caliber_amt'", s=sch)
+        if sch == "l0_raw" and not has:
+            bad.append("l0_raw.minute_bar 缺 caliber_amt 列")
+        if sch == "public" and has:
+            bad.append("public.minute_bar 视图列定义已变化，需复核 schema 钉死")
+    return (not bad), label, "schema=l0_raw caliber_amt_aligned=" + str(not bad), "; ".join(bad)
+
+
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261207-03：futures_rule 当日未发布时，V5X 日历必须由 bar 证据补齐。
     ("CAL-RULE-COVERAGE", "V5X 日历不被规则表发布节奏掐死（bar 证据兜底）", "warn", _c_cal_rule_coverage),
@@ -16689,6 +16722,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261226-06/07 · 采集取数元数据 + 双轨归因全覆盖
     ("DATA-COLLECT-RANGE-METADATA", "采集侧取数元数据披露与接线（CL-20261226-06）", "info", _c_data_collect_range_metadata),
     ("S2-DUAL-ATTRIBUTION-WIRED", "S2 双轨归因全覆盖与语义拆分（CL-20261226-07）", "block", _c_s2_dual_attribution_wired),
+    ("DATA-L0-UPSERT-SCHEMA-PINNED", "实时分钟 upsert schema 与 caliber_amt 对齐（CL-20261226-09）", "block", _c_data_l0_upsert_schema_pinned),
 ]
 
 
