@@ -80,6 +80,16 @@ def _sh_day_utc_bounds(target):
     return sh0.astimezone(timezone.utc), (sh0 + timedelta(days=1)).astimezone(timezone.utc)
 
 
+OPEN_STATUS = ("proposed", "approved", "in_progress", "deferred")
+
+
+WHITELIST_SQL = """
+    SELECT variety_code FROM l3_ref.tradable_variety
+    WHERE effective_from <= CURRENT_DATE
+      AND (effective_to IS NULL OR effective_to >= CURRENT_DATE)
+"""
+
+
 @dataclass
 class Result:
     key: str
@@ -129,6 +139,12 @@ class Ctx:
         return self.session.execute(text(sql), params).fetchall()
 
 
+COLLECT_ONLY_VARIETIES = frozenset({
+    "AG", "AL", "AU", "B", "CS", "CU", "J", "LC", "LH",
+    "NI", "PB", "RU", "SC", "SN", "ZN",
+})
+
+
 def _resolve_repo_path(root: Path, s: str) -> Path:
     """把字典里的 target 片段转成仓库内路径。
 
@@ -163,6 +179,23 @@ def _fire_weekdays(trigger, n: int = 14) -> set[int]:
         out.add(nxt.weekday())
         cur = nxt + timedelta(minutes=1)
     return out
+
+
+EXPECTED_CRON_DOW: dict[str, str] = {
+    "inventory_weekly": "mon-fri",
+    "pipeline_check": "mon",
+    "lstm_weekly_retrain": "sat",
+    "transmission_weekly_recalc": "sat",
+    "backtest_weekly": "sat",
+    # CL-20261129-16：S2 两段固定时点推送（工作日）。注意 DB 必须写 0-4：
+    # CronTrigger.from_crontab 的 0=周一…6=周日，1-5 是**周二~周六**，
+    # 写成 1-5 会让周一整天不推（2026-11-29 首次落地即踩，由本守卫拦下）。
+    "five_min_s2_brief": "mon-fri",
+    "five_min_s2_eod": "mon-fri",
+    # CL-20261206-07：人工盘前计划与收盘复盘均为工作日；DB必须写0-4。
+    "s2_manual_plan": "mon-fri",
+    "s2_manual_review": "mon-fri",
+}
 
 
 def _load_script_module(name: str, relpath: str):
@@ -215,6 +248,45 @@ def _is_mpr_delivery_exit(symbol: str, trade_date: date, sl: int,
     return True
 
 
+PINNED_FUSION_SIGNAL_HASH = (
+    "32bbd9eed3596d5c12491898d303deb8e0c726ddd0203ac820e0c186bc5af48a"
+)
+
+
+MIG_PROC_BASELINE: dict[str, dict[str, str]] = {
+    "l2_adj.sp_build_l2_back_adjusted(text,text,boolean)": {
+        "tradable_scope_array": "053-S3 品种口径（白名单∪持仓豁免）",
+        "cum_offset_baseline": "042 四维触发签名 Σcum_offset",
+        "nseg_baseline": "042 四维触发签名 段数",
+        # 105 / CL-20261208-07：065 的 token `b.bucket >= %L::timestamptz`（只自愈最后一根）
+        # 已被替换为「45 天变更集」判据。若有人拿 065/066/081 的旧过程体覆盖回来，
+        # 下面两个 token 会一起消失 —— 报「105 增量自愈窗口被回退」。
+        "least(%L::timestamptz, now() - interval": "105 增量下界推广到 45 天变更集",
+        "[BA-REVISION-HEAL]": "105 修订跟随可观测（修复数留痕）",
+    },
+    "public.sp_build_l2_roll_segment(text,boolean,text)": {
+        "least(t.bucket +": "055 跨休市上界 clamp",
+        "SELECT t.next_bucket AS bar_ts": "055 空隙归 next_bucket 分支",
+        "fs.n_bars": "055 补 n_bars 列",
+        "AND %4$L::boolean": "056 positivity 常数短路",
+        "LEFT JOIN full_segs s": "056 区间 JOIN 替代相关子查询",
+    },
+    "public.sp_build_l1_from_minute(text,timestamptz,timestamptz)": {
+        # 2026-11-09 CL-20261109-14 / migrations/067：本过程已**弃用**（调用即 RAISE），
+        # 库层不再有第二个 L1 生产者。原来的两个 token（tradable_scope_array /
+        # amount=EXCLUDED.amount）随过程体一起作废，改为只认「弃用态标记」——
+        # 若有人拿 053/009 的旧过程体覆盖回来，token 消失，本条立刻报「067 被回退」。
+        "SESSION_GRID_RETIRED": "067 弃用旧 time_bucket 网格派生",
+    },
+}
+
+
+_COMPRESS_TARGETS: tuple[tuple[str, str], ...] = (
+    ("l1_mkt", "bar_15m"), ("l1_mkt", "bar_30m"), ("l1_mkt", "bar_60m"),
+    ("l2_adj", "bar_15m_ba"), ("l2_adj", "bar_30m_ba"), ("l2_adj", "bar_60m_ba"),
+)
+
+
 def _load_main_contract_infer():
     """加载每日推断脚本的实现，守卫与写入方共用同一段 MAD 口径（避免两处漂）。"""
     import importlib.util  # noqa: PLC0415
@@ -225,6 +297,13 @@ def _load_main_contract_infer():
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+_L0_SESSION_DAY_SQL = (
+    "CASE WHEN extract(hour FROM (run_at AT TIME ZONE 'Asia/Shanghai')) < 3 "
+    "THEN ((run_at AT TIME ZONE 'Asia/Shanghai') - interval '1 day')::date "
+    "ELSE (run_at AT TIME ZONE 'Asia/Shanghai')::date END"
+)
 
 
 def _l0_session_day(c: Ctx) -> tuple[date | None, str]:
@@ -261,6 +340,12 @@ def _l0_session_day(c: Ctx) -> tuple[date | None, str]:
             f"交易日历最后播种 {d}，距今 {lag} 天，需补播种"
             f"（否则断言窗口永远停在旧日期，检测能力归零）")
     return d, ""
+
+
+FIVE_MIN_POOL = (
+    "EB888", "SR888", "FG888", "JD888", "MA888",
+    "M888", "UR888", "PP888", "A888", "BU888",
+)
 
 
 def _5m_switch(c: Ctx, key: str) -> bool:
