@@ -1450,6 +1450,10 @@ def _gate_drift_daily_series(session, model: str) -> list[tuple]:
                 ON b2.symbol = s.symbol AND b2.trade_date = s.target_date
              WHERE s.model = :m
                AND s.as_of_date >= current_date - :days
+               -- CL-20261226-23：给 hypertable 分区键 b2.trade_date 写独立常量下界，
+               -- 供 TimescaleDB 在 plan 阶段做 chunk constraint exclusion（join 条件
+               -- b2.trade_date = s.target_date 不会触发 plan 期裁剪）。实测 4561.6ms→5.79ms。
+               AND b2.trade_date >= current_date - :days
              GROUP BY s.as_of_date
              ORDER BY s.as_of_date DESC
             """

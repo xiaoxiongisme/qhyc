@@ -11,6 +11,23 @@ from .common import *  # noqa: F401,F403
 from .common import _REPO_ROOT, _COMPRESS_TARGETS, _L0_SESSION_DAY_SQL, _sh_day_utc_bounds, _hkey, _resolve_repo_path, _fire_weekdays, _load_script_module, _is_mpr_delivery_exit, _load_main_contract_infer, _l0_session_day, _5m_switch, _repo_src, _5m_fn, _5m_calls, _5m_src, _intraday_gap_ok, _weights_src, _vetoed_weight_models, _frontend_bundles_api_key, _plf_clean_state, _plf_src, _FIVE_MIN_ROOT  # noqa: F401
 
 
+def _has_add_job_id(source: str, job_id: str) -> bool:
+    """AST 判断源码里是否有 ``add_job(..., id=<job_id>)`` 调用（忽略注释/字符串字面量）。"""
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        fn = node.func
+        fname = fn.attr if isinstance(fn, ast.Attribute) else (
+            fn.id if isinstance(fn, ast.Name) else "")
+        if fname != "add_job":
+            continue
+        for kw in node.keywords:
+            if kw.arg == "id" and isinstance(kw.value, ast.Constant) and kw.value.value == job_id:
+                return True
+    return False
+
+
 def _c_v5x_push_channel(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261109-06：V5X 推送必须①带备用通道 ②保留补发队列 ③返回 n_unsent。
 
@@ -444,10 +461,12 @@ def _c_v5x_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
         except Exception as exc:                          # noqa: BLE001
             bad.append(f"{rel} AST 检查失败：{type(exc).__name__}: {exc}")
 
-    # 调度注册：id="v5x_snapshot" 必须出现（否则快照永远不会被定时调用）
+    # 调度注册：id="v5x_snapshot" 必须作为 add_job 的关键字实参出现（否则快照不会被定时调用）。
+    # CL-20261226-23：由纯字符串匹配升级为 AST 实参检查，避免换行/单双引号格式漂移误伤，
+    # 也防止注释或字符串字面量里写了 id="v5x_snapshot" 就假绿。
     try:
         sched_src = (root / "app/scheduler.py").read_text(encoding="utf-8")
-        registered = 'id="v5x_snapshot"' in sched_src or "id='v5x_snapshot'" in sched_src
+        registered = _has_add_job_id(sched_src, "v5x_snapshot")
         observed.append(f"registered={registered}")
         if not registered:
             bad.append("scheduler.py 未注册 v5x_snapshot 作业")

@@ -520,21 +520,39 @@ def _c_index_8888_seam(c: Ctx) -> tuple[bool, str, str, str]:
       11-06 11:30（_extend_index_8888 因 contract 层缺 BC 主连参照而每 30 分钟 abort）」，
       属数据鲜度/断层类缺陷，由 CL-20261111-03 另立条目跟踪修复，不在本接缝断言口径内。
     """
+    # CL-20261226-23：先取增量侧非空 symbol 集合（syms），再用 LATERAL ORDER BY ts LIMIT 1
+    # 逐 symbol 点取首尾点，替代两个 CTE 全量解压 400 天 minute_bar 后 DISTINCT ON 排序
+    # （旧 SQL 实测单次 13142.2ms、磁盘溢写 23.8MB；本写法 2922.8ms，80 对非空分母逐行相等）。
+    # 窗口仍严格保持 400 天 / 60 天，未缩小时间范围改变口径。
     rows = c.rows("""
-        WITH h AS (
-          SELECT DISTINCT ON (symbol) symbol, close AS hc, ts AS hts
-          FROM l0_raw.minute_bar
-          WHERE layer='index' AND src='local_csv_synth_8888'
-            AND ts >= now() - interval '400 days'
-            AND symbol LIKE '%8888'
-          ORDER BY symbol, ts DESC
-        ), i AS (
-          SELECT DISTINCT ON (symbol) symbol, close AS ic, ts AS its
+        WITH syms AS (
+          SELECT DISTINCT symbol
           FROM l0_raw.minute_bar
           WHERE layer='index' AND src='incr_synth_8888'
             AND ts >= now() - interval '60 days'
             AND symbol LIKE '%8888'
-          ORDER BY symbol, ts ASC
+        ), h AS (
+          SELECT s.symbol, b.close AS hc, b.ts AS hts
+          FROM syms s
+          CROSS JOIN LATERAL (
+            SELECT symbol, close, ts
+            FROM l0_raw.minute_bar
+            WHERE layer='index' AND src='local_csv_synth_8888'
+              AND ts >= now() - interval '400 days'
+              AND symbol = s.symbol
+            ORDER BY ts DESC LIMIT 1
+          ) b
+        ), i AS (
+          SELECT s.symbol, b.close AS ic, b.ts AS its
+          FROM syms s
+          CROSS JOIN LATERAL (
+            SELECT symbol, close, ts
+            FROM l0_raw.minute_bar
+            WHERE layer='index' AND src='incr_synth_8888'
+              AND ts >= now() - interval '60 days'
+              AND symbol = s.symbol
+            ORDER BY ts ASC LIMIT 1
+          ) b
         )
         SELECT count(*) FROM h JOIN i USING (symbol)
         WHERE abs(h.hc - i.ic) > 2000
