@@ -322,3 +322,42 @@ def test_sina_backfill_early_return_includes_after_key(monkeypatch):
     res = dce_sina.backfill_missing(dt.date(2026, 12, 25), apply=False)
     assert res["ok"] is False and "门0" in res["reason"]
     assert isinstance(res.get("after"), dict) and "varieties" in res["after"]
+
+
+def test_summary_aggregate_day_exchange_where_before_group_by(monkeypatch):
+    """CL-20261226-22：--exchange 参数不得拼到 GROUP BY 之后（修前真实抛 DatatypeMismatch）。"""
+    import sys
+    scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
+    monkeypatch.syspath_prepend(scripts_dir)
+    import collect_member_rank_summary as CMS
+
+    captured = {}
+
+    class _Cur:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, sql, params):
+            captured["sql"] = sql
+            captured["params"] = params
+
+        def fetchall(self):
+            return []
+
+    class _Conn:
+        def cursor(self):
+            return _Cur()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(CMS.psycopg2, "connect", lambda **kw: _Conn())
+    CMS.aggregate_day(dt.date(2026, 12, 25), "DCE")
+    sql, params = captured["sql"], captured["params"]
+    assert "WHERE trade_date = %s AND exchange=%s" in " ".join(sql.split())
+    assert "GROUP BY" in sql
+    assert sql.index("exchange=%s") < sql.index("GROUP BY")
+    assert params == [dt.date(2026, 12, 25), "DCE"]

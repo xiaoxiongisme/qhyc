@@ -94,12 +94,12 @@ def aggregate_day(d: _date, exchange: str | None = None) -> list[dict]:
                 f"       {_select_exprs()}\n"
                 "FROM member_position_rank\n"
                 "WHERE trade_date = %s\n"
-                "GROUP BY trade_date, 2, 3"
             )
             params: list = [d]
             if exchange:
-                sql += " AND exchange=%s"
+                sql += " AND exchange=%s\n"
                 params.append(exchange)
+            sql += "GROUP BY trade_date, 2, 3"
             cur.execute(sql, params)
             rows = cur.fetchall()
     finally:
