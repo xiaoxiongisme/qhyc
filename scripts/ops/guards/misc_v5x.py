@@ -1191,7 +1191,9 @@ def _c_v5x_close_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
          `label+5s` 与 `label+4min` 必须不命中（触发器窗口的唯一定义）；
       D. `scheduler.py` 里 `id="v5x_close_scan"` 的 add_job 用 OrTrigger，
          且 trigger 子树引用 `_V5X_CLOSE_HM` / `_V5X_SCAN_SECOND`（同源，不抄常量）；
-      E. 字典行存在、executor≠apscheduler、schedule 不是 5 段 cron、meta.code_cron 非空。
+      E. 字典行存在、schedule 不是 5 段 cron 且经 S3 ``task_registry._parse_db_trigger``
+         实测解析返回 ``None``（证明 resync 机制上无法拿 DB schedule 重建触发器去覆盖
+         OrTrigger 的 second=10），meta.code_cron 非空。S3 起 executor 如实为 apscheduler。
     """
     label = "V5X 收盘即时扫描链真实接线（+10s → 采集/L1/BA/扫描）"
     try:
@@ -1297,10 +1299,18 @@ def _c_v5x_close_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
         else:
             executor, schedule, code_cron = rows[0][0], rows[0][1], rows[0][2]
             observed.append(f"dict={executor}/{schedule!r}")
-            if executor == "apscheduler":
-                bad.append("executor=apscheduler → resync 会用 5 段 cron 覆盖 second=10")
             if len(schedule.split()) == 5:
                 bad.append(f"schedule={schedule!r} 是合法 5 段 cron，会被 resync 覆盖")
+            # S3 行为级断言：resync 只能经 _parse_db_trigger 解析 DB schedule 改触发器，
+            # 直接调用证明返回 None（不可解析为 cron/interval），OrTrigger 原样保留。
+            try:
+                from app.ops.task_registry import _parse_db_trigger
+                parsed = _parse_db_trigger(schedule, "Asia/Shanghai")
+                observed.append(f"db_parse_trigger_none={parsed is None}")
+                if parsed is not None:
+                    bad.append(f"_parse_db_trigger({schedule!r}) 返回 {parsed}（resync 会改触发器）")
+            except Exception as exc:                              # noqa: BLE001
+                bad.append(f"_parse_db_trigger 校验异常: {type(exc).__name__}: {exc}")
             if not code_cron:
                 bad.append("meta.code_cron 为空（真实节奏意图丢失）")
     except Exception as exc:                              # noqa: BLE001

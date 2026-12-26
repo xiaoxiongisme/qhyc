@@ -416,10 +416,10 @@ def _c_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
       1. `v5x_scan` 的字典值 == 由 `SCAN_MINUTES` 推出的 crontab（同源，不另抄）；
       2. 退役的 `fusion_scan` 在 `ops.scheduled_task.enabled=false` 且 `scheduler.py`
          无 `add_job(id='fusion_scan')`（反向钉死退役，防回流双跑）；
-      3. `v5x_snapshot` 必须登记、executor 非 apscheduler、schedule 保持惰性
-         （非 5 段 cron）、且 `meta.code_cron` 非空 —— 意图不能丢。
-         刻意不写 `5 15 * * 1-5`：`from_crontab` 的星期位 0=周一，`1-5` 会被
-         解析成周二~周六。
+      3. `v5x_snapshot`（S3 起如实登记为 apscheduler）必须：字典 schedule 非空、
+         且经 APScheduler `CronTrigger.from_crontab` 解析后的未来 6 次触发时刻
+         与 `JobCatalog` 中代码 `JobDef` 触发器**逐秒相等**（星期/时分真对拍，
+         不再靠 `executor` 或字符串形态猜测星期位语义），且 `meta.code_cron` 非空。
     """
     label = "调度频率单一真相（字典 == 代码）"
     try:
@@ -468,16 +468,38 @@ def _c_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
     except Exception as exc:                              # noqa: BLE001
         bad.append(f"scheduler.py AST 检查失败：{type(exc).__name__}: {exc}")
 
-    # 新作业：必须登记，但 schedule 保持惰性（不给 from_crontab 误读的机会）
+    # v5x_snapshot：S3 起由 apscheduler 直接承载，按真实触发时刻序列与代码对拍
     if "v5x_snapshot" not in got:
         bad.append("v5x_snapshot 未登记到 ops.scheduled_task")
     else:
         have, executor, code_cron = got["v5x_snapshot"]
-        parsed = len(have.split()) == 5
         observed.append(f"v5x_snapshot={have!r}/{executor} code_cron={bool(code_cron)}")
-        if parsed:
-            bad.append(f"v5x_snapshot.schedule={have!r} 是合法 5 段 cron —— "
-                       "from_crontab 的星期位 0=周一，极易跑错一天；应保持惰性")
+        try:
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            from apscheduler.triggers.cron import CronTrigger
+            from app.jobs.catalog import build_job_catalog
+
+            code_trig = next(jd.trigger for jd in build_job_catalog()
+                             if jd.job_id == "v5x_snapshot")
+            db_trig = CronTrigger.from_crontab(have, timezone=ZoneInfo("Asia/Shanghai"))
+            now_sh = datetime.now(ZoneInfo("Asia/Shanghai"))
+
+            def _seq(tr):
+                out, prev, cur = [], None, now_sh
+                for _ in range(6):
+                    nxt = tr.get_next_fire_time(prev, cur)
+                    out.append(nxt)
+                    prev = cur = nxt
+                return out
+
+            seq_code, seq_db = _seq(code_trig), _seq(db_trig)
+            same = seq_code == seq_db and seq_db[0] is not None
+            observed.append(f"v5x_snapshot_fire_seq_equal={same}")
+            if not same:
+                bad.append(f"v5x_snapshot 字典触发序列与代码不一致: DB={seq_db[:2]} vs code={seq_code[:2]}")
+        except Exception as exc:                              # noqa: BLE001
+            bad.append(f"v5x_snapshot 触发序列对拍失败: {type(exc).__name__}: {exc}")
         if not code_cron:
             bad.append("v5x_snapshot 缺少 meta.code_cron（真实节奏的意图丢了）")
 
