@@ -111,6 +111,10 @@ def test_compute_streak_requires_consecutive_trading_days_and_speedup():
     es_slow = [_mk_day(d23)[1], _mk_day(d24)[1], _mk_day(d25, e_eq=11, min_sp=0.8)[1]]
     st_slow, note = s.compute_streak(_FakeSession(cs, es_slow, cal))
     assert st_slow == 0 and "min_speedup=0.8" in note
+    # note 应区分最新达标日与中断日：12-24 达标、12-25 断链时 last_ok 必须是 12-24
+    es_mid = [_mk_day(d23)[1], _mk_day(d24, e_eq=11)[1], _mk_day(d25)[1]]
+    st_mid, note_mid = s.compute_streak(_FakeSession(cs, es_mid, cal))
+    assert st_mid == 1 and "latest_ok[2026-12-25" in note_mid and "stopped_at[2026-12-24" in note_mid
 
     # 4) 水位超首日基线 +1.0pp：最新日破水位 → 0；中间日破水位 → 只保留最新连续段 1
     cs_water_last = [_mk_day(d23)[0], _mk_day(d24)[0], _mk_day(d25, dp=63.01)[0]]

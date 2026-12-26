@@ -2265,5 +2265,5 @@ def _c_ops_shadow_l2_boundary(c: Ctx) -> tuple[bool, str, str, str]:
         streak, last_info = compute_streak(c.session)
         rows_n = int(c.scalar("SELECT count(DISTINCT as_of_date) FROM shadow_cl18.l2_recon_log") or 0)
     obs = (f"isolation=Y streak={streak}/5 sampled_days={rows_n} ready={streak >= 5} "
-           f"edge[{last_info[:80]}]")
+           f"{last_info[:120]}")
     return (not bad), label, obs, "; ".join(bad)

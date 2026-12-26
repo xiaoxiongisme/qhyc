@@ -310,7 +310,7 @@ def compute_streak(s) -> tuple[int, str]:
     ), {"hi": last_day}).fetchall()]
     by_day = {r[0]: r for r in rows}
     streak = 0
-    last_note = ""
+    last_ok_note, stop_note = "", ""
     for d in cal:
         c = by_day.get(d)
         e = exp_by_day.get(d)
@@ -320,14 +320,16 @@ def compute_streak(s) -> tuple[int, str]:
         rp = float(c[3]) if c and c[3] is not None else 999.0
         dp = float(c[4]) if c and c[4] is not None else 999.0
         water_ok = (rp <= base_root + WATER_TOL_PP and dp <= base_data + WATER_TOL_PP)
-        if streak == 0 or last_note:
-            last_note = (f"edge_day={d} ctrl={c_eq}/4 exp={e_eq}/12 min_speedup={min_sp} "
-                         f"water=({rp}%/{dp}% vs base {base_root}%/{base_data}% ok={water_ok})")
+        desc = (f"{d} ctrl={c_eq}/4 exp={e_eq}/12 min_speedup={min_sp} "
+                f"water=({rp}%/{dp}% vs base {base_root}%/{base_data}% ok={water_ok})")
         if c_n == 4 and c_eq == 4 and e_n == 12 and e_eq == 12 and water_ok:
+            if streak == 0:
+                last_ok_note = desc
             streak += 1
         else:
+            stop_note = desc
             break
-    return streak, last_note
+    return streak, f"latest_ok[{last_ok_note or 'none'}] stopped_at[{stop_note or 'all_cal_ok'}]"
 
 
 def main() -> int:
