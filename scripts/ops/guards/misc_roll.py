@@ -391,8 +391,9 @@ def _c_roll_min5_no_fake_jump(c: Ctx) -> tuple[bool, str, str, str]:
     # ANY(seg_start) 时，38 品种×95 段戳的 ANY 数组无法下推到压缩块 min/max，
     # 规划器放弃剪枝 → DecompressChunk×1070/扫 1240 万行 → 偶发 signal 9 OOM。
     # 2026-12-13 两次 OOM 即此因（其中一次由全量守卫自身触发）。
-    _bound_text = _fn_src.count("bucket >= now() - interval '1 year'")
-    _bound_ast = ast_str_count(_self_src, "bucket >= now() - interval '1 year'",
+    _bound_needle = "bucket >= now() - interval '1 year'"
+    _bound_text = _fn_src.count(_bound_needle)
+    _bound_ast = ast_str_count(_self_src, _bound_needle,
                                scope_func="_c_roll_min5_no_fake_jump")
     if _bound_ast < 2:
         _regress.append("ba_at/raw_at 缺显式时间下界（chunk 剪枝失效会 OOM）")

@@ -950,8 +950,9 @@ def _c_guard_utc_semi_open(c: Ctx) -> tuple[bool, str, str, str]:
     bad: list[str] = []
     if "_sh_day_utc_bounds" not in src:
         bad.append("缺少 _sh_day_utc_bounds helper")
-    n_bad_text = src.count("(b.ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)")
-    n_bad = ast_str_count(src, "(b.ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)")
+    _bad_needle = "(b.ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)"
+    n_bad_text = src.count(_bad_needle)
+    n_bad = ast_str_count(src, _bad_needle)
     if n_bad > 1:  # 1 次为本守卫自身的静态检查字面量
         bad.append("仍有时区函数包裹列的按日谓词")
     n_semi_text = src.count("b.ts >= :lo AND b.ts < :hi")

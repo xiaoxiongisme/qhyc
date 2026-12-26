@@ -1875,8 +1875,9 @@ def _c_data_chunk_baseline_pinned(c: Ctx) -> tuple[bool, str, str, str]:
     n_call = ast_call_count(src, "_chunk_lifecycle_check")
     if n_call < 3:  # 3 处真实守卫调用（AST 不计 def 名）
         bad.append(f"_chunk_lifecycle_check AST 调用 {n_call} 处（应 >= 3）")
-    n_old_text = src.count("SELECT 1 FROM {t} WHERE volume < 0 LIMIT 1")
-    n_old = ast_str_count(src, "SELECT 1 FROM {t} WHERE volume < 0 LIMIT 1")
+    _old_needle = "SELECT 1 FROM {t} WHERE volume < 0 LIMIT 1"
+    n_old_text = src.count(_old_needle)
+    n_old = ast_str_count(src, _old_needle)
     if n_old > 1:  # 1 次为本守卫自身的静态检查字面量
         bad.append(f"仍存在旧全表扫写法 {n_old} 处")
     mc = (Path(__file__).resolve().parents[2] / "app/ingest/minute_collector.py").read_text(
