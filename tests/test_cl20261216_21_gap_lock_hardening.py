@@ -21,8 +21,13 @@ def _job() -> str:
 
 
 def _sql(name: str) -> str:
-    src = _SCHED.read_text(encoding="utf-8")
-    return src.split(f"{name} = text(\"\"\"", 1)[1].split('""")', 1)[0]
+    """直接取模块运行时 TextClause 的 SQL 文本（CL-20261226-20）。
+
+    不再按源码赋值前缀切分（漏掉 f 前缀会切空返回全文），直接读运行时 SQL 对象，
+    其文本恰好包含插值后的真实 SQL 口径且不受换行影响。
+    """
+    import app.scheduler as sch
+    return getattr(sch, name).text
 
 
 def test_detect_runs_before_lock():

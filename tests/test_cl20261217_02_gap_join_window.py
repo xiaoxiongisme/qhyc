@@ -8,8 +8,9 @@ GUARD = ROOT / "scripts" / "ops" / "guard_invariants.py"
 
 
 def _main_sql() -> str:
-    src = SCHED.read_text(encoding="utf-8")
-    return src.split('_CONTINUOUS_GAP_SQL = text("""', 1)[-1].split('""")', 1)[0]
+    """取运行时 SQL 对象文本，避免源码 text(f\"\"\") 前缀/换行变化导致切分假红。"""
+    import app.scheduler as sch
+    return sch._CONTINUOUS_GAP_SQL.text
 
 
 def test_ranked_has_ts_window():

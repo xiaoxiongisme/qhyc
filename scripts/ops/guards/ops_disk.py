@@ -20,19 +20,34 @@ def _c_ops_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
     使偶发 OOM 进入日报；根治（work_mem/cgroup）仍由 CL-20261208-03 挂账。
     窗口化查询，避免全表扫 scheduled_task_run。
     """
-    label = "近7天无作业被OOM kill（exit_code=137）"
+    label = "作业无未恢复或反复发生的 OOM kill（exit_code=137）"
     try:
         rows = c.rows("""
-            SELECT task_id, count(*) AS n, max(started_at) AS last_at
-            FROM ops.scheduled_task_run
-            WHERE exit_code = 137 AND started_at > now() - interval '7 days'
-            GROUP BY task_id ORDER BY n DESC
+            WITH oom AS (
+              SELECT task_id, count(*) AS n7,
+                     count(*) FILTER (WHERE started_at > now() - interval '24 hours') AS n24,
+                     max(started_at) AS last_at
+              FROM ops.scheduled_task_run
+              WHERE exit_code = 137 AND started_at > now() - interval '7 days'
+              GROUP BY task_id
+            )
+            SELECT o.task_id, o.n7, o.n24, o.last_at,
+                   (SELECT count(*) FROM ops.scheduled_task_run r
+                     WHERE r.task_id = o.task_id AND r.status = 'success'
+                       AND r.started_at > o.last_at) AS ok_since
+            FROM oom o ORDER BY o.n7 DESC
         """)
         if not rows:
             return True, label, "oom_kills_0", "近7天无137"
-        detail = "; ".join(f"{r[0]}×{int(r[1])}@{r[2]}" for r in rows[:5])
         total = sum(int(r[1]) for r in rows)
-        return False, label, f"oom_kills_{total}", f"近7天OOM kill: {detail}"
+        # CL-20261226-20（铁律#6）：孤立且已恢复的单次 137 只进观测不常驻判 FAIL；
+        # 此刻判 FAIL 的两类真故障：① 近 24h 同任务反复 OOM >= 3 次；② 最后 OOM 后至今零成功运行。
+        bad_rows = [r for r in rows if int(r[2]) >= 3 or int(r[4]) == 0]
+        detail = "; ".join(
+            f"{r[0]} 7d={int(r[1])} 24h={int(r[2])} last={r[3]} 后成功={int(r[4])}" for r in rows[:5])
+        obs = f"oom_kills_7d={total} bad_now={len(bad_rows)}"
+        return (not bad_rows), label, obs, (
+            "" if not bad_rows else f"未恢复或反复 OOM: {detail}（全部7d观测: {detail}）")
     except Exception as exc:  # noqa: BLE001
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
@@ -107,6 +122,22 @@ def _c_tsdb_compression_healthy(c: Ctx) -> tuple[bool, str, str, str]:
         """)
         err7 = int(err_rows[0][0] or 0) if err_rows else 0
         hist = int(err_rows[0][1] or 0) if err_rows else 0
+        # CL-20261226-20（铁律#6）：只把「晚于最后一次成功完成时间」的错误判为当前未恢复故障；
+        # 事故期已恢复的历史错误保留在 errors_7d 观测（恢复判据比等 7 天滚出灵敏且无时间衰减等待）。
+        unrec_rows = c.rows("""
+            SELECT count(*) FROM (
+                SELECT s.job_id,
+                       (SELECT max(e.finish_time) FROM timescaledb_information.job_errors e
+                         WHERE e.job_id = s.job_id) AS last_err,
+                       s.last_successful_finish AS last_ok
+                FROM timescaledb_information.job_stats s
+                WHERE s.job_id IN (
+                    SELECT j.job_id FROM timescaledb_information.jobs j
+                    WHERE j.proc_schema = '_timescaledb_functions'
+                      AND j.proc_name = 'policy_compression')
+            ) x WHERE last_err IS NOT NULL AND (last_ok IS NULL OR last_err > last_ok)
+        """)
+        unrecovered_err = int(unrec_rows[0][0] or 0) if unrec_rows else 0
         jobs = c.rows("""
             SELECT j.job_id, j.hypertable_name, s.last_run_status,
                    s.last_successful_finish,
@@ -135,8 +166,8 @@ def _c_tsdb_compression_healthy(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
     bad: list[str] = []
-    if err7 > 0:
-        bad.append(f"近7天 TimescaleDB 作业错误 {err7} 次")
+    if unrecovered_err > 0:
+        bad.append(f"压缩作业未恢复错误 {unrecovered_err} 个（错误晚于最后成功运行）")
     if not jobs:
         bad.append("未找到 policy_compression 作业（压缩策略缺失）")
     bad_jobs = []
@@ -154,8 +185,8 @@ def _c_tsdb_compression_healthy(c: Ctx) -> tuple[bool, str, str, str]:
     if stale_n > 0:
         bad.append("逾期未压缩 chunk: " + ", ".join(
             f"job {r[0]}/{r[1]}×{int(r[2])}" for r in stale[:5]))
-    obs = (f"errors_7d={err7} (hist={hist}), compression_jobs={len(jobs)}, "
-           f"stale_uncompressed={stale_n}")
+    obs = (f"errors_7d={err7} (hist={hist}) unrecovered={unrecovered_err}, "
+           f"compression_jobs={len(jobs)}, stale_uncompressed={stale_n}")
     return (not bad), label, obs, "；".join(bad)
 
 

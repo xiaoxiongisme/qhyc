@@ -55,6 +55,8 @@ EXPECTED_KEYS = {
     "5M-BUCKET-MINUTE-SET", "5M-EXIT-REAL-CONTRACT-PRICE",
     # CL-20261215-10：热/冷分层（闭合桶 90s 追平、热合约 5m 新鲜、热路径接线）
     "5M-CLOSED-BAR-LAG", "5M-HOT-CONTRACT-FRESH", "5M-SCAN-TIMING-WIRED",
+    # CL-20261226-20：同步后续已正式注册的 2 个 5M-* block 守卫（非降级，集合仍精确相等）
+    "5M-MINUTE-VALUE-SETTLED", "5M-GATE-INDEX-LAYER",
 }
 
 

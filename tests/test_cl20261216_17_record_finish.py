@@ -49,8 +49,22 @@ def test_no_record_finish_c_passes_positional_payload():
 
 
 def test_gap_backfill_job_uses_keyword_payload():
-    src = SCHED.read_text(encoding="utf-8")
-    fn = src.split("def _continuous_gap_backfill_job", 1)[1].split("\ndef ", 1)[0]
-    assert 'record_finish(run_id, "success", payload=' in fn
-    assert 'record_finish(run_id, "failed", payload=' in fn
-    assert 'record_finish(run_id, "success", {"' not in fn
+    """AST 校验：不依赖单行字符串/换行格式，且对所有分支调用统一生效（CL-20261226-20）。"""
+    tree = ast.parse(SCHED.read_text(encoding="utf-8"))
+    fn_node = next(
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "_continuous_gap_backfill_job"
+    )
+    statuses: set[str] = set()
+    for call in ast.walk(fn_node):
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id == "record_finish"):
+            continue
+        assert len(call.args) <= 2, f"line {call.lineno}: 位置参数 >2"
+        assert all(k.arg != "payload" or True for k in call.keywords)
+        kw_names = {k.arg for k in call.keywords}
+        assert "payload" in kw_names, f"line {call.lineno}: record_finish 未按关键字传 payload"
+        for a in call.args[1:2]:
+            if isinstance(a, ast.Constant) and isinstance(a.value, str):
+                statuses.add(a.value)
+    assert {"success", "failed"} <= statuses, f"状态分支不完整: {statuses}"

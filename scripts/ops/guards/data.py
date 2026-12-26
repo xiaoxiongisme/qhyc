@@ -390,8 +390,34 @@ def _c_equity_fresh(c: Ctx) -> tuple[bool, str, str, str]:
             f"样本 {int(n)}/{need} 个交易日 < 下限 → `load_equity_curve` 返回 [] → "
             f"熔断**恒等放行**（开关 {'=t 但不会触发任何降仓' if brake_on else '=f'}）")
     detail.append(f"熔断当前：{eff}；写入方 scripts/ops/upsert_equity.py")
-    return fresh and enough, "portfolio_equity 新鲜且样本 ≥ 熔断下限", (
-        f"{n} 行/{need} 天，最新 {last}（{days} 天前）"), "；".join(detail)
+    if fresh and enough:
+        return True, "portfolio_equity 新鲜且样本 ≥ 熔断下限（或已拍板诚实挂账且无伪造净值）", (
+            f"{n} 行/{need} 天，最新 {last}（{days} 天前） mode=active"), "；".join(detail)
+
+    # CL-20261226-20（铁律#6 + 诚实披露）：用户已拍板挂账（CL-20261225-10 不补真实净值、
+    # 维持影子跟踪）时，空转不是当前违约，而是已声明状态；本断言转去硬判两件此刻事实：
+    #   ① 挂账仍 open 且诚实披露（note 含 影子/空转）；
+    #   ② 防伪造净值：portfolio_equity 最新 trade_date 不得晚于 account_equity 真源最大日期
+    #      （绕过账户真源往熔断表直插假净值立即 FAIL），也不得晚于 CURRENT_DATE。
+    cl = c.rows("""
+        SELECT status, decision_note FROM ops.change_log
+        WHERE change_id = 'CL-20261225-10'
+    """)
+    open_st = ("proposed", "approved", "in_progress", "deferred")
+    note = str(cl[0][1] or "") if cl else ""
+    declared_shadow = bool(cl and cl[0][0] in open_st and ("影子" in note or "空转" in note))
+    acc_has = bool(c.scalar("SELECT to_regclass('public.account_equity') IS NOT NULL"))
+    acc_max = c.scalar("SELECT max(trade_date) FROM account_equity") if acc_has else None
+    cur_d = c.scalar("SELECT CURRENT_DATE")
+    fake_future = (last is not None and cur_d is not None and last > cur_d)
+    beyond_src = (last is not None and acc_max is not None and last > acc_max)
+    anti_fake_ok = not (fake_future or beyond_src)
+    ok = declared_shadow and anti_fake_ok
+    obs = (f"{n} 行/{need} 天，最新 {last}（{days} 天前） mode=declared_shadow_inert "
+           f"declared={declared_shadow} anti_fake={anti_fake_ok}")
+    detail.append(f"声明挂账={declared_shadow}（CL-20261225-10 影子跟踪），"
+                  f"防伪造核验：超真源account_equity({acc_max})={beyond_src} 超今日={fake_future}")
+    return ok, "portfolio_equity 新鲜且样本 ≥ 熔断下限（或已拍板诚实挂账且无伪造净值）", obs, "；".join(detail)
 
 
 def _c_calendar_fresh(c: Ctx) -> tuple[bool, str, str, str]:

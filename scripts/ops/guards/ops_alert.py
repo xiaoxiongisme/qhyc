@@ -304,20 +304,40 @@ def _c_alert_digest_dedup(c: Ctx) -> tuple[bool, str, str, str]:
         else:
             obs.append("推送受条件门控制")
 
-    # 持久化去重：表存在 + 近 24h 实际推送留痕 ≤ 8（旧行为约 48 条/日）
+    # CL-20261226-20：AST 钉住反乒乓两轮确认函数真实接线（防表建了没人调）
+    fn_sd = next((n for n in tree.body if isinstance(n, ast.FunctionDef)
+                  and n.name == "_should_send_digest"), None)
+    if fn_sd is None or not any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+        and n.func.id == "_digest_pending_confirm" for n in ast.walk(fn_sd)
+    ):
+        bad.append("_should_send_digest 未调用 _digest_pending_confirm 消抖")
+    else:
+        obs.append("两轮确认消抖真接线")
+
+    # 库内核查（铁律#6：衡量此刻窗口内是否有重复乒乓，不拿 24h 历史流水凑数）：
+    # 近 6h 推送 ≤3 且同 fingerprint 重复数 = 0；近 24h 总数仅作观测展示。
     try:
         tbl = c.rows(SQL_COMMON['K16'])[0][0]
+        ptbl = c.scalar("SELECT to_regclass('ops.alert_digest_pending') IS NOT NULL")
         if not tbl:
             bad.append("ops.notify_dedup 未建")
+        if not ptbl:
+            bad.append("ops.alert_digest_pending 消抖表未建")
         else:
-            n = int(c.rows("""
+            r6 = c.rows("""
+                SELECT count(*), count(*) - count(DISTINCT fingerprint)
+                FROM ops.notify_dedup
+                WHERE kind='alert_digest' AND sent_at >= now() - interval '6 hours'
+            """)[0]
+            n6, dup6 = int(r6[0] or 0), int(r6[1] or 0)
+            n24 = int(c.scalar("""
                 SELECT count(*) FROM ops.notify_dedup
                 WHERE kind='alert_digest' AND sent_at >= now() - interval '24 hours'
-            """)[0][0])
-            if n > 8:
-                bad.append(f"近 24h digest 推送 {n} 条（去重失效/刷屏复发）")
-            else:
-                obs.append(f"近24h digest 留痕 {n} 行")
+            """) or 0)
+            if n6 > 3 or dup6 > 0:
+                bad.append(f"近 6h digest 推送 {n6} 条/重复指纹 {dup6} 次（乒乓刷屏复发）")
+            obs.append(f"近6h留痕={n6} dup_fp={dup6} 近24h={n24}(观测)")
     except Exception as e:  # noqa: BLE001
         return False, label, f"库内核查失败 {type(e).__name__}", str(e)[:200]
     return (not bad), label, " ".join(obs), (

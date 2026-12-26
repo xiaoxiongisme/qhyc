@@ -1222,15 +1222,57 @@ def _dedup_write(kind: str, dedup_key: str, fingerprint: str | None) -> bool:
         return False
 
 
+def _digest_pending_confirm(fp: str) -> tuple[bool, bool]:
+    """CL-20261226-20：候选指纹多轮确认（返回 (存储可用, 是否已确认可推)）。
+
+    原子短事务锁定单行（id=1）：
+      - 若上轮候选指纹已是 ``fp``（连续第 2 轮一致）→ 删除 pending 并返回 (True, True)；
+      - 否则将 pending 置为 ``fp``（n_seen=1）并返回 (True, False)，本轮不推。
+    表不可用返回 (False, False)，由调用方按「不静默新异常」降级放行并告警。
+    """
+    try:
+        with _dedup_conn().begin() as conn:
+            row = conn.execute(text(
+                "SELECT fp, n_seen FROM ops.alert_digest_pending WHERE id = 1 FOR UPDATE"
+            )).first()
+            prev = str(row[0]) if row else None
+            if prev == fp:
+                conn.execute(text("DELETE FROM ops.alert_digest_pending WHERE id = 1"))
+                return True, True
+            conn.execute(text("""
+                INSERT INTO ops.alert_digest_pending (id, fp, n_seen, first_seen_at, updated_at)
+                VALUES (1, :fp, 1, now(), now())
+                ON CONFLICT (id) DO UPDATE SET
+                    fp = EXCLUDED.fp, n_seen = 1, updated_at = now()
+            """), {"fp": fp})
+            return True, False
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("[alert] alert_digest_pending 读写失败: {0}: {1}".format(
+            type(exc).__name__, str(exc)[:100]))
+        return False, False
+
+
+def _digest_pending_clear() -> None:
+    """指纹与已推送状态一致时清理残留 pending（容错，失败不阻断）。"""
+    try:
+        with _dedup_conn().begin() as conn:
+            conn.execute(text("DELETE FROM ops.alert_digest_pending WHERE id = 1"))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _should_send_digest(findings: list[dict], cfg: AlertConfig) -> tuple[bool, str, str]:
     """返回 (是否推送, 指纹, 判据说明)。
 
-    状态变化才推；但 CRIT 长期存在时按 ``digest_crit_repush_hours`` 兜底重推，
-    否则「去重」会把严重告警一并静默，比刷屏更危险。
+    状态变化才推；CRIT 长期存在按 ``digest_crit_repush_hours`` 兜底重推；
+    CL-20261226-20 反乒乓消抖：纯 WARN 状态变化须经连续 2 轮一致确认才推，
+    瞬时 1 轮闪烁不推（A→B→A 的 B 从未被宣布，也就无需再推 A，根治指纹乒乓刷屏）；
+    含 CRIT 的状态变化零延迟直通，绝不因消抖漏掉严重告警。
     """
     fp = _digest_fingerprint(findings)
     last_fp, last_at = _digest_last_state()
     if last_fp == fp and last_at is not None:
+        _digest_pending_clear()
         if last_at.tzinfo is None:
             last_at = last_at.replace(tzinfo=CST)
         hours = (datetime.now(CST) - last_at.astimezone(CST)).total_seconds() / 3600.0
@@ -1240,7 +1282,16 @@ def _should_send_digest(findings: list[dict], cfg: AlertConfig) -> tuple[bool, s
         return False, fp, f"状态未变化（{fp}），距上次 {hours:.1f}h → 跳过"
     if last_fp is None:
         return bool(findings), fp, "首次巡检"
-    return True, fp, f"状态变化 {last_fp} → {fp}"
+    has_crit = any(f.get("level") == "CRIT" for f in findings)
+    if has_crit:
+        _digest_pending_clear()
+        return True, fp, f"状态变化含 CRIT 立即放行 {last_fp} → {fp}"
+    store_ok, confirmed = _digest_pending_confirm(fp)
+    if not store_ok:
+        return True, fp, f"状态变化 {last_fp} → {fp}（pending 表不可用降级直通）"
+    if not confirmed:
+        return False, fp, f"WARN 状态待确认 1/2 轮（{fp}），连续两轮一致才推"
+    return True, fp, f"WARN 状态连续 2 轮一致确认 {last_fp} → {fp}"
 
 
 def _render_digest(findings: list[dict]) -> tuple[str, str]:

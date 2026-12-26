@@ -30,8 +30,18 @@ def _helper():
 
 
 def test_current_api_jsx_is_not_flagged():
-    assert _API.exists()
-    assert not _helper()(_API.read_text(encoding="utf-8"))
+    """CL-20261226-20：与守卫 _c_auth_fail_closed 同源环境分支契约（不靠 skip 充数）。
+
+    守卫原注释已声明：web/src 只在镜像构建阶段存在，生产容器内该文件不存在时
+    由 Dockerfile 断言兜底。测试同步该真实契约：源码环境断言 api.jsx 不被判违规；
+    无源码的容器环境断言 Dockerfile 存在且无 VITE_API_KEY 构建期注入。
+    """
+    if _API.exists():
+        assert not _helper()(_API.read_text(encoding="utf-8"))
+    dk = _REPO / "Dockerfile"
+    assert dk.exists(), "守卫兜底依赖的 Dockerfile 必须存在"
+    dk_txt = dk.read_text(encoding="utf-8")
+    assert "ARG VITE_API_KEY" not in dk_txt and "ENV VITE_API_KEY" not in dk_txt
 
 
 def test_comment_only_mention_is_not_flagged():
