@@ -184,8 +184,8 @@ def _c_ops_push_pnl_wired(c: Ctx) -> tuple[bool, str, str, str]:
     用「AST 真实引用 + 直接执行 pytest」钉住，防止再次静默退化。
 
     衡量此刻的行为，不查历史流水：
-      · scheduler 定义了 _multiplier / _pnl_yuan / _fmt_money 三个符号；
-      · _pnl_yuan 在源码中被**真实调用** ≥2 处（防「定义了没人用」）；
+      · 调度源树定义了 _multiplier / _pnl_yuan / _fmt_money 三个符号；
+      · _heartbeat_rows 真实产出 pnl_yuan，_row_line 与 _format_push 真实消费渲染；
       · 契约测试文件不含 pytest.mark.skip（防僵尸化）；
       · 直接执行该测试文件：rc=0、3 passed、零 skipped。
     """
@@ -202,25 +202,62 @@ def _c_ops_push_pnl_wired(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("app/scheduler.py 缺失")
     else:
         try:
-            from app.jobs.source_tree import read_scheduler_sources
-            src = read_scheduler_sources(root)
-            tree = ast.parse(src)
-            defined = {n.name for n in ast.walk(tree)
-                       if isinstance(n, ast.FunctionDef)}
+            from app.jobs.source_tree import (
+                find_function_file, get_function_source, iter_scheduler_trees,
+            )
+            defined = {n.name for t in iter_scheduler_trees(root)
+                       for n in t.body if isinstance(n, ast.FunctionDef)}
             need = ("_multiplier", "_pnl_yuan", "_fmt_money")
             miss = [n for n in need if n not in defined]
             observed.append("symbols=" + ("ok" if not miss else f"missing{miss}"))
             if miss:
                 bad.append(f"推送盈亏符号缺失 {miss}")
-            calls = sum(1 for n in ast.walk(tree)
-                        if isinstance(n, ast.Call)
-                        and isinstance(n.func, ast.Name)
-                        and n.func.id == "_pnl_yuan")
-            observed.append(f"_pnl_yuan_calls={calls}")
-            if calls < 2:
-                bad.append(f"_pnl_yuan 真实调用仅 {calls} 处（应覆盖持仓行与信号两处）")
+
+            def _calls_name(fn_src: str, name: str) -> bool:
+                if not fn_src:
+                    return False
+                t = ast.parse(fn_src)
+                return any(
+                    isinstance(n, ast.Call) and (
+                        (isinstance(n.func, ast.Name) and n.func.id == name)
+                        or (isinstance(n.func, ast.Attribute) and n.func.attr == name))
+                    for n in ast.walk(t)
+                )
+
+            def _dict_key_from_call(fn_src: str, key: str, call_name: str) -> bool:
+                if not fn_src:
+                    return False
+                t = ast.parse(fn_src)
+                return any(
+                    isinstance(k, ast.Constant) and k.value == key
+                    and isinstance(v, ast.Call) and isinstance(v.func, ast.Name)
+                    and v.func.id == call_name
+                    for d in ast.walk(t) if isinstance(d, ast.Dict)
+                    for k, v in zip(d.keys, d.values)
+                )
+
+            # CL-20261226-34（S2）：退役死代码 _fusion_scan_job 已删；不再靠「调用≥2次」
+            # 凑数，改为精确断言活链路的生产端与消费端：
+            #   ① 生产：_heartbeat_rows 将 _pnl_yuan(...) 真实写入字典 "pnl_yuan" 键；
+            #   ② 持仓行消费：_row_line 以 _fmt_money 渲染 pnl_yuan；
+            #   ③ 汇总与信号消费：_format_push 汇总持仓 pnl_yuan 且渲染信号 pnl_yuan。
+            prod_ok = _dict_key_from_call(
+                get_function_source(root, "_heartbeat_rows"), "pnl_yuan", "_pnl_yuan")
+            row_src = get_function_source(root, "_row_line")
+            row_ok = _calls_name(row_src, "_fmt_money") and "pnl_yuan" in row_src
+            fmt_src = get_function_source(root, "_format_push")
+            fmt_ok = _calls_name(fmt_src, "_fmt_money") and fmt_src.count("pnl_yuan") >= 2
+            f_p = find_function_file(root, "_pnl_yuan")
+            observed.append(
+                f"producer={prod_ok},row={row_ok},summary_signal={fmt_ok},"
+                f"defined_in={f_p.relative_to(root).as_posix() if f_p else None}"
+            )
+            if not (prod_ok and row_ok and fmt_ok):
+                bad.append(
+                    f"pnl_yuan 活链路生产/消费未接线（producer={prod_ok}, row={row_ok}, "
+                    f"summary_signal={fmt_ok}）")
         except Exception as exc:                              # noqa: BLE001
-            bad.append(f"scheduler.py 解析失败：{type(exc).__name__}: {exc}")
+            bad.append(f"推送盈亏 AST 解析失败：{type(exc).__name__}: {exc}")
 
     t = root / "tests" / "test_fusion_push_pnl.py"
     if not t.is_file():

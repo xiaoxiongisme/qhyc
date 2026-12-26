@@ -447,8 +447,7 @@ def _c_v5x_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
     observed: list[str] = []
     root = Path(__file__).resolve().parents[2]
 
-    for rel, need in (("app/strategies/v5x/snapshot.py", "_replay_orders"),
-                      ("app/scheduler.py", "push_snapshot")):
+    for rel, need in (("app/strategies/v5x/snapshot.py",),):
         try:
             tree = ast.parse((root / rel).read_text(encoding="utf-8"))
             names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
@@ -459,6 +458,36 @@ def _c_v5x_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
                 bad.append(f"{rel} 未引用 {need}")
         except Exception as exc:                          # noqa: BLE001
             bad.append(f"{rel} AST 检查失败：{type(exc).__name__}: {exc}")
+
+    # CL-20261226-34（S2）：_v5x_snapshot_job 已迁入 app/jobs/v5x.py；按 JobCatalog
+    # handler 定位真实定义函数，并用 AST 断言函数体内存在 push_snapshot() 真实调用
+    # （比跨文件搜名字更严：注释或字符串里写 push_snapshot 不算）。
+    try:
+        from app.jobs.catalog import build_job_catalog, resolve_handler
+        from app.jobs.source_tree import find_function_file, get_function_source
+        jd_snap = next((jd for jd in build_job_catalog()
+                        if jd.job_id == "v5x_snapshot"), None)
+        if jd_snap is None:
+            bad.append("JobCatalog 缺 v5x_snapshot 声明")
+        else:
+            fn_obj = resolve_handler(jd_snap.handler)
+            fn_name = getattr(fn_obj, "__name__", "")
+            fn_file = find_function_file(root, fn_name)
+            fn_src = get_function_source(root, fn_name)
+            fn_tree = ast.parse(fn_src) if fn_src else None
+            calls_snap = bool(fn_tree) and any(
+                isinstance(n, ast.Call) and (
+                    (isinstance(n.func, ast.Name) and n.func.id == "push_snapshot")
+                    or (isinstance(n.func, ast.Attribute) and n.func.attr == "push_snapshot"))
+                for n in ast.walk(fn_tree)
+            )
+            observed.append(
+                f"{fn_file.relative_to(root).as_posix() if fn_file else '?'}:"
+                f"{fn_name}:push_snapshot_call={calls_snap}")
+            if not (calls_snap and fn_name == "_v5x_snapshot_job"):
+                bad.append(f"v5x_snapshot handler {jd_snap.handler} 未真实调用 push_snapshot()")
+    except Exception as exc:                              # noqa: BLE001
+        bad.append(f"v5x_snapshot handler AST 检查失败：{type(exc).__name__}: {exc}")
 
     # 调度注册：id="v5x_snapshot" 必须作为 add_job 的关键字实参出现（否则快照不会被定时调用）。
     # CL-20261226-23：由纯字符串匹配升级为 AST 实参检查，避免换行/单双引号格式漂移误伤，
@@ -2219,10 +2248,25 @@ def _c_notify_category_routed(c: Ctx) -> tuple[bool, str, str, str]:
         ("app/strategies/five_min/brief.py", "category=CAT_SIGNAL"),
         ("app/strategies/five_min/manual.py", "category=CAT_STATE"),
         ("app/ops/alerting.py", "category=CAT_ALERT"),
-        ("app/scheduler.py", "push_state_digest"),
     ):
         if needle not in _src(rel):
             bad.append(f"{rel} 缺 {needle}")
+
+    # CL-20261226-34（S2）：push_state_digest 调用随 handler 迁入 app/jobs/ 域模块，
+    # 在统一调度源树（scheduler.py + app/jobs/*.py）中按 AST Call 断言真实调用。
+    try:
+        from app.jobs.source_tree import iter_scheduler_trees
+        digest_call = any(
+            isinstance(n, ast.Call) and (
+                (isinstance(n.func, ast.Name) and n.func.id == "push_state_digest")
+                or (isinstance(n.func, ast.Attribute) and n.func.attr == "push_state_digest"))
+            for tree in iter_scheduler_trees(root) for n in ast.walk(tree)
+        )
+        obs.append(f"push_state_digest_call={digest_call}")
+        if not digest_call:
+            bad.append("调度源树未真实调用 push_state_digest（状态汇总未接线）")
+    except Exception as exc:                              # noqa: BLE001
+        bad.append(f"调度源树 AST 解析失败：{type(exc).__name__}: {exc}")
 
     # 动态：以最近一条抑制流水为界，其后不得有交易时段实发状态。
     try:
