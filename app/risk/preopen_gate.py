@@ -59,6 +59,8 @@ DEFAULT_LIMIT_ROOM_WARN = 0.30  # 距停板剩余空间 < 30% 板幅 → 黄
 DEFAULT_MARGIN_JUMP = 1.20     # 保证金率较 30 日中位上浮 20% → 黄
 DEFAULT_DELIVERY_WARN_DAYS = 30  # 距交割月不足 30 天 → 黄（个人户不能进交割月）
 DEFAULT_RULE_STALE_DAYS = 3    # 规则数据超过 N 天未更新 → 只能判 UNKNOWN
+DEFAULT_EQUITY_MAX_STALE_DAYS = 7       # 权益超 7 天未更新 → UNKNOWN（3~7 天保留 YELLOW）
+DEFAULT_POS_SNAPSHOT_MAX_AGE_DAYS = 7   # 持仓快照缺失或超 7 天 → UNKNOWN（不得当空仓）
 
 
 def _env_f(name: str, default: float) -> float:
@@ -90,6 +92,12 @@ class GateConfig:
     rule_stale_days: int = field(
         default_factory=lambda: int(_env_f("PREOPEN_RULE_STALE_DAYS",
                                            DEFAULT_RULE_STALE_DAYS)))
+    equity_max_stale_days: int = field(
+        default_factory=lambda: int(_env_f("PREOPEN_EQUITY_MAX_STALE_DAYS",
+                                           DEFAULT_EQUITY_MAX_STALE_DAYS)))
+    pos_snapshot_max_age_days: int = field(
+        default_factory=lambda: int(_env_f("PREOPEN_POS_SNAPSHOT_MAX_AGE_DAYS",
+                                           DEFAULT_POS_SNAPSHOT_MAX_AGE_DAYS)))
 
 
 # ---------------------------------------------------------------------------
@@ -150,6 +158,17 @@ def load_equity(session: Session, account: str, trade_date: date) -> dict[str, A
             "available": float(row[2]) if row[2] is not None else None,
             "margin_used": float(row[3]) if row[3] is not None else None,
             "source": row[4]}
+
+
+def load_position_snapshot_date(session: Session, account: str, trade_date: date) -> date | None:
+    """返回该账户 ≤ trade_date 的最新持仓快照日期；无快照返回 None（调用方须判 UNKNOWN）。
+
+    CL-20261226-24：区分「确实查到最新快照且为 0 手（真空仓）」与「根本没有该账户快照
+    （不知道持仓）」。此前没有查询快照日期，缺快照也直接当空仓过夜报 OK。
+    """
+    return session.execute(text(
+        "SELECT MAX(snapshot_date) FROM execution_position WHERE account = :a "
+        "AND snapshot_date <= :d"), {"a": account, "d": trade_date}).scalar()
 
 
 def load_positions(session: Session, account: str, trade_date: date) -> list[PositionLeg]:
@@ -387,7 +406,14 @@ def run_gate(session: Session, *, account: str, trade_date: date,
                          now=None, extreme=None, locked=[])
     equity = eq["equity"]
     stale_days = (trade_date - eq["trade_date"]).days
-    if stale_days > 3:
+    if stale_days > cfg.equity_max_stale_days:
+        # CL-20261226-24：与 futures_rule 停更同纪律——严重过期权益分母不可信，判 UNKNOWN。
+        verdict = mm.worst(verdict, "UNKNOWN")
+        add("equity_fresh", False, "RED",
+            f"权益数据严重过期 {stale_days} 天（{eq['trade_date']}），分母不可信")
+        reasons.append(f"权益数据 {stale_days} 天未更新，保证金占用率分母失真不可用于开仓决策")
+        actions.append("先录入最新真实账户权益再做决策")
+    elif stale_days > 3:
         verdict = mm.worst(verdict, "YELLOW")
         add("equity_fresh", False, "YELLOW",
             f"权益数据已过期 {stale_days} 天（{eq['trade_date']}）")
@@ -398,8 +424,22 @@ def run_gate(session: Session, *, account: str, trade_date: date,
 
     # ---- 1. 持仓 ----
     legs = load_positions(session, account, trade_date)
-    if not legs:
-        add("positions", True, "OK", "无持仓（空仓过夜）")
+    snap_day = load_position_snapshot_date(session, account, trade_date)
+    snap_age = (trade_date - snap_day).days if snap_day is not None else None
+    if snap_day is None:
+        add("positions", False, "RED",
+            "无该账户持仓快照记录（查不到 ≠ 空仓）")
+        reasons.append(f"账户 {account} 在 {trade_date} 前无 execution_position 快照，无法判定真实持仓")
+        actions.append(f"先补录账户 {account} 的持仓快照或更新 account_equity 后重跑盘前门")
+        verdict = mm.worst(verdict, "UNKNOWN")
+    elif snap_age > cfg.pos_snapshot_max_age_days:
+        add("positions", False, "RED",
+            f"持仓快照已过期 {snap_age} 天（最近 {snap_day}），不能当作当前空仓")
+        reasons.append(f"持仓快照超过 {cfg.pos_snapshot_max_age_days} 天未更新，持仓状态不可信")
+        actions.append("先更新当日持仓快照再做决策")
+        verdict = mm.worst(verdict, "UNKNOWN")
+    elif not legs:
+        add("positions", True, "OK", f"无持仓（快照日 {snap_day}，空仓过夜）")
     else:
         add("positions", True, "OK", f"{len(legs)} 个合约，毛手数 {sum(l.gross_lots for l in legs)}")
 

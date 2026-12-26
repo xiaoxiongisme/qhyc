@@ -72,6 +72,27 @@ def _upsert(s, d: date, equity: float | None, realized_pnl: float | None,
     s.commit()
 
 
+def _classify_sync_rows(src_rows: list, existing: dict) -> dict:
+    """把源表聚合行分为「新增日期 / 值有变化 / 完全无变化」三类（纯函数便于测试）。
+
+    CL-20261226-24：区分真新增净值与纯幂等重刷，杜绝每天刷 updated_at 却让日志看起来
+    像净值流在推进的假健康。
+    """
+    new_dates, changed_dates, unchanged_dates = [], [], []
+    for d, eq, _accts, _srcs in src_rows:
+        val = round(float(eq), 2)
+        if d not in existing:
+            new_dates.append(d)
+        elif round(float(existing[d]), 2) != val:
+            changed_dates.append(d)
+        else:
+            unchanged_dates.append(d)
+    max_src = max((r[0] for r in src_rows), default=None)
+    return {"new_dates": new_dates, "changed_dates": changed_dates,
+            "unchanged_dates": unchanged_dates, "max_source_date": max_src,
+            "is_noop": not new_dates and not changed_dates}
+
+
 def _sync_from_account_equity(s, dry_run: bool = False) -> int:
     """把 ``public.account_equity`` 里**用户提供的真实净值**同步进熔断曲线。
 
@@ -100,10 +121,22 @@ def _sync_from_account_equity(s, dry_run: bool = False) -> int:
             print(f"[dry-run] {d} equity={float(eq):,.2f} "
                   f"accounts={accts} sources={srcs}")
         return 0
+    existing = {r[0]: float(r[1]) for r in s.execute(
+        text("SELECT trade_date, equity FROM portfolio_equity")).all()}
+    cls = _classify_sync_rows(rows, existing)
     for d, eq, accts, srcs in rows:
         _upsert(s, d, round(float(eq), 2), None,
                 note=f"自动同步自 account_equity（账户 {accts}，来源 {srcs}）；"
                      f"用户提供的真实净值，非估算")
+    if cls["is_noop"]:
+        age = (date.today() - cls["max_source_date"]).days if cls["max_source_date"] else None
+        print(f"[NOOP_EQUITY_SYNC] 源表无新净值：新增日期 0、数值变更 0，"
+              f"仅幂等重刷 {len(cls['unchanged_dates'])} 个旧日期（源最新 "
+              f"{cls['max_source_date']}，距今 {age} 天）。本次 UPSERT 不是真实净值更新，"
+              f"熔断样本数不会因本次运行增加。", file=sys.stderr)
+    else:
+        print(f"[SYNC_DELTA] 新增日期 {len(cls['new_dates'])} 个、数值变更 "
+              f"{len(cls['changed_dates'])} 个（源最新 {cls['max_source_date']}）")
     return len(rows)
 
 
