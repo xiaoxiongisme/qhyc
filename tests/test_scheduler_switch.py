@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-import app.scheduler as sched
+import app.jobs.runtime as sched
 
 
 class _Result:

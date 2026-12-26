@@ -876,7 +876,6 @@ def _c_ops_kpi_snapshot_timeout(c: Ctx) -> tuple[bool, str, str, str]:
     root = Path(__file__).resolve().parents[2]
     bad: list[str] = []
     script = root / "scripts" / "ops" / "kpi_daily_snapshot.py"
-    sched = root / "app" / "scheduler.py"
     if not script.is_file():
         return False, label, "脚本缺失", "kpi_daily_snapshot.py 不存在"
     src = script.read_text(encoding="utf-8", errors="ignore")
@@ -895,7 +894,7 @@ def _c_ops_kpi_snapshot_timeout(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append("调度器快照作业缺 subprocess timeout=600（双重保险丢失）")
     observed = (f"statement_timeout={'有' if p_to >= 0 else '无'} "
                 f"before_collect={'是' if 0 <= p_to < p_collect else '否'} "
-                f"subprocess_timeout={'有' if sched.is_file() and 'timeout=600' in sched.read_text(encoding='utf-8', errors='ignore').split('def _kpi_daily_snapshot_job',1)[-1].split(chr(10)+'def ',1)[0] else '无'}")
+                f"subprocess_timeout={'有' if 'timeout=600' in fn else '无'}")
     return not bad, label, observed, "" if not bad else "；".join(bad)
 
 

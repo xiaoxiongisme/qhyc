@@ -35,8 +35,8 @@ def test_self_heal_job_registered_and_migration_present():
     assert has_registered_job(_REPO, "continuous_gap_backfill")
     assert "minute=\"3,8,13,18,23,28,33,38,43,48,53,58\"" in sched
     assert "minute_pipeline_lock()" in sched
-    jobs = _src("app/scheduler_jobs.py")
-    assert 'JobSpec("continuous_gap_backfill"' in jobs
+    from app.scheduler_jobs import build_job_registry
+    assert "continuous_gap_backfill" in {j.job_id for j in build_job_registry()}
     mig = _src("migrations/117_continuous_gap_backfill_scheduled_20261216.sql")
     assert "'continuous_gap_backfill'" in mig
     assert "apscheduler" in mig

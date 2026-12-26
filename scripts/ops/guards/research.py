@@ -44,7 +44,8 @@ def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261206-07：扫描→账本→PushPlus→持仓提醒真实接线，默认关闭。"""
     src = _5m_src("app", "strategies", "five_min", "manual.py")
     sched = _5m_src("app", "scheduler.py")
-    jobs = _5m_src("app", "scheduler_jobs.py")
+    from app.scheduler_jobs import build_job_registry as _bjr
+    jobs = {j.job_id for j in _bjr()}
     checks = {
         # CL-20261214-04：末根bar宽限窗内 scan_cfg 由 MANUAL_CFG 派生（仅放宽
         # session 上界过 15:00 门）。守卫同时接受原始形态与派生形态，但必须
@@ -62,7 +63,7 @@ def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "enable_requires_url": "if enabled and not valid_base_url(base)" in src,
         "tick_fn": "def _s2_manual_tick_job(" in sched and "manual.scan_and_notify" in sched,
         "plan_review": "manual.build_plan" in sched and "manual.build_review" in sched,
-        "registry": all(f'JobSpec("s2_manual_{x}"' in jobs for x in ("tick", "plan", "review")),
+        "registry": all(f"s2_manual_{x}" in jobs for x in ("tick", "plan", "review")),
         "registered": all(__import__("app.jobs.source_tree", fromlist=["has_registered_job"]).has_registered_job(Path(__file__).resolve().parents[2], f"s2_manual_{x}") for x in ("tick", "plan", "review")),
     }
     try:

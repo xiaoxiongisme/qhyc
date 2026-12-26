@@ -306,7 +306,8 @@ def _c_5m_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
     现改为：只要三处任一出现 five_min_scan 痕迹（DB 行 / JobSpec / 函数），
     就要求三处齐全；三处都没有才返回"尚未注册"。实盘开关语义由 5M-EXEC-GATE 管。
     """
-    jobs = _5m_src("app", "scheduler_jobs.py")
+    from app.scheduler_jobs import build_job_registry as _bjr
+    jobs = {j.job_id for j in _bjr()}
     sched = _5m_src("app", "scheduler.py")
     try:
         rows = c.rows("SELECT enabled, schedule FROM ops.scheduled_task "
@@ -315,7 +316,7 @@ def _c_5m_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
         rows = []
     checks = {
         "db_job": bool(rows),
-        "job_spec": 'JobSpec("five_min_scan"' in jobs,
+        "job_spec": "five_min_scan" in jobs,
         "scheduler_fn": "def _five_min_scan_job(" in sched,
     }
     if not any(checks.values()):
@@ -370,12 +371,13 @@ def _c_5m_sim_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """
     api = _5m_src("app", "api", "routers", "execution.py")
     sched = _5m_src("app", "scheduler.py")
-    jobs = _5m_src("app", "scheduler_jobs.py")
+    from app.scheduler_jobs import build_job_registry as _bjr
+    jobs = {j.job_id for j in _bjr()}
     checks = {
         "sim_endpoint": "def submit_sim_order(" in api and '@router.post("/sim/orders"' in api,
         "force_sim_channel": 'channel = "SIM"' in api and "非 sim → 拒绝模拟盘下单" in api,
         "job_fn": "def _five_min_scan_job(" in sched,
-        "job_spec": 'JobSpec("five_min_scan"' in jobs,
+        "job_spec": "five_min_scan" in jobs,
         "uses_scan_once": "from app.strategies.five_min.runner import" in sched
                           and "scan_once(" in sched,
         "reuses_endpoint": "submit_sim_order" in sched,
@@ -409,7 +411,8 @@ def _c_5m_exit_wired(c: Ctx) -> tuple[bool, str, str, str]:
       * 平仓只走 sim（EXECUTION_BROKER 非 sim fail-loud）+ 实盘池闸开关仍 off。
     """
     sched = _5m_src("app", "scheduler.py")
-    jobs = _5m_src("app", "scheduler_jobs.py")
+    from app.scheduler_jobs import build_job_registry as _bjr
+    jobs = {j.job_id for j in _bjr()}
     executor = _5m_src("app", "strategies", "five_min", "exit_executor.py")
     api = _5m_src("app", "api", "routers", "execution.py")
     # migration 全文：087 建表/任务登记 + 088 开关改名（错位避双开关冲突）
@@ -431,7 +434,7 @@ def _c_5m_exit_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "task_seed": "five_min_exit_scan" in mig,
         "open_writes_plan": "persist_plan(sp, plan)" in sched,
         "job_fn": "def _five_min_exit_job(" in sched,
-        "job_spec": 'JobSpec("five_min_exit_scan"' in jobs,
+        "job_spec": "five_min_exit_scan" in jobs,
         "uses_decide": "exit_executor.decide(" in sched,
         "action_close": "action=close_action" in sched and 'close_action = "CLOSE_TODAY"' in sched,
         "reuses_sim_endpoint": "submit_sim_order(req)" in sched,
@@ -1179,10 +1182,11 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
     import ast as _ast
 
     sched = _5m_src("app", "scheduler.py")
-    jobs = _5m_src("app", "scheduler_jobs.py")
+    from app.scheduler_jobs import build_job_registry as _bjr
+    jobs = {j.job_id for j in _bjr()}
     checks = {
         "s2_job_fn": "def _five_min_s2_scan_job(" in sched,
-        "job_spec": 'JobSpec("five_min_s2_scan"' in jobs,
+        "job_spec": "five_min_s2_scan" in jobs,
         "cron_register": __import__("app.jobs.source_tree", fromlist=["has_registered_job"]).has_registered_job(Path(__file__).resolve().parents[2], "five_min_s2_scan"),
         # CL-20261129-16：新增 watch_out 后调用跨两行，改为分两段断言（口径不变）
         "passes_s2_symbols": ("scan_once(s, S2_SYMBOLS, cfg=S2_PRESET" in sched

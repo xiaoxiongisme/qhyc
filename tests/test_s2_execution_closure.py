@@ -72,7 +72,7 @@ def test_replay_time_excludes_next_open_fill_bar():
 
 def test_exit_job_isolates_single_bad_plan(monkeypatch):
     from contextlib import nullcontext
-    import app.scheduler as sched
+    import app.jobs.five_min_exit as sched
     from app.strategies.five_min import exit_executor
 
     monkeypatch.setattr(sched, "_switch_on", lambda *a, **k: True)

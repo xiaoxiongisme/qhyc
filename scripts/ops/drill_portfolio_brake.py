@@ -109,7 +109,7 @@ def _patch_brake(enabled: bool):
     pb.load_brake_config = lambda **kw: BrakeConfig(
         enabled=enabled, dd_warn=0.15, dd_stop=0.25, lookback=250)
 
-    import app.scheduler as sched
+    import app.jobs.risk_ops as sched
     sched._alert_portfolio_brake_idle = lambda *a, **k: print(
         "    (演练：空转告警已拦截，不推送)")
     return real, pb

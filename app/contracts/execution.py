@@ -68,7 +68,7 @@ EXECUTION_FORKS: tuple[ForkDecision, ...] = (
         title="成交价：信号根收盘 vs 下一根开盘 +1tick",
         status=ForkStatus.UNIFIED,
         backtest_ref="app/backtest/fusion_backtest.py:_simulate_trades -> app.contracts.execution.fill_price",
-        live_ref="app/scheduler.py:_fusion_scan_job latest_close",
+        live_ref="fusion 已退役（RETIRED_JOB_IDS），历史消费点已随 S2 删除；成交价契约见本契约层 fill_price",
         evidence=(
             "CL-20261108-11 全量 51 品种三轮 A/B：原版 close 与新 close 逐笔 "
             "CSV 10038 行完全一致；next_open 9984 笔，胜率 0.3025→0.3103、"
@@ -101,7 +101,7 @@ EXECUTION_FORKS: tuple[ForkDecision, ...] = (
         title="持仓上限：回测 max_hold_bars=0 vs 实盘 max_hold_days=365",
         status=ForkStatus.ALLOWED_WITH_REASON,
         backtest_ref="app/backtest/fusion_backtest.py:FusionBacktestParams.max_hold_bars",
-        live_ref="app/core/config.py:FusionConfig.max_hold_days / app/scheduler.py:_fusion_scan_job",
+        live_ref="app/core/config.py:FusionConfig.max_hold_days（fusion 在线参数，调度消费点已退役删除）",
         evidence=(
             "E1 只读量化：10037 笔中持仓 >365 天 0 笔，最长 47.46 天、"
             "中位 1.58 天 → 对回测结论零影响"
@@ -148,7 +148,7 @@ EXECUTION_FORKS: tuple[ForkDecision, ...] = (
         title="运维风控层：回测无 / 实盘新鲜度·白名单·熔断",
         status=ForkStatus.ALLOWED_WITH_REASON,
         backtest_ref="（无，回测不含运维风控）",
-        live_ref="app/scheduler.py:_fusion_scan_job fresh / VAR-SCOPE-WIRED",
+        live_ref="VAR-SCOPE-WIRED 白名单断言（fusion 调度消费点已退役删除）",
         evidence="回测研究口径本就不该包含运维风控；实盘风控由 VAR-* 断言独立覆盖",
         decision=(
             "允许分叉且不列入「需统一」清单；E4 白名单从 1 条扩为 2 条"
