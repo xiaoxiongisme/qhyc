@@ -104,6 +104,8 @@ class Result:
     detail: str = ""
     status: str = "PASS"
     waiver_ref: str = ""
+    guard_kind: str = "INVARIANT"
+    expected_skip: bool = False
 
 
 def _hkey(v):

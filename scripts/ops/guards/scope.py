@@ -67,7 +67,7 @@ def _c_signal_in_whitelist(c: Ctx) -> tuple[bool, str, str, str]:
     held = {r[0] for r in c.rows(SQL_COMMON['K02'])}
     label = f"策略信号品种 ⊆ 白名单 ∪ 持仓豁免（{scope} + V5X 近 7 天）"
     if not got:
-        return True, label, "窗口内无信号（真空通过）", ""
+        return True, label, "NO_SIGNALS_IN_WINDOW（窗口内无信号，allow_empty 元数据显式登记）", ""
     extra = sorted(got - c.whitelist - held)
     return not extra, label, (
         f"{len(got)} 个品种（持仓豁免 {len(held)}），越界 {len(extra)}"), (

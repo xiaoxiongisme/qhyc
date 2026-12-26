@@ -920,8 +920,8 @@ def _c_synth_watermark_safe(c: Ctx) -> tuple[bool, str, str, str]:
     水位 covered_until 表示「已追平校验通过覆盖到的 L0 最新分钟」。若它 > 当前
     L0 max(ts) 一个交易日以上，说明水位因时钟异常/误写前移，下次合成会从未来
     时点起算 → 中间桶再也不重算 = 静默漏桶。这是水位方案最致命的失效模式，
-    必须 block 级钉死。冷启动（无水位行）本断言按 PASS 放行（由 WIRED 断言负责
-    检查是否真的接通）。
+    必须 block 级钉死。G-2（CL-20261226-43）起冷启动无水位行 / L0 为空改
+    fail-closed（不再真空 PASS），水位是否接线仍由 WIRED 断言覆盖。
     """
     try:
         row = c.rows("""
@@ -934,10 +934,12 @@ def _c_synth_watermark_safe(c: Ctx) -> tuple[bool, str, str, str]:
     except Exception as exc:  # noqa: BLE001
         return False, "水位不超过 L0 实际最新分钟", f"读取失败 {type(exc).__name__}", str(exc)[:180]
     if not row:
-        return True, "水位不超过 L0 实际最新分钟", "冷启动(无水位行)", ""
+        return False, "水位不超过 L0 实际最新分钟", "无水位行（fail-closed）", \
+            "ops.bar_synth_watermark 无 l1_bar_synth 行，拒绝空集放行"
     cov, mx = row[0]
     if cov is None or mx is None:
-        return True, "水位不超过 L0 实际最新分钟", "水位/L0 尚未就绪", ""
+        return False, "水位不超过 L0 实际最新分钟", "水位或 L0 为空（fail-closed）", \
+            "covered_until 或 L0 max(ts) 为空，拒绝空集放行"
     # 允许水位比 L0 最新分钟领先不超过 1 小时（追平时的并发写入边界）；
     # 超过 36h = 水位跑到未来一个交易日以上 = 判定前移漏桶。
     lead_h = (cov - mx).total_seconds() / 3600

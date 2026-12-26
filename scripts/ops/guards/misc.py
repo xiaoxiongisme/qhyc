@@ -1061,7 +1061,7 @@ def _c_cal_rule_coverage(c: Ctx) -> tuple[bool, str, str, str]:
         "WHERE bucket >= now() - interval '15 days'")
     bar_days = sorted({r[0] for r in rows if r[0] is not None})
     if not t_rule or not bar_days:
-        return True, label, "规则表或 bar 为空，跳过", "规则表/bar 无数据，无法判定（不计失败）"
+        return False, label, "规则表或 bar 为空（fail-closed）", "规则表/bar 无数据，无法判定（空集不判通过）"
 
     t_bar = max(bar_days)
     missing = [d for d in bar_days if d.weekday() < 5 and d > t_rule]

@@ -304,7 +304,7 @@ def _c_5m_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
       1) 只在实盘开关 open 时才校验，导致 sim 作业注册后守卫仍显示"尚未注册"；
       2) SQL 查 ``job_id`` 列（不存在，真列是 ``task_id``），异常被吞后 db_job 恒 N。
     现改为：只要三处任一出现 five_min_scan 痕迹（DB 行 / JobSpec / 函数），
-    就要求三处齐全；三处都没有才返回"尚未注册"。实盘开关语义由 5M-EXEC-GATE 管。
+    就要求三处齐全；三处都没有返回 fail-closed（G-2 起不再真空放行）。实盘开关语义由 5M-EXEC-GATE 管。
     """
     from app.scheduler_jobs import build_job_registry as _bjr
     jobs = {j.job_id for j in _bjr()}
@@ -320,7 +320,8 @@ def _c_5m_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
         "scheduler_fn": "def _five_min_scan_job(" in sched,
     }
     if not any(checks.values()):
-        return True, "5m 扫描调度注册与开关一致", "三处均未注册（P3 前不做）", ""
+        return False, "5m 扫描调度注册与开关一致", "三处均未注册（fail-closed）", \
+            "five_min_scan 在 DB/JobCatalog/scheduler 三处均无痕迹，拒绝空集真空通过"
     bad = [k for k, v in checks.items() if not v]
     return not bad, "5m 扫描作业 DB/代码/函数三处一致", \
         "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()), \

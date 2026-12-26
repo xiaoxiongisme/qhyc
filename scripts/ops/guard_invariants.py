@@ -61,6 +61,8 @@ from sqlalchemy import text  # noqa: E402
 
 from scripts.ops.guards.common import *  # noqa: F401,F403
 from scripts.ops.guards.common import _REPO_ROOT, _COMPRESS_TARGETS, _L0_SESSION_DAY_SQL, _sh_day_utc_bounds, _hkey, _resolve_repo_path, _fire_weekdays, _load_script_module, _is_mpr_delivery_exit, _load_main_contract_infer, _l0_session_day, _5m_switch, _repo_src, _5m_fn, _5m_calls, _5m_src, _intraday_gap_ok, _weights_src, _vetoed_weight_models, _frontend_bundles_api_key, _plf_clean_state, _plf_src, _FIVE_MIN_ROOT  # noqa: F401
+from scripts.ops.guard_meta import GUARD_META, validate_guard_meta, match_expected_skip  # noqa: E402
+from scripts.ops.milestone_archive import partition_active_invariants  # noqa: E402
 from scripts.ops.guards.scope import (  # noqa: F401
     _c_whitelist_nonempty,
     _c_signal_in_whitelist,
@@ -1185,16 +1187,32 @@ def main() -> int:
                     "配置可读", f"异常 {type(e).__name__}", str(e)[:200]))
             waivers = {} if args.no_waiver else _load_waivers(s)
 
-            for key, title, severity, fn in INVARIANTS:
+            # G-2：元数据完整性硬校验 + MILESTONE 到期/CL 关闭自动移出活跃执行
+            validate_guard_meta(INVARIANTS)
+            closed_cls = {
+                row[0] for row in s.execute(text(
+                    "SELECT change_id FROM ops.change_log "
+                    "WHERE status IN ('implemented', 'rejected') OR verified_at IS NOT NULL"
+                )).fetchall()
+            }
+            active_inv, archived_ms = partition_active_invariants(
+                INVARIANTS, GUARD_META, closed_cls, datetime.now())
+
+            for key, title, severity, fn in active_inv:
                 if args.only and not key.startswith(args.only):
                     continue
+                meta = GUARD_META[key]
                 try:
                     ok, exp, obs, detail = fn(ctx)
                 except Exception as e:  # noqa: BLE001
                     s.rollback()
                     ok, exp, obs, detail = False, "执行不报错", f"{type(e).__name__}: {e}"[:200], ""
                     severity = "block"
-                r = Result(key, title, severity, ok, exp, obs, detail)
+                r = Result(key, title, severity, ok, exp, obs, detail,
+                           guard_kind=meta.guard_kind)
+                if match_expected_skip(meta, bool(ok), str(obs)):
+                    r.expected_skip = True
+                    r.observed = f"[SKIP-WINDOW] {obs}"
                 if not ok and key in waivers:
                     r.status = "WAIVED"
                     r.waiver_ref = waivers[key]
@@ -1203,6 +1221,16 @@ def main() -> int:
                 else:
                     r.status = "FAIL"
                 results.append(r)
+
+            if args.record and archived_ms:
+                for ms_key, ms_cl, ms_exp, ms_why in archived_ms:
+                    s.execute(text("""
+                        INSERT INTO ops.milestone_guard_archive
+                            (guard_key, cl_id, expires_after, reason)
+                        VALUES (:k, :c, :e, :r)
+                        ON CONFLICT (guard_key) DO UPDATE SET
+                            last_archived_at = now(), reason = EXCLUDED.reason
+                    """), {"k": ms_key, "c": ms_cl, "e": ms_exp, "r": ms_why})
 
             if args.record:
                 for r in results:
@@ -1241,6 +1269,10 @@ def main() -> int:
     blocked = [r for r in real_fail if r.severity == "block"]
     waived = [r for r in results if r.status == "WAIVED"]
 
+    kind_counts = {k: sum(1 for r in results if r.guard_kind == k)
+                   for k in ("INVARIANT", "WIRING", "MILESTONE", "OBSERVABILITY")}
+    n_exp_skip = sum(1 for r in results if r.expected_skip)
+
     if args.json:
         print(json.dumps({
             "run_id": run_id,
@@ -1248,6 +1280,8 @@ def main() -> int:
             "total": len(results),
             "pass": sum(1 for r in results if r.status == "PASS"),
             "fail": len(real_fail), "waived": len(waived),
+            "guard_kind_counts": kind_counts,
+            "expected_skip_count": n_exp_skip,
             "exit_code": 1 if blocked else 0,
             "results": [r.__dict__ for r in results],
         }, ensure_ascii=False, indent=2))
@@ -1287,6 +1321,9 @@ def main() -> int:
             tail += f" · INFO {n_info}"
         print(f"合计 {len(results)}：PASS {sum(1 for r in results if r.status == 'PASS')}"
               f" · FAIL {n_block_fail}{tail} · WAIVED {len(waived)}")
+        print(f"guard_kind：INVARIANT={kind_counts['INVARIANT']} WIRING={kind_counts['WIRING']}"
+              f" MILESTONE={kind_counts['MILESTONE']} OBSERVABILITY={kind_counts['OBSERVABILITY']}"
+              f" · 时段预期跳过={n_exp_skip}（observed 带 [SKIP-WINDOW] 前缀）")
         if waived:
             print("\n已挂账缺口（不算违约，但必须有人推进）：")
             for r in waived:
