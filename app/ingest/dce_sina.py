@@ -333,6 +333,7 @@ def backfill_missing(trade_date: _dt.date, *, window_days: int = 7,
         if not good:
             result["ok"] = False
             result["reason"] = f"门0 未过：{msg}"
+            result["after"] = result["before"]
             return result
     else:
         result["gates"]["date_sensitive"] = "skipped(无探针合约/无前交易日)"
@@ -368,6 +369,7 @@ def backfill_missing(trade_date: _dt.date, *, window_days: int = 7,
             result["ok"] = False
             result["reason"] = (f"门1 未过：同日对拍仅 {result['verified']}/{checked} 一致，"
                                 f"疑似新浪日期错或口径漂移 {result['mismatch'][:2]}")
+            result["after"] = result["before"]
             return result
 
     # --- 门 2 + 只补缺失合约 ---

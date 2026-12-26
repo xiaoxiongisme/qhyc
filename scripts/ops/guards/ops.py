@@ -1122,55 +1122,93 @@ def _c_dce_sina_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "" if not bad else "；".join(bad) + " → 见 CL-20261110-11")
 
 
-def _c_mpr_dce_coverage(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261110-11：近 30 天**每个** DCE 交易日的品种覆盖都不得塌陷。
+def _eval_mpr_dce_rows(rows: list) -> tuple[list[str], int, float]:
+    """纯判据：rows=[(trade_date, v, med)]，返回 (违规描述, 最低品种数, 中位数)。
 
-    旧的 ``OPS-MPR-EXCHANGE-COVERAGE`` 只比「最新交易日 vs 自身中位数」，
-    一旦断档日被后续正常日盖过就永远看不见（11-09 正是这样只靠人工体检发现）。
-    这条逐日比对，把「补完即通过」变成可判定的当前状态，不依赖时间衰减。
-    排除 ``CURRENT_DATE``：当日 17:30 采集尚未执行时不该算违约。
+    独立成纯函数便于单测直接喂「交易日存在但 0 行」的样本，防回归。
     """
-    label = "DCE 会员持仓排名逐日品种覆盖完整（≥ 中位数 90%）"
+    if not rows:
+        return ["近30天无交易日历样本（fail-closed，拒绝空集假 PASS）"], 0, 0.0
+    bad: list[str] = []
+    for d, v, med in rows:
+        v, med = int(v or 0), float(med or 0)
+        if med <= 0:
+            bad.append(f"{d} 基准中位数为 0（历史无正常基准）")
+        elif v < med * 0.9:
+            bad.append(f"{d} 仅 {v} 品种（中位数 {med:.0f} 的 {v / med:.0%}）")
+    mins = min(int(v or 0) for _, v, _ in rows)
+    med = float(rows[0][2] or 0)
+    return bad, mins, med
+
+
+def _c_mpr_dce_coverage(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261110-11 / CL-20261226-22：近 30 天**每个** DCE 交易日（含 0 行缺席日）覆盖不得塌陷。
+
+    修复前失明根因：直接从 ``member_position_rank`` ``GROUP BY trade_date``，当某日 DCE
+    完全断流（0 行，如 2026-12-25）时结果集里根本没有该日期分组，守卫报「20 个交易日
+    最低 16 品种」假 PASS。
+    现改为以 ``public.futures_rule`` 交易日历 ``LEFT JOIN`` 实际品种数（缺席日补 0），
+    中位数只在非零日上求（避免多日 0 行拉低基准自我放水），排除 ``CURRENT_DATE``。
+    """
+    label = "DCE 会员持仓排名逐日品种覆盖完整（≥ 中位数 90%，日历锚定含 0 行日）"
     try:
         rows = c.rows("""
-            WITH d AS (
+            WITH cal AS (
+              SELECT DISTINCT trade_date FROM public.futures_rule
+              WHERE trade_date >= CURRENT_DATE - interval '40 days'
+                AND trade_date < CURRENT_DATE
+            ), d AS (
               SELECT trade_date,
                      count(DISTINCT upper(regexp_replace(symbol,'[0-9]+$',''))) v
               FROM public.member_position_rank
               WHERE exchange = 'DCE'
-                AND trade_date >= now() - interval '30 days'
+                AND trade_date >= CURRENT_DATE - interval '40 days'
                 AND trade_date < CURRENT_DATE
               GROUP BY 1
+            ), j AS (
+              SELECT cal.trade_date, coalesce(d.v, 0) AS v
+              FROM cal LEFT JOIN d ON d.trade_date = cal.trade_date
             ), m AS (
-              SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v) med FROM d
+              SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY v) med
+              FROM j WHERE v > 0
             )
-            SELECT d.trade_date, d.v, m.med FROM d CROSS JOIN m ORDER BY 1
+            SELECT j.trade_date, j.v, m.med FROM j CROSS JOIN m ORDER BY 1
         """)
     except Exception as e:  # noqa: BLE001
         return False, label, f"查询失败 {type(e).__name__}", str(e)[:200]
-    bad, obs = [], []
-    for d, v, med in rows:
-        med = float(med or 0)
-        if med and v < med * 0.9:
-            bad.append(f"{d} 仅 {v} 品种（中位数 {med:.0f} 的 {v / med:.0%}）")
-    mins = min((int(v) for _, v, _ in rows), default=0)
-    obs.append(f"近30天 {len(rows)} 个交易日，最低 {mins} 品种")
-    return (not bad), label, " ".join(obs), (
-        "" if not bad else "；".join(bad[:6]) + " → 见 CL-20261110-05/11")
+    bad, mins, med = _eval_mpr_dce_rows(rows)
+    obs = f"近30天 {len(rows)} 个日历交易日，最低 {mins} 品种（正常日中位 {med:.0f}）"
+    return (not bad), label, obs, (
+        "" if not bad else "；".join(bad[:6]) + " → 见 CL-20261110-05/11 与 CL-20261226-22")
+
+
+def _eval_factor_mpr_rows(rows: list) -> tuple[list[str], list[str]]:
+    """纯判据：rows=[(d, n_summary, fac_n, min_n, s_med)]。分子与独立基线双锚定。"""
+    if not rows:
+        return ["近 7 个已完成交易日无样本（fail-closed）"], []
+    bad: list[str] = []
+    obs: list[str] = []
+    for d, n_summary, fac_n, min_n, s_med in rows:
+        n_summary, fac_n, min_n, s_med = int(n_summary or 0), int(fac_n or 0), int(min_n or 0), float(s_med or 0)
+        obs.append(f"{d}:{min_n}/{n_summary}({fac_n}f,基线{s_med:.0f})")
+        if n_summary <= 0:
+            bad.append(f"{d} summary 当日 0 品种/缺席")
+        elif s_med <= 0 or n_summary < s_med * 0.9:
+            bad.append(f"{d} summary {n_summary} 品种 < 自身近期中位数 {s_med:.0f} 的 90%")
+        if fac_n < 5 or (n_summary > 0 and min_n < n_summary * 0.9):
+            bad.append(f"{d} 会员因子未同步（{fac_n} 因子/最少 {min_n} 品种 vs summary {n_summary}）")
+    return bad, obs
 
 
 def _c_factor_mpr_coverage(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261110-08：上游补数后，会员类因子必须按 trade_date 同步重算。
+    """CL-20261110-08 / CL-20261226-22：上游补数后，会员类因子必须按 trade_date 同步重算。
 
-    事故形状：DCE 补数把 ``member_position_rank_summary`` 11-09 从 41 → 55 品种，
-    但当日 18:00 的 B 组作业已经跑完；因子层停在 41 品种，而因子巡检只看
-    整表 ``max(trade_date)``（=11-10，判为新鲜）→ 永远不会自动重算。
-    判据衡量「此刻」而非历史流水：近 7 个已完成交易日里，5 个会员类因子
-    当日 distinct symbol 数均须 ≥ 该日 summary 品种数的 90%，且 5 个因子
-    不得整体缺席。排除 ``CURRENT_DATE``（当日 18:00 作业尚未执行）。
-    只检查 summary 有数据的交易日，避免把休市日误判成违约。
+    修复前失明根因有二：① ``JOIN s`` 把 summary 缺席日直接过滤掉；② 分母 ``n_summary``
+    与分子因子同为当日值，二者一起缩水到 40 时比值 40/40 仍 PASS（12-25 实证）。
+    现改为 ``futures_rule`` 最近 7 个已完成交易日 ``LEFT JOIN``，summary 与因子分别
+    与该日比值比较，且 summary 自身还须 ≥ 近 30 天非零日中位数的 90%。
     """
-    label = "会员类因子逐日品种覆盖与 summary 一致（补数后须重算）"
+    label = "会员类因子逐日品种覆盖与 summary 及近期基线一致（补数后须重算）"
     try:
         rows = c.rows("""
             WITH d AS (
@@ -1181,8 +1219,11 @@ def _c_factor_mpr_coverage(c: Ctx) -> tuple[bool, str, str, str]:
             ), s AS (
               SELECT report_date AS trade_date, count(DISTINCT symbol) AS n
               FROM l1_mkt.member_position_rank_summary
-              WHERE report_date >= CURRENT_DATE - interval '14 days'
+              WHERE report_date >= CURRENT_DATE - interval '30 days'
               GROUP BY 1
+            ), smed AS (
+              SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n) AS med
+              FROM s WHERE n > 0
             ), f AS (
               SELECT trade_date, count(DISTINCT factor_id) AS fac_n, min(n) AS min_n
               FROM (
@@ -1194,21 +1235,79 @@ def _c_factor_mpr_coverage(c: Ctx) -> tuple[bool, str, str, str]:
                 GROUP BY 1,2
               ) x GROUP BY 1
             )
-            SELECT d.trade_date, s.n, coalesce(f.fac_n, 0), coalesce(f.min_n, 0)
-            FROM d JOIN s ON s.trade_date = d.trade_date
+            SELECT d.trade_date, coalesce(s.n, 0), coalesce(f.fac_n, 0),
+                   coalesce(f.min_n, 0), coalesce(smed.med, 0)
+            FROM d CROSS JOIN smed
+            LEFT JOIN s ON s.trade_date = d.trade_date
             LEFT JOIN f ON f.trade_date = d.trade_date
             ORDER BY 1 DESC
         """)
     except Exception as e:  # noqa: BLE001
         return False, label, f"查询失败 {type(e).__name__}", str(e)[:200]
-    bad, obs = [], []
-    for d, n_summary, fac_n, min_n in rows:
-        n_summary, fac_n, min_n = int(n_summary), int(fac_n), int(min_n)
-        obs.append(f"{d}:{min_n}/{n_summary}({fac_n}因子)")
-        if fac_n < 5 or min_n < n_summary * 0.9:
-            bad.append(f"{d} summary {n_summary} 品种 / 因子仅 {fac_n} 个、最少 {min_n} 品种")
+    bad, obs = _eval_factor_mpr_rows(rows)
     return (not bad), label, f"近 {len(rows)} 个交易日 " + " ".join(obs[:4]), (
-        "" if not bad else "；".join(bad[:5]) + " → 见 CL-20261110-08，按 trade_date 重算 B 组")
+        "" if not bad else "；".join(bad[:5]) + " → 见 CL-20261110-08 与 CL-20261226-22，按 trade_date 重算 B 组")
+
+
+def _eval_wr_rows(rows: list) -> tuple[list[str], list[str]]:
+    """纯判据：仓单 rows=[(d, exchange, v, med)]。逐交易所对比自身中位数 50%。"""
+    if not rows:
+        return ["仓单近 7 个交易日无交易日历样本（fail-closed）"], []
+    bad: list[str] = []
+    latest_obs: dict[str, str] = {}
+    seen_latest: set[str] = set()
+    for d, ex, v, med in rows:
+        v, med = int(v or 0), float(med or 0)
+        if med <= 0:
+            bad.append(f"{d} {ex} 无历史覆盖中位数基准")
+        elif v < med * 0.5:
+            bad.append(f"{d} {ex} 仅 {v} 品种（自身中位数 {med:.1f} 的 {v / med:.0%}）")
+        if ex not in seen_latest:  # rows 已按 trade_date DESC 排序
+            seen_latest.add(ex)
+            latest_obs[ex] = f"{ex}={v}/{med:.0f}"
+    return bad, [latest_obs[k] for k in sorted(latest_obs)]
+
+
+def _c_warehouse_receipt_coverage(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-22：四所仓单逐日覆盖不得整所断流（日历锚定，含 0 行交易日）。
+
+    背景：2026-12-25 因宿主机 Chromium 被删，``collect_warehouse_receipt.py`` 对
+    DCE（16→0）与 GFEX（5→0）整所跳过，``warehouse_receipt_z`` 从 61 掉到 40 品种，
+    而仓单此前没有任何覆盖守卫，且采集脚本返回 0 被调度记为 success。
+    阈值取各所自身近 35 天非零日中位数的 50%（历史 DCE 在 13~19 间正常波动，最小
+    74% 不误报；0 行/1 品种必被抓）。只查最近 7 个已完成交易日，排除 CURRENT_DATE。
+    """
+    label = "仓单逐日四所覆盖未塌陷（≥ 各所自身中位数 50%，日历锚定含 0 行日）"
+    try:
+        rows = c.rows("""
+            WITH d AS (
+              SELECT DISTINCT trade_date FROM public.futures_rule
+              WHERE trade_date < CURRENT_DATE
+                AND trade_date >= CURRENT_DATE - interval '14 days'
+              ORDER BY trade_date DESC LIMIT 7
+            ), exs AS (
+              SELECT unnest(ARRAY['DCE','GFEX','CZCE','SHFE']) AS exchange
+            ), w AS (
+              SELECT report_date, exchange, count(DISTINCT symbol) AS n
+              FROM l0_raw.warehouse_receipt
+              WHERE report_date >= CURRENT_DATE - interval '35 days'
+                AND report_date < CURRENT_DATE
+              GROUP BY 1, 2
+            ), med AS (
+              SELECT exchange, percentile_cont(0.5) WITHIN GROUP (ORDER BY n) AS m
+              FROM w WHERE n > 0 GROUP BY 1
+            )
+            SELECT d.trade_date, exs.exchange, coalesce(w.n, 0) AS v, coalesce(med.m, 0) AS med
+            FROM d CROSS JOIN exs
+            LEFT JOIN w ON w.report_date = d.trade_date AND w.exchange = exs.exchange
+            LEFT JOIN med ON med.exchange = exs.exchange
+            ORDER BY d.trade_date DESC, exs.exchange
+        """)
+    except Exception as e:  # noqa: BLE001
+        return False, label, f"查询失败 {type(e).__name__}", str(e)[:200]
+    bad, latest_obs = _eval_wr_rows(rows)
+    return (not bad), label, "最新交易日 " + " ".join(latest_obs) + f"（共检 {len(rows)} 个所-日格）", (
+        "" if not bad else "；".join(bad[:6]) + " → 见 CL-20261226-22，查 warehouse_receipt 18:40 采集")
 
 
 def _c_factor_retired_consist(c: Ctx) -> tuple[bool, str, str, str]:

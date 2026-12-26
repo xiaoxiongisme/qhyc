@@ -177,6 +177,7 @@ from scripts.ops.guards.ops import (  # noqa: F401
     _c_dce_sina_wired,
     _c_mpr_dce_coverage,
     _c_factor_mpr_coverage,
+    _c_warehouse_receipt_coverage,
     _c_factor_retired_consist,
     _c_vwap_caliber_wired,
     _c_git_sync_env_guard,
@@ -948,6 +949,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # 逐日比对 summary 与 5 个会员类因子的品种数，把「补数后忘记重算」变成可判定的当前状态。
     ("OPS-FACTOR-MPR-COVERAGE", "会员类因子逐日品种覆盖与 summary 一致",
      "block", _c_factor_mpr_coverage),
+    # CL-20261226-22：仓单 DCE/GFEX 12-25 整所 0 行导致 warehouse_receipt_z 61→40 品种，
+    # 而仓单此前无覆盖守卫且采集脚本浏览器缺失时返回 0 记 success。日历锚定防 0 行日缺席。
+    ("OPS-WAREHOUSE-RECEIPT-COVERAGE", "仓单逐日四所覆盖未塌陷（日历锚定）",
+     "block", _c_warehouse_receipt_coverage),
     # CL-20261110-16：f_amt_conc 因 X888 主力连续 amount 全 NULL 而结构性不可算，
     # 正式退役。锁「代码真接线 + registry 标记 + 历史不删」，防只改注释或删数据蒙混。
     ("OPS-FACTOR-RETIRED-CONSIST", "退役因子在巡检中真接线且历史数据保留",

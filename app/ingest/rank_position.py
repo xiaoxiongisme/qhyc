@@ -8,7 +8,7 @@
 | CZCE | `ak.get_rank_table_czce(date)` 官方全量（122 键，**只取合约级**） | `akshare:get_rank_table_czce` |
 | SHFE | `ak.get_shfe_rank_table(date)` 官方全量（约 74 合约，**绝不能传 `vars_list`**） | `akshare:get_shfe_rank_table` |
 | GFEX | `ak.futures_gfex_position_rank(date, vars_list)` 官方 | `akshare:futures_gfex_position_rank` |
-| DCE  | **主源** `app.ingest.dce_scrapling`（真浏览器绕瑞数）＋**缺口自动补齐** `app.ingest.dce_sina`（新浪按单合约） | `scrapling:dce_memberDealPosi` / `sina:futures_hold_pos_sina` |
+| DCE  | **主源** `app.ingest.dce_scrapling`（真浏览器绕瑞数）→ **备用源 1** `app.ingest.dce_eastmoney`（东财逐值对拍口径）→ **备用源 2** `app.ingest.dce_sina`（新浪按单合约） | `scrapling:dce_memberDealPosi` / `eastmoney:RPT_FUTU_DAILYPOSITION` / `sina:futures_hold_pos_sina` |
 | INE  | **无免费源**，不纳入（如实标注，不做空跑） | — |
 | CFFEX| 金融期货，决策 3 不纳入、不补 | — |
 
@@ -139,15 +139,13 @@ def _run_dce_scrapling(date: _dt.date) -> object:
 
 
 def _run_dce(date: _dt.date) -> dict:
-    """DCE 双通道：官网 Scrapling **主源** + 新浪单合约**缺口自动补齐**（CL-20261110-11）。
+    """DCE 三层链路：官网 Scrapling 主源 → 东财备用源 → 新浪单合约兜底。
 
-    官网全站瑞数 412，Scrapling 真浏览器通道在生产容器常不可用；即便可用也可能
-    像 2026-11-09 那样只采到 V/Y 共 12 合约（2 品种），或像 11-06 那样个别远月
-    合约写入残缺值。因此采集后一律以**主表聚合**核对品种覆盖：
-    低于近 30 交易日中位数 → 调 ``dce_sina.backfill_missing`` 只补库内缺失合约。
-
-    官网完全不可用时覆盖为 0，同样触发补齐（即新浪同时充当兜底主通道）。
-    单所失败不抛异常打断其他交易所（§18.13 红线）。
+    2026-11-10 拍板①（CL-20261110-11）：官网受瑞数影响时允许按单合约补齐；
+    2026-12-26 用户拍板选项 1（CL-20261226-22）：允许东财 ``RPT_FUTU_DAILYPOSITION``
+    作为正式自动备用源写主表（三道硬门 + 只补缺失合约 + ``version='v1.0'``），
+    源顺序为 官网 Scrapling → 东财 → 新浪。任何一级补齐后实时复查主表品种覆盖，
+    达到 expected 即不再调用下一级外部源。单所失败不抛异常打断其他所（§18.13 红线）。
     """
     try:
         from app.ingest import dce_sina
@@ -156,20 +154,48 @@ def _run_dce(date: _dt.date) -> dict:
                 "official": _run_dce_scrapling(date)}
 
     official = _run_dce_scrapling(date)
-    before = dce_sina.day_coverage(date)
+    cov = dce_sina.day_coverage(date)
     expected = dce_sina.expected_varieties()
     out: dict[str, object] = {
         "official": official,
-        "varieties_before": before["varieties"],
+        "varieties_before": cov["varieties"],
         "expected_varieties": expected,
     }
-    if not expected or before["varieties"] >= expected:
+    if not expected or cov["varieties"] >= expected:
+        out["em_backfill"] = "skipped(官网覆盖完整)"
         out["sina_backfill"] = "skipped(官网覆盖完整)"
+        out["varieties_after"] = cov["varieties"]
         return out
+
+    # 备用源 1：东方财富（只补缺失合约，三道硬门）
+    try:
+        from app.ingest import dce_eastmoney
+        em_st = dce_eastmoney.backfill_missing_em(date, apply=True)
+        out["em_backfill"] = {
+            "ok": em_st.get("ok"), "written": em_st.get("written"),
+            "reason": em_st.get("reason"), "gates": em_st.get("gates"),
+        }
+    except Exception as e:  # noqa: BLE001
+        out["em_backfill"] = f"失败: {type(e).__name__}: {e}"
+        logger.exception("[rank_position] DCE 东财备用源补齐失败")
+
+    cov = dce_sina.day_coverage(date)
+    out["varieties_after"] = cov["varieties"]
+    if not expected or cov["varieties"] >= expected:
+        out["sina_backfill"] = "skipped(东财备用源已补齐)"
+        return out
+
+    # 备用源 2：新浪单合约（只补缺失合约；安全读取 after，保留真实拒写原因）
     try:
         st = dce_sina.backfill_missing(date, verify_existing=True, apply=True)
         out["sina_backfill"] = st
-        out["varieties_after"] = st["after"]["varieties"]
+        after = st.get("after") if isinstance(st, dict) else None
+        if isinstance(after, dict) and "varieties" in after:
+            out["varieties_after"] = after["varieties"]
+        else:
+            out["varieties_after"] = dce_sina.day_coverage(date)["varieties"]
+        if isinstance(st, dict) and st.get("reason"):
+            out["sina_reason"] = st["reason"]
     except Exception as e:  # noqa: BLE001
         out["sina_backfill"] = f"失败: {type(e).__name__}: {e}"
         logger.exception("[rank_position] DCE 新浪单合约补齐失败")

@@ -516,6 +516,10 @@ def fetch_browser(exchange: str, dates: list[_date]) -> dict[str, list[dict]]:
 
 
 # --------------------------------------------------------------- 驱动
+#: CL-20261226-22：浏览器不可用跳过 DCE/GFEX 的显式记录，供 main() fail-loud 非零退出。
+_BROWSER_SKIPPED: list[str] = []
+
+
 def collect_one(d: _date, exchange: str) -> int:
     if exchange == "SHFE":
         return upsert(fetch_shfe(d))
@@ -524,7 +528,8 @@ def collect_one(d: _date, exchange: str) -> int:
     if exchange in ("DCE", "GFEX"):
         if not browser_available():
             log(f"[warehouse_receipt] {exchange} 需无头浏览器，当前环境不可用，跳过"
-                f"（由宿主机采集器负责）")
+                f"（记入 _BROWSER_SKIPPED，main 将以非零退出码 fail-loud）")
+            _BROWSER_SKIPPED.append(exchange)
             return 0
         return fetch_browser(exchange, [d])
     log(f"[warehouse_receipt] {exchange} 未知交易所，跳过")
@@ -542,7 +547,8 @@ def collect_range(start: _date, end: _date, exchanges: list[str]) -> int:
                 total += collect_one(d, ex)
         else:
             if not browser_available():
-                log(f"[{ex}] 无头浏览器不可用，跳过（由宿主机采集器负责）")
+                log(f"[{ex}] 无头浏览器不可用，跳过（记入 _BROWSER_SKIPPED 待 fail-loud）")
+                _BROWSER_SKIPPED.append(ex)
                 continue
             done = existing_dates(ex, start, end)
             todo = [d for d in days if d not in done]
@@ -560,6 +566,7 @@ def main() -> int:
     ap.add_argument("--exchange", default="all",
                     help="SHFE/CZCE/DCE/GFEX/all（默认 all=四所依次）")
     args = ap.parse_args()
+    _BROWSER_SKIPPED.clear()
     exs = ["SHFE", "CZCE", "DCE", "GFEX"] if args.exchange == "all" else [args.exchange.upper()]
 
     if args.date:
@@ -571,6 +578,13 @@ def main() -> int:
         e = _date.fromisoformat(args.end) if args.end else s
         tot = collect_range(s, e, exs)
         log(f"[warehouse_receipt] 区间合计入库 {tot} 行")
+
+    # CL-20261226-22：浏览器坏导致 DCE/GFEX 静默跳过绝不能再记 success（12-25 实证）。
+    # 显式设置 WR_BROWSER=0 的人工强制关闭视为操作者明确知情选择，不报错。
+    if _BROWSER_SKIPPED and os.environ.get("WR_BROWSER", "").lower() != "0":
+        log(f"[FAIL-LOUD] 以下交易所因无头浏览器不可用未采集：{sorted(set(_BROWSER_SKIPPED))}"
+            "，拒绝返回成功退出码（exit=2）")
+        return 2
     return 0
 
 
