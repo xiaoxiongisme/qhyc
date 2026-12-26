@@ -56,6 +56,27 @@ _REPO_ROOT = (Path(__file__).resolve().parents[2] if "__file__" in globals()
              and "<stdin>" not in str(__file__) else Path.cwd())
 sys.path.insert(0, str(_REPO_ROOT))
 
+
+def _extract_smoke_json_arg(argv: list[str]) -> str:
+    """从 argv 提取 --db-smoke-json 值（支持 ``--db-smoke-json X`` 与 ``--db-smoke-json=X``）。"""
+    for i, a in enumerate(argv):
+        if a == "--db-smoke-json" and i + 1 < len(argv):
+            return argv[i + 1]
+        if a.startswith("--db-smoke-json="):
+            return a.split("=", 1)[1]
+    return ""
+
+
+# G-3 宿主短路入口：--db-smoke 在宿主编排临时 Docker 容器，宿主 Python 没有 sqlalchemy，
+# 必须在下面导入 sqlalchemy / 守卫模块之前短路执行（纯 stdlib 实现）。
+if __name__ == "__main__" and "--db-smoke" in sys.argv[1:]:
+    from scripts.ops.guard_db_smoke import run_host_smoke
+
+    _res = run_host_smoke(repo_root=str(_REPO_ROOT),
+                          json_out=_extract_smoke_json_arg(sys.argv[1:]) or None)
+    print(f"G-3 --db-smoke ok={_res['ok']} summary={json.dumps(_res['summary'], ensure_ascii=False)[:600]}")
+    raise SystemExit(0 if _res["ok"] else 1)
+
 from sqlalchemy import text  # noqa: E402
 
 

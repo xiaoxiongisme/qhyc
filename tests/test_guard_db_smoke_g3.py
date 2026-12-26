@@ -121,3 +121,9 @@ def test_guard_invariants_db_smoke_cli_delegation(monkeypatch, ok, expected_rc):
     monkeypatch.setattr(gds, "run_host_smoke", lambda **kw: {"ok": ok, "summary": {"stub": True}})
     monkeypatch.setattr(sys, "argv", ["guard_invariants.py", "--db-smoke"])
     assert gi.main() == expected_rc
+
+def test_extract_smoke_json_arg_variants():
+    from scripts.ops.guard_invariants import _extract_smoke_json_arg
+    assert _extract_smoke_json_arg(["--db-smoke", "--db-smoke-json", "/tmp/a.json"]) == "/tmp/a.json"
+    assert _extract_smoke_json_arg(["--db-smoke", "--db-smoke-json=/tmp/b.json"]) == "/tmp/b.json"
+    assert _extract_smoke_json_arg(["--db-smoke"]) == ""
