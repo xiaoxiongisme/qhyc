@@ -1167,7 +1167,17 @@ def main() -> int:
     ap.add_argument("--alert", action="store_true", help="block 级 FAIL 时推送")
     ap.add_argument("--only", default="", help="只跑 key 前缀匹配")
     ap.add_argument("--no-waiver", action="store_true", help="验收模式：忽略台账豁免")
+    ap.add_argument("--db-smoke", action="store_true",
+                    help="G-3：在临时 TimescaleDB 容器跑 Top60 三态证伪 + 全 block INVARIANT SQL 冒烟（需宿主 docker）")
+    ap.add_argument("--db-smoke-json", default="", help="与 --db-smoke 联用：结果 JSON 落盘路径")
     args = ap.parse_args()
+
+    if args.db_smoke:
+        from scripts.ops.guard_db_smoke import run_host_smoke
+        res = run_host_smoke(repo_root=str(Path(__file__).resolve().parents[2]),
+                             json_out=args.db_smoke_json or None)
+        print(f"G-3 --db-smoke ok={res['ok']} summary={json.dumps(res['summary'], ensure_ascii=False)[:600]}")
+        return 0 if res["ok"] else 1
 
     run_id = f"{datetime.now():%Y%m%dT%H%M%S}-{uuid.uuid4().hex[:6]}"
     results: list[Result] = []
