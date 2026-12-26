@@ -447,7 +447,7 @@ def _c_v5x_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
     observed: list[str] = []
     root = Path(__file__).resolve().parents[2]
 
-    for rel, need in (("app/strategies/v5x/snapshot.py",),):
+    for rel, need in (("app/strategies/v5x/snapshot.py", "_replay_orders"),):
         try:
             tree = ast.parse((root / rel).read_text(encoding="utf-8"))
             names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
