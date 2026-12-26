@@ -383,6 +383,13 @@ def _api_preflight() -> list[str]:
     return bad
 
 
+def _sha_prefix_match(a: str, b: str) -> bool:
+    """兼容 git --short 因前缀碰撞在 7/8 位间伸缩：两边非空且互为前缀即同一对象前缀。"""
+    a = (a or "").strip()
+    b = (b or "").strip()
+    return bool(a and b) and (a.startswith(b) or b.startswith(a))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-m", "--message",
@@ -435,6 +442,7 @@ def main() -> int:
         print("⚠ 本地有未提交的已跟踪改动，先提交（或用 -m 自动提交）：")
         print(dirty)
         return 1
+    head_full = _run(["git", "-C", str(REPO), "rev-parse", "HEAD"]).strip()
     head = _run(["git", "-C", str(REPO), "rev-parse", "--short", "HEAD"]).strip()
     print(f"本地 HEAD = {head}")
 
@@ -590,9 +598,10 @@ def main() -> int:
                 print("  先把它取回本地提交（或确认可丢后手动 rm），再重跑本脚本。")
                 return 1
         _ssh(f"cd {PROD_REPO} && git pull --ff-only --quiet")
-    prod_head = _ssh(f"cd {PROD_REPO} && git rev-parse --short HEAD").strip()
+    prod_head_full = _ssh(f"cd {PROD_REPO} && git rev-parse HEAD").strip()
+    prod_head = prod_head_full[:len(head)]
     print(f"生产 HEAD = {prod_head}")
-    if prod_head != head:
+    if prod_head_full != head_full:
         print(f"✗ 两端 sha 不一致（本地 {head} / 生产 {prod_head}）")
         return 1
 
@@ -604,7 +613,7 @@ def main() -> int:
     # 上一次发布若在第 6 步中途失败（例如脚本自身抛异常），代码已经 pull 了但
     # 部署标记没写、api 没重启。重跑本脚本时 changed 为空，若无这个条件就会
     # 误判「无需重启」，把半成品留到第二天。标记缺失 = 部署未收口，必须补完。
-    mark_pending = not mark_before.startswith(prod_head_before)
+    mark_pending = not _sha_prefix_match(mark_before, prod_head_before)
     if mark_pending:
         print(f"上次部署未收口（标记 {mark_before!r} 未对齐 pull 前 HEAD "
               f"{prod_head_before}）→ 本轮补完重启")

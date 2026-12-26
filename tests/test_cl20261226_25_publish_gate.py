@@ -124,3 +124,12 @@ def test_staging_gate_rejects_bad_sha_and_traversal_cleanup(monkeypatch):
     with pytest.raises(ValueError):
         pub._cleanup_staging_worktree(
             pub.STAGE_HOST_ROOT + "/pre_../../other")
+
+
+def test_sha_prefix_match_handles_7_vs_8_char_collision():
+    # 复现 2026-12-26 ad49406 本地 7 位、生产 --short 扩到 8 位 ad494065 的真实碰撞
+    full = "ad494065844353ec4246f0539cbb04756485621b"
+    assert pub._sha_prefix_match(full[:7], full[:8]) is True
+    assert pub._sha_prefix_match(full, full[:7]) is True
+    assert pub._sha_prefix_match("", full[:7]) is False
+    assert pub._sha_prefix_match(full[:7], "40c7bfe") is False
