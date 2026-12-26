@@ -70,14 +70,23 @@ def test_scheduler_has_no_fusion_add_job_and_factor_b_at_1915():
 def test_schedule_parity_pins_retirement():
     rows = {
         "FROM ops.scheduled_task WHERE task_id = ANY": [
-            ("v5x_scan", "5,35 * * * *", "manual", "5,35 * * * *"),
-            ("v5x_snapshot", "manual", "manual", "15 15 * * *"),
+            ("v5x_scan", "5,35 * * * *", "apscheduler", "5,35 * * * *"),
+            ("v5x_snapshot", "20 15 * * 0-4", "apscheduler", "CronTrigger(day_of_week=mon-fri, hour=15, minute=20)"),
         ],
         "WHERE task_id = 'fusion_scan'": [(False,)],
     }
     ok, _l, obs, det = _c_schedule_parity(_FakeCtx(rows_map=rows))
     assert ok, det
     assert "fusion_add_job=0" in obs and "fusion_scan.enabled=False" in obs
+
+    # S3 负向：字典 schedule 与代码节奏不一致（如中午 12:00）必须红
+    bad_sched = dict(rows)
+    bad_sched["FROM ops.scheduled_task WHERE task_id = ANY"] = [
+        ("v5x_scan", "5,35 * * * *", "apscheduler", "5,35 * * * *"),
+        ("v5x_snapshot", "0 12 * * 0-4", "apscheduler", "CronTrigger(day_of_week=mon-fri, hour=15, minute=20)"),
+    ]
+    ok_bad, _, _, det_bad = _c_schedule_parity(_FakeCtx(rows_map=bad_sched))
+    assert ok_bad is False and "v5x_snapshot" in det_bad
 
     bad_rows = dict(rows)
     bad_rows["WHERE task_id = 'fusion_scan'"] = [(True,)]
