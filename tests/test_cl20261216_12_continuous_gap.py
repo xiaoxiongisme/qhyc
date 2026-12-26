@@ -16,7 +16,8 @@ def test_guard_registered_and_gate_aligned_with_job():
     guard = guard_source()
     assert '"MINUTE-CONTINUOUS-CONTINUITY"' in guard
     fn = guard.split("def _c_minute_continuous_continuity", 1)[1].split("\ndef ", 1)[0]
-    sched = _src("app/scheduler.py")
+    from app.jobs.source_tree import read_scheduler_sources
+    sched = read_scheduler_sources(_REPO)
     job = sched.split("_CONTINUOUS_GAP_SQL = text", 1)[1].split('"""', 2)[1]
     # 守卫与自愈作业必须对拍同式：contract 有而 continuous 无、1 天窗口
     for tok in ("bool_or(layer = 'contract')", "bool_or(layer = 'continuous')",
@@ -28,9 +29,10 @@ def test_guard_registered_and_gate_aligned_with_job():
 
 
 def test_self_heal_job_registered_and_migration_present():
-    sched = _src("app/scheduler.py")
+    from app.jobs.source_tree import has_registered_job, read_scheduler_sources
+    sched = read_scheduler_sources(_REPO)
     assert "def _continuous_gap_backfill_job" in sched
-    assert 'id="continuous_gap_backfill"' in sched
+    assert has_registered_job(_REPO, "continuous_gap_backfill")
     assert "minute=\"3,8,13,18,23,28,33,38,43,48,53,58\"" in sched
     assert "minute_pipeline_lock()" in sched
     jobs = _src("app/scheduler_jobs.py")

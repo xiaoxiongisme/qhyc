@@ -31,7 +31,8 @@ def test_startup_entrypoints_are_wired():
 
     root = Path(__file__).resolve().parents[1]
     main = (root / "app" / "main.py").read_text(encoding="utf-8")
-    scheduler = (root / "app" / "scheduler.py").read_text(encoding="utf-8")
+    from app.jobs.source_tree import read_scheduler_sources
+    scheduler = read_scheduler_sources(root)
     assert "recover_on_startup(role=settings.env.ROLE or \"api\")" in main
     assert "recover_on_startup(role=settings.env.ROLE or \"scheduler\")" in scheduler
     assert main.index("recover_on_startup(role=") < main.index("    yield")

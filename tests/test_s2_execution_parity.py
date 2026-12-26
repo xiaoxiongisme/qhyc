@@ -31,11 +31,8 @@ def _req(**kw):
 
 
 def _scheduler_fn(name: str) -> str:
-    src = (_REPO / "app" / "scheduler.py").read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    fn = next(n for n in ast.walk(tree)
-              if isinstance(n, ast.FunctionDef) and n.name == name)
-    return ast.get_source_segment(src, fn) or ""
+    from app.jobs.source_tree import get_function_source
+    return get_function_source(_REPO, name)
 
 
 def test_s2_preset_declares_live_like_fill_assumptions():

@@ -104,7 +104,9 @@ def test_s2_scan_wired_guard_passes_with_db_rows():
 
 def test_s2_scan_wired_guard_catches_polluted_white_job():
     """白盘作业被改成 S2_SYMBOLS 时必须拦截（防污染白盘链路）。"""
-    sched_path = _REPO / "app" / "scheduler.py"
+    from app.jobs.source_tree import find_function_file
+    sched_path = find_function_file(_REPO, "_five_min_scan_job")
+    assert sched_path is not None
     # 容器内 /app/app 是只读 bind mount（宿主 /Docker/qhyc/app），源码变异测试
     # 无法写回。这是环境限制而不是守卫失效：在可写工作树里仍然真跑变异。
     # 不静默 pass —— 显式 skip 并说明原因，否则"变异没跑"会被误读成"守卫生效"。

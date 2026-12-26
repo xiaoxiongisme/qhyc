@@ -200,9 +200,7 @@ def test_exit_poll_cron_is_every_5_minutes():
     # 代码侧真实注册：five_min_exit_scan 必须用 */5，且不再有 30 分钟写法
     from pathlib import Path
 
-    src = Path(__file__).resolve().parents[1].joinpath("app/scheduler.py").read_text(
-        encoding="utf-8")
-    anchor = src.find('id="five_min_exit_scan"')
-    block = src[src.rfind("sched.add_job(", 0, anchor):anchor]
+    from app.jobs.source_tree import get_job_decl_source
+    block = get_job_decl_source(Path(__file__).resolve().parents[1], "five_min_exit_scan")
     assert 'CronTrigger(minute="*/5"' in block
     assert 'minute="5,35"' not in block

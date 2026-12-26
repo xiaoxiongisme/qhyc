@@ -29,8 +29,8 @@ def test_roll_segment_pending_guard_registered_and_same_gate_as_scheduler():
     src = _src()
     assert '"ROLL-SEG-PENDING"' in src
     fn = _fn("_c_roll_segment_pending")
-    sched = (_REPO / "app" / "scheduler.py").read_text(encoding="utf-8")
-    sched_fn = sched.split("def _roll_segment_pending_candidates", 1)[1].split("\ndef ", 1)[0]
+    from app.jobs.source_tree import get_function_source
+    sched_fn = get_function_source(_REPO, "_roll_segment_pending_candidates")
     # 守卫与调度器预检必须同式（双门阈值 + 90 天物化窗），防口径漂移
     for tok in (
         "recent AS MATERIALIZED",
@@ -45,4 +45,4 @@ def test_roll_segment_pending_guard_registered_and_same_gate_as_scheduler():
     assert "ops.scheduled_task" in fn
     assert "roll_segment_build" in fn
     assert "interval '2 hours'" in fn
-    assert 'id="roll_segment_build"' in fn
+    assert 'has_registered_job(_r, "roll_segment_build")' in fn

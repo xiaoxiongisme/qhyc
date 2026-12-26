@@ -588,8 +588,8 @@ def _c_gap_backfill_ts_window(c: Ctx) -> tuple[bool, str, str, str]:
         from pathlib import Path
 
         root = Path(__file__).resolve().parents[2]
-        sched = (root / "app" / "scheduler.py").read_text(
-            encoding="utf-8", errors="ignore")
+        from app.jobs.source_tree import read_scheduler_sources
+        sched = read_scheduler_sources(root)
         tree = ast.parse(sched)
 
         # ① _GAP_TS_WINDOW_CLAUSE 必须存在且含 Asia/Shanghai 时段判据
@@ -1154,7 +1154,11 @@ def _c_daily_derived_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         if not p.is_file():
             bad.append(f"缺 {rel}")
             continue
-        src = p.read_text(encoding="utf-8", errors="ignore")
+        if rel == "app/scheduler.py":
+            from app.jobs.source_tree import read_scheduler_sources
+            src = read_scheduler_sources(root)
+        else:
+            src = p.read_text(encoding="utf-8", errors="ignore")
         miss = [n for n in needles if n not in src]
         if miss:
             bad.append(f"{rel} 缺关键接线 {miss}")
@@ -1366,10 +1370,8 @@ def _c_l0_eod_reconcile(c: Ctx) -> tuple[bool, str, str, str]:
         else:
             obs.append("作业字典已登记启用")
         root = Path(__file__).resolve().parents[2]
-        sched = (root / "app" / "scheduler.py").read_text(
-            encoding="utf-8", errors="ignore"
-        )
-        if 'id="l0_eod_reconcile"' not in sched or "_l0_eod_reconcile_job" not in sched:
+        from app.jobs.source_tree import find_function_def, has_registered_job
+        if not has_registered_job(root, "l0_eod_reconcile") or find_function_def(root, "_l0_eod_reconcile_job") is None:
             bad.append("scheduler.py 不再注册日终作业（字典有、代码没了）")
         else:
             obs.append("调度器真实注册")

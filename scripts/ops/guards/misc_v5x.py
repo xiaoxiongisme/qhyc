@@ -123,8 +123,8 @@ def _c_v5x_push_failure_loud(c: Ctx) -> tuple[bool, str, str, str]:
         from pathlib import Path
 
         root = Path(__file__).resolve().parents[2]
-        p = root / "app" / "scheduler.py"
-        src = p.read_text(encoding="utf-8", errors="ignore")
+        from app.jobs.source_tree import read_scheduler_sources
+        src = read_scheduler_sources(root)
         tree = ast.parse(src)
 
         seg = ""
@@ -250,9 +250,8 @@ def _c_v5x_push_single_channel(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append(f"重放脚本检查失败 {type(exc).__name__}: {str(exc)[:100]}")
 
     try:
-        sc = (root / "app" / "scheduler.py").read_text(
-            encoding="utf-8", errors="ignore")
-        if 'id="push_spool_replay"' not in sc:
+        from app.jobs.source_tree import has_registered_job
+        if not has_registered_job(root, "push_spool_replay"):
             bad.append("调度器未注册 push_spool_replay 作业（脚本永不被调用）")
         else:
             observed.append("调度✓")
@@ -465,8 +464,8 @@ def _c_v5x_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
     # CL-20261226-23：由纯字符串匹配升级为 AST 实参检查，避免换行/单双引号格式漂移误伤，
     # 也防止注释或字符串字面量里写了 id="v5x_snapshot" 就假绿。
     try:
-        sched_src = (root / "app/scheduler.py").read_text(encoding="utf-8")
-        registered = _has_add_job_id(sched_src, "v5x_snapshot")
+        from app.jobs.source_tree import has_registered_job
+        registered = has_registered_job(root, "v5x_snapshot")
         observed.append(f"registered={registered}")
         if not registered:
             bad.append("scheduler.py 未注册 v5x_snapshot 作业")
@@ -870,11 +869,9 @@ def _c_v5x_signal_backfill_wired(c: Ctx) -> tuple[bool, str, str, str]:
     # ② scheduler.py AST：真实注册 _v5x_backfill_job 作业（防「字典有行、代码没接线」）
     try:
         import ast
-        sch_src = (root / "app" / "scheduler.py").read_text(encoding="utf-8")
-        tree = ast.parse(sch_src)
-        has_def = any(isinstance(n, ast.FunctionDef) and n.name == "_v5x_backfill_job"
-                      for n in ast.walk(tree))
-        has_reg = "id=\"v5x_backfill\"" in sch_src or "id='v5x_backfill'" in sch_src
+        from app.jobs.source_tree import find_function_def, has_registered_job
+        has_def = find_function_def(root, "_v5x_backfill_job") is not None
+        has_reg = has_registered_job(root, "v5x_backfill")
         obs.append(f"job_def={has_def}/reg={has_reg}")
         if not has_def or not has_reg:
             bad.append("scheduler.py 未真实定义/注册 _v5x_backfill_job")
@@ -1241,22 +1238,12 @@ def _c_v5x_close_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
 
     # D. scheduler 注册：OrTrigger + 同源常量引用
     try:
-        tree = ast.parse((root / "app/scheduler.py").read_text(encoding="utf-8"))
-        node = None
-        for n in ast.walk(tree):
-            if not isinstance(n, ast.Call):
-                continue
-            name = getattr(n.func, "attr", None) or getattr(n.func, "id", None)
-            if name != "add_job":
-                continue
-            idv = dict((kw.arg, kw.value) for kw in n.keywords if kw.arg).get("id")
-            if isinstance(idv, ast.Constant) and idv.value == "v5x_close_scan":
-                node = n
-                break
+        from app.jobs.source_tree import find_job_declaration, trigger_of_decl
+        node = find_job_declaration(root, "v5x_close_scan")
         if node is None:
             bad.append("scheduler.py 未注册 v5x_close_scan 作业")
         else:
-            trig = dict((kw.arg, kw.value) for kw in node.keywords if kw.arg).get("trigger")
+            trig = trigger_of_decl(node)
             is_or = (isinstance(trig, ast.Call)
                      and (getattr(trig.func, "id", None) or
                           getattr(trig.func, "attr", None)) == "OrTrigger")
@@ -1512,10 +1499,10 @@ def _c_v5x_data_safety(c: Ctx) -> tuple[bool, str, str, str]:
 
     try:
         from pathlib import Path
-        path = Path(__file__).resolve().parents[2] / "app" / "scheduler.py"
-        tree = ast.parse(path.read_text(encoding="utf-8"))
-        fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef)
-                   and n.name == "_v5x_scan_job"), None)
+        from app.jobs.source_tree import find_function_def, find_function_file
+        _vr = Path(__file__).resolve().parents[2]
+        fn = find_function_def(_vr, "_v5x_scan_job")
+        fn_src_text = find_function_file(_vr, "_v5x_scan_job").read_text(encoding="utf-8")
         fail_closed = False
         default_closed = False
         if fn is not None:
@@ -1527,7 +1514,7 @@ def _c_v5x_data_safety(c: Ctx) -> tuple[bool, str, str, str]:
                 and not n.value.args
                 for n in ast.walk(fn))
             for handler in (n for n in ast.walk(fn) if isinstance(n, ast.ExceptHandler)):
-                text = ast.get_source_segment(path.read_text(encoding="utf-8"), handler) or ""
+                text = ast.get_source_segment(fn_src_text, handler) or ""
                 if "定稿判定失败" in text:
                     fail_closed = any(
                         isinstance(n, ast.Assign)
@@ -1707,9 +1694,9 @@ def _c_v5x_live_wired(c: Ctx) -> tuple[bool, str, str, str]:
     # ---------- 3) 调度作业存在 ----------
     try:
         from pathlib import Path
-        src = (Path(__file__).resolve().parents[2] / "app" / "scheduler.py").read_text(
-            encoding="utf-8")
-        has_job = "def _v5x_scan_job" in src and 'id="v5x_scan"' in src
+        from app.jobs.source_tree import find_function_def, has_registered_job
+        _r = Path(__file__).resolve().parents[2]
+        has_job = find_function_def(_r, "_v5x_scan_job") is not None and has_registered_job(_r, "v5x_scan")
         observed.append(f"sched_job={has_job}")
         if not has_job:
             bad.append("scheduler 缺少 v5x_scan 作业注册（扫描永不触发）")
@@ -1842,9 +1829,9 @@ def _c_strategy_primary_push_s2(c: Ctx) -> tuple[bool, str, str, str]:
         sched = _5m_src("app", "scheduler.py")
         brief = _5m_src("app", "strategies", "five_min", "brief.py")
         checks = {
-            "brief_job": 'id="five_min_s2_brief"' in sched and "def _five_min_s2_brief_job(" in sched,
-            "eod_job": 'id="five_min_s2_eod"' in sched and "def _five_min_s2_eod_job(" in sched,
-            "scan_job": 'id="five_min_s2_scan"' in sched and "def _five_min_s2_scan_job(" in sched,
+            "brief_job": __import__("app.jobs.source_tree", fromlist=["has_registered_job"]).has_registered_job(Path(__file__).resolve().parents[2], "five_min_s2_brief") and "def _five_min_s2_brief_job(" in sched,
+            "eod_job": __import__("app.jobs.source_tree", fromlist=["has_registered_job"]).has_registered_job(Path(__file__).resolve().parents[2], "five_min_s2_eod") and "def _five_min_s2_eod_job(" in sched,
+            "scan_job": __import__("app.jobs.source_tree", fromlist=["has_registered_job"]).has_registered_job(Path(__file__).resolve().parents[2], "five_min_s2_scan") and "def _five_min_s2_scan_job(" in sched,
             "master_switch": '_switch_on("five_min_s2_push_enabled"' in sched,
             "ledger_driven": "execution_order" in brief,
             "not_instruction": "不是指令" in brief,
@@ -2046,8 +2033,8 @@ def _c_5m_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
     brief = _5m_src("app", "strategies", "five_min", "brief.py")
 
     def _block(job_id: str) -> str:
-        anchor = sched.find(f'id="{job_id}"')
-        return sched[sched.rfind("sched.add_job(", 0, anchor):anchor] if anchor >= 0 else ""
+        from app.jobs.source_tree import get_job_decl_source
+        return get_job_decl_source(Path(__file__).resolve().parents[2], job_id)
 
     b_brief = _block("five_min_s2_brief")
     b_eod = _block("five_min_s2_eod")

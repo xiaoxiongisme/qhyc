@@ -33,12 +33,13 @@ def test_ab_summary_keeps_business_schema_with_shared_metrics():
 
 
 def test_scheduler_has_single_sim_submit_implementation():
-    src = (_ROOT / "app" / "scheduler.py").read_text(encoding="utf-8")
-    open_scan_src = src[:src.find("def _five_min_exit_job(")]
+    from app.jobs.source_tree import get_function_source, read_scheduler_sources
+    src = read_scheduler_sources(_ROOT)
+    open_scan_src = get_function_source(_ROOT, "_submit_five_min_sim_order")
     assert open_scan_src.count("submit_sim_order(req)") == 1
     assert "def _submit_five_min_sim_order(" in src
-    assert 'it, pool_id="5m-sim", signal_prefix="5M:", s2_caliber=False' in src
-    assert 'it, pool_id="5m-s2-sim", signal_prefix="5M-S2:", s2_caliber=True' in src
+    assert 'it, pool_id="5m-sim", signal_prefix="5M:", s2_caliber=False' in get_function_source(_ROOT, "_five_min_scan_job")
+    assert 'it, pool_id="5m-s2-sim", signal_prefix="5M-S2:", s2_caliber=True' in get_function_source(_ROOT, "_five_min_s2_scan_job")
 
 
 def test_engine_reuses_evx_state_machine():

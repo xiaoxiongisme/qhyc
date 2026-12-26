@@ -524,13 +524,10 @@ def _c_5m_s2_caliber(c: Ctx) -> tuple[bool, str, str, str]:
 
 def _c_5m_s2_exec_parity(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261205-04/05：S2 执行链必须与回测同源，且 EVX 计划可真实落库。"""
-    sched = _5m_src("app", "scheduler.py")
-    start = sched.find("def _five_min_s2_scan_job(")
-    end = sched.find("def _five_min_exit_job(", start)
-    helper_start = sched.find("def _submit_five_min_sim_order(")
-    helper_end = sched.find("def _five_min_scan_job(", helper_start)
-    helper = sched[helper_start:helper_end] if helper_start >= 0 and helper_end > helper_start else ""
-    fn = (sched[start:end] if start >= 0 and end > start else "") + helper
+    from app.jobs.source_tree import get_function_source
+    _root = Path(__file__).resolve().parents[2]
+    fn = get_function_source(_root, "_five_min_s2_scan_job") + get_function_source(_root, "_submit_five_min_sim_order")
+    helper = get_function_source(_root, "_submit_five_min_sim_order")
     api = _5m_src("app", "api", "routers", "execution.py")
     runtime = _5m_src("app", "execution", "execution_runtime.py")
     broker = _5m_src("app", "execution", "sim_broker.py")
@@ -692,10 +689,9 @@ def _c_5m_exit_poll_cadence(c: Ctx) -> tuple[bool, str, str, str]:
       3. 字典 ``meta.switch_key`` 指向真实开关名 ``five_min_exit_sim_enabled``
          （087 旧名 ``five_min_exit_scan_enabled`` 已被 088 改名，历史漂移）。
     """
-    sched = _5m_src("app", "scheduler.py")
-    anchor = sched.find('id="five_min_exit_scan"')
-    # 只取本作业自己的 add_job(...) 块：固定窗口会把上一个作业的 :05/:35 写法带进来
-    block = sched[sched.rfind("sched.add_job(", 0, anchor):anchor] if anchor >= 0 else ""
+    from app.jobs.source_tree import get_job_decl_source
+    # 只取本作业自己的声明块：固定窗口会把上一个作业的 :05/:35 写法带进来
+    block = get_job_decl_source(Path(__file__).resolve().parents[2], "five_min_exit_scan")
     checks = {
         "job_block_found": bool(block),
         "cron_every5": 'CronTrigger(minute="*/5"' in block,
@@ -737,11 +733,11 @@ def _c_5m_data_cadence(c: Ctx) -> tuple[bool, str, str, str]:
 
     另附：S2 扫描作业同频（*/5），否则「信号在下一轮被消费」不成立。
     """
+    from app.jobs.source_tree import get_job_decl_source
     sched = _5m_src("app", "scheduler.py")
 
     def _block(job_id: str) -> str:
-        anchor = sched.find(f'id="{job_id}"')
-        return sched[sched.rfind("sched.add_job(", 0, anchor):anchor] if anchor >= 0 else ""
+        return get_job_decl_source(Path(__file__).resolve().parents[2], job_id)
 
     mb = _block("minute_and_bars")
     s2 = _block("five_min_s2_scan")
@@ -1187,7 +1183,7 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
     checks = {
         "s2_job_fn": "def _five_min_s2_scan_job(" in sched,
         "job_spec": 'JobSpec("five_min_s2_scan"' in jobs,
-        "cron_register": 'id="five_min_s2_scan"' in sched,
+        "cron_register": __import__("app.jobs.source_tree", fromlist=["has_registered_job"]).has_registered_job(Path(__file__).resolve().parents[2], "five_min_s2_scan"),
         # CL-20261129-16：新增 watch_out 后调用跨两行，改为分两段断言（口径不变）
         "passes_s2_symbols": ("scan_once(s, S2_SYMBOLS, cfg=S2_PRESET" in sched
                               and 'pool_id="5m-s2-sim"' in sched),
@@ -1228,7 +1224,7 @@ def _c_5m_s2_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
             checks["ast_s2_cfg"] = "S2_PRESET" in names and "S2_SYMBOLS" in names
             checks["ast_reuse_endpoint"] = "_submit_five_min_sim_order" in names
             # CL-20261202-06：函数体内白盘门必须先于 scan_once 调用
-            _body = _ast.get_source_segment(sched, s2_fn) or ""
+            _body = "\n".join(sched.splitlines()[s2_fn.lineno - 1:s2_fn.end_lineno])
             checks["ast_session_gate_before_scan"] = (
                 "session_now_ok(now, S2_PRESET)" in _body
                 and "session_now_ok" in names

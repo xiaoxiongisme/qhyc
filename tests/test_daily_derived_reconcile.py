@@ -186,7 +186,8 @@ def test_guard_invariants_registered():
 
 def test_scheduler_marks_zero_today_rows():
     """17:10 主作业必须把「当日 0 行」写进流水，不许静默 success。"""
-    src = (_REPO / "app" / "scheduler.py").read_text(encoding="utf-8")
+    from app.jobs.source_tree import read_scheduler_sources
+    src = read_scheduler_sources(_REPO)
     assert "today_rows" in src
     assert "daily_derived_reconcile" in src
     assert "当日 0 行" in src

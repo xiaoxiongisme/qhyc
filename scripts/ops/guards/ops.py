@@ -2110,8 +2110,9 @@ def _c_gap_backfill_lock_guard(c: Ctx) -> tuple[bool, str, str, str]:
     label = "补数作业锁外预检 + 语句超时 + 持锁时长告警"
     if not p.exists():
         return False, label, "缺 scheduler.py", "文件缺失"
-    src = p.read_text(encoding="utf-8", errors="ignore")
-    job = src.split("def _continuous_gap_backfill_job", 1)[-1].split("\ndef ", 1)[0]
+    from app.jobs.source_tree import get_function_source, read_scheduler_sources
+    src = read_scheduler_sources(root)
+    job = get_function_source(root, "_continuous_gap_backfill_job")
     # CL-20261221-03：两处 SQL 改为 text(f"""...) 以插入 _GAP_TS_WINDOW_CLAUSE，
     # 这里同时兼容 text(""" 与 text(f""" 两种前缀，否则切割失败会让 detect/main
     # 变空串 → 全部子检查假 FAIL（断言本身坏，不是口径坏）。
@@ -2266,7 +2267,8 @@ def _c_ops_collect_concurrency_bounded(c: Ctx) -> tuple[bool, str, str, str]:
     label = "采集并发度上界与并发抓取/串行落库结构（CL-20261226-12）"
     root = Path(__file__).resolve().parents[2]
     src = (root / "app/ingest/minute_collector.py").read_text(encoding="utf-8")
-    sched = (root / "app/scheduler.py").read_text(encoding="utf-8")
+    from app.jobs.source_tree import read_scheduler_sources
+    sched = read_scheduler_sources(root)
     bad: list[str] = []
     if "def _collect_parallel" not in src or "ThreadPoolExecutor" not in src:
         bad.append("并发抓取入口缺失")

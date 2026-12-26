@@ -366,7 +366,13 @@ def _5m_switch(c: Ctx, key: str) -> bool:
 
 
 def _repo_src(*parts: str) -> str:
-    """读仓库内源码文本（相对项目根），供「真实引用」类断言使用。"""
+    """读仓库内源码文本（相对项目根），供「真实引用」类断言使用。
+
+    S1：调度器拆分为 `app/scheduler.py` + `app/jobs/*.py` 后，读 scheduler.py 统一走拼接源。
+    """
+    if parts == ("app", "scheduler.py"):
+        from app.jobs.source_tree import read_scheduler_sources
+        return read_scheduler_sources(_REPO_ROOT)
     p = _REPO_ROOT.joinpath(*parts)
     return p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
 
@@ -402,6 +408,9 @@ def _5m_calls(src: str, func_name: str, callee: str) -> bool | None:
 
 
 def _5m_src(*parts: str) -> str:
+    if parts == ("app", "scheduler.py"):
+        from app.jobs.source_tree import read_scheduler_sources
+        return read_scheduler_sources(_FIVE_MIN_ROOT)
     p = _FIVE_MIN_ROOT.joinpath(*parts)
     return p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
 

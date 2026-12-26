@@ -16,8 +16,8 @@ _GUARD = _REPO / "scripts" / "ops" / "guard_invariants.py"
 
 
 def _job() -> str:
-    src = _SCHED.read_text(encoding="utf-8")
-    return src.split("def _continuous_gap_backfill_job", 1)[1].split("\ndef ", 1)[0]
+    from app.jobs.source_tree import get_function_source
+    return get_function_source(_REPO, "_continuous_gap_backfill_job")
 
 
 def _sql(name: str) -> str:

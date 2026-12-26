@@ -56,22 +56,13 @@ def test_s2_flat_start_retired_from_registry():
 
 
 def test_scheduler_has_no_fusion_add_job_and_factor_b_at_1915():
-    tree = ast.parse((_REPO / "app" / "scheduler.py").read_text(encoding="utf-8"))
-    found_fusion = 0
-    fb_trigger = None
-    for n in ast.walk(tree):
-        if not isinstance(n, ast.Call) or not isinstance(n.func, ast.Attribute):
-            continue
-        if n.func.attr != "add_job":
-            continue
-        kws = {kw.arg: kw.value for kw in n.keywords if kw.arg}
-        idv = kws.get("id")
-        if isinstance(idv, ast.Constant) and idv.value == "fusion_scan":
-            found_fusion += 1
-        if isinstance(idv, ast.Constant) and idv.value == "factor_value_b_daily":
-            trig = kws["trigger"]
-            fb_trigger = {kw.arg: kw.value.value for kw in trig.keywords
-                          if kw.arg in ("hour", "minute") and isinstance(kw.value, ast.Constant)}
+    from app.jobs.source_tree import count_job_declarations, find_job_declaration, trigger_of_decl
+    found_fusion = count_job_declarations(_REPO, "fusion_scan")
+    node = find_job_declaration(_REPO, "factor_value_b_daily")
+    assert node is not None
+    trig = trigger_of_decl(node)
+    fb_trigger = {kw.arg: kw.value.value for kw in trig.keywords
+                  if kw.arg in ("hour", "minute") and isinstance(kw.value, ast.Constant)}
     assert found_fusion == 0
     assert fb_trigger == {"hour": 19, "minute": 15}
 

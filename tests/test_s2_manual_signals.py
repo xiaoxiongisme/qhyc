@@ -107,13 +107,14 @@ def test_manual_module_has_no_sim_or_broker_write_calls():
 
 def test_scheduler_and_registry_wire_three_independent_jobs():
     root = Path(manual.__file__).resolve().parents[3]
-    sched = (root / "app/scheduler.py").read_text(encoding="utf-8")
+    from app.jobs.source_tree import get_job_decl_source, has_registered_job, read_scheduler_sources
+    sched = read_scheduler_sources(root)
     jobs = (root / "app/scheduler_jobs.py").read_text(encoding="utf-8")
     for name in ("tick", "plan", "review"):
         assert f"def _s2_manual_{name}_job(" in sched
-        assert f'id="s2_manual_{name}"' in sched
+        assert has_registered_job(root, f"s2_manual_{name}")
         assert f'JobSpec("s2_manual_{name}"' in jobs
-    assert "minute=\"*/5\"" in sched[sched.find("id=\"s2_manual_tick\"") - 300:]
+    assert 'minute="*/5"' in get_job_decl_source(root, "s2_manual_tick")
     assert 'hour="8,20"' in sched
     migration = (root / "migrations/104_s2_manual_signals.sql").read_text(encoding="utf-8")
     assert "45 8,20 * * 0-4" in migration and "15 15 * * 0-4" in migration

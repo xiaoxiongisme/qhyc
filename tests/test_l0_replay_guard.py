@@ -179,11 +179,12 @@ def test_guard_is_wired_into_both_collectors():
 
 
 def test_eod_job_is_registered_and_never_overwrites():
-    sched = (_ROOT / "app" / "scheduler.py").read_text(encoding="utf-8")
+    from app.jobs.source_tree import read_scheduler_sources, has_registered_job
+    sched = read_scheduler_sources(_ROOT)
     eod = (_ROOT / "app" / "ingest" / "l0_eod_reconcile.py").read_text(
         encoding="utf-8"
     )
-    assert 'id="l0_eod_reconcile"' in sched
+    assert has_registered_job(_ROOT, "l0_eod_reconcile")
     assert "_l0_eod_reconcile_job" in sched
     # 补缺必须 keep-first；结果表自身的 upsert 允许 DO UPDATE，
     # 故只检查行情表写入用的是 on_conflict_do_nothing。

@@ -36,7 +36,7 @@ def test_record_finish_signature_is_keyword_only():
 
 def test_no_record_finish_c_passes_positional_payload():
     """任何 record_finish 调用都不得出现第 3 个位置参数。"""
-    tree = ast.parse(SCHED.read_text(encoding="utf-8"))
+    tree = ast.parse(__import__("app.jobs.source_tree", fromlist=["read_scheduler_sources"]).read_scheduler_sources(_REPO))
     bad: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -50,7 +50,7 @@ def test_no_record_finish_c_passes_positional_payload():
 
 def test_gap_backfill_job_uses_keyword_payload():
     """AST 校验：不依赖单行字符串/换行格式，且对所有分支调用统一生效（CL-20261226-20）。"""
-    tree = ast.parse(SCHED.read_text(encoding="utf-8"))
+    tree = ast.parse(__import__("app.jobs.source_tree", fromlist=["read_scheduler_sources"]).read_scheduler_sources(_REPO))
     fn_node = next(
         n for n in ast.walk(tree)
         if isinstance(n, ast.FunctionDef) and n.name == "_continuous_gap_backfill_job"

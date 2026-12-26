@@ -426,21 +426,8 @@ def _c_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("退役作业 fusion_scan 在 ops.scheduled_task 未停用(enabled!=false)")
 
     try:
-        src = (Path(__file__).resolve().parents[2] / "app" / "scheduler.py").read_text(
-            encoding="utf-8")
-        tree = ast.parse(src)
-        fusion_add_jobs = 0
-        for n in ast.walk(tree):
-            if not isinstance(n, ast.Call):
-                continue
-            fn = n.func
-            name = getattr(fn, "attr", None) or getattr(fn, "id", None)
-            if name != "add_job":
-                continue
-            kws = {kw.arg: kw.value for kw in n.keywords if kw.arg}
-            idv = kws.get("id")
-            if isinstance(idv, ast.Constant) and idv.value == "fusion_scan":
-                fusion_add_jobs += 1
+        from app.jobs.source_tree import count_job_declarations
+        fusion_add_jobs = count_job_declarations(Path(__file__).resolve().parents[2], "fusion_scan")
         observed.append(f"fusion_add_job={fusion_add_jobs}")
         if fusion_add_jobs != 0:
             bad.append(f"scheduler.py 仍注册 {fusion_add_jobs} 个 id='fusion_scan' 的 add_job（退役回流）")
@@ -605,18 +592,13 @@ def _c_reaper_periodic_wired(c: Ctx) -> tuple[bool, str, str, str]:
     root = Path(__file__).resolve().parents[2]
     bad, obs = [], []
     try:
-        src = (root / "app" / "scheduler.py").read_text(
-            encoding="utf-8", errors="ignore")
-        start = src.find("def _reap_stale_running_periodic")
-        if start < 0:
+        from app.jobs.source_tree import get_function_source, has_registered_job
+        body = get_function_source(root, "_reap_stale_running_periodic")
+        if not body:
             bad.append("scheduler.py 未定义 _reap_stale_running_periodic")
-            body = ""
         else:
             obs.append("函数已定义")
-            nxt = src.find("\ndef ", start + 10)
-            body = src[start:(nxt if nxt > 0 else len(src))]
-        if 'id="reap_stale_running_periodic"' not in src \
-                and "id='reap_stale_running_periodic'" not in src:
+        if not has_registered_job(root, "reap_stale_running_periodic"):
             bad.append("sched.add_job 未注册 id=reap_stale_running_periodic")
         else:
             obs.append("作业已注册")
@@ -972,7 +954,8 @@ def _c_s2_session_boundary_skip(c: Ctx) -> tuple[bool, str, str, str]:
     root = Path(__file__).resolve().parents[2]
     tw = (root / "app/ingest/trading_window.py").read_text(encoding="utf-8")
     bg = (root / "app/data/bar5m_gate.py").read_text(encoding="utf-8")
-    sch = (root / "app/scheduler.py").read_text(encoding="utf-8")
+    from app.jobs.source_tree import read_scheduler_sources
+    sch = read_scheduler_sources(root)
     bad: list[str] = []
     if "SESSION_CLOSE_BOUNDARIES" not in tw or "11 * 60 + 30" not in tw:
         bad.append("trading_window 缺少会话收盘边界表")

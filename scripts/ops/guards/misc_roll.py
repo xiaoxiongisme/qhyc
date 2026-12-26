@@ -496,13 +496,13 @@ def _c_roll_segment_pending(c: Ctx) -> tuple[bool, str, str, str]:
             "查 ops.scheduled_task 失败 → 无法判定")
     dict_ok = bool(meta and meta[0][0] and meta[0][1] == "apscheduler")
     try:
-        src = (Path(__file__).resolve().parents[2] / "app" / "scheduler.py").read_text(
-            encoding="utf-8", errors="ignore")
+        from app.jobs.source_tree import find_function_def, get_function_source, has_registered_job
+        _r = Path(__file__).resolve().parents[2]
+        src_ok = (has_registered_job(_r, "roll_segment_build")
+                  and find_function_def(_r, "_roll_segment_build_job") is not None
+                  and "sp_build_l2_roll_segment" in get_function_source(_r, "_roll_segment_build_job"))
     except Exception:                                     # noqa: BLE001
-        src = ""
-    src_ok = ('id="roll_segment_build"' in src
-              and "sp_build_l2_roll_segment" in src
-              and "_roll_segment_build_job" in src)
+        src_ok = False
     sql = """
         WITH w AS (
             SELECT unnest(CAST(:syms AS text[])) AS sym

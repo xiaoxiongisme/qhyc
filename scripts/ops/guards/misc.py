@@ -105,7 +105,9 @@ def _c_minute_collect_window_gated(c: Ctx) -> tuple[bool, str, str, str]:
                     return hits > 0, hits
             return False, -1            # 函数本身不存在
 
-        ok_job, n_job = _calls_gate(root / "app" / "scheduler.py", "_minute_and_bars_job")
+        from app.jobs.source_tree import find_function_file
+        _mb_file = find_function_file(root, "_minute_and_bars_job")
+        ok_job, n_job = _calls_gate(_mb_file, "_minute_and_bars_job") if _mb_file else (False, -1)
         ok_col, n_col = _calls_gate(root / "app" / "ingest" / "minute_collector.py",
                                     "_fetch_akshare")
         observed.append(f"job_calls={n_job} collector_calls={n_col}")
@@ -140,9 +142,8 @@ def _c_exit_engine_nonzero_eval(c: Ctx) -> tuple[bool, str, str, str]:
          last_eval_bar_ts 非空）。修复前为 0，属已知欠债；修复后下一交易
          时段即产生记录。代码层回归是本守卫的核心拦截目标。
     """
-    src = (_REPO_ROOT / "app" / "scheduler.py").read_text(encoding="utf-8", errors="replace")
-    start = src.find("def _five_min_exit_job")
-    seg = src[start:src.find("\ndef ", start + 10)] if start >= 0 else ""
+    from app.jobs.source_tree import get_function_source
+    seg = get_function_source(_REPO_ROOT, "_five_min_exit_job")
     checks = {
         "rename_ts_to_dt": 'bars.rename(columns={"ts": "dt"})' in seg,
         "gate_checks_dt": '"dt" not in bars' in seg and 'bars["dt"].iloc[-1]' in seg,
@@ -1181,7 +1182,8 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
     # 若不加断言，下次重构删掉 --end 又会静默复发。
     try:
         _root = Path(__file__).resolve().parents[2]
-        _sched = (_root / "app/scheduler.py").read_text(encoding="utf-8")
+        from app.jobs.source_tree import read_scheduler_sources
+        _sched = read_scheduler_sources(_root)
         _need = {
             '"--end"': "补种未传 --end（无法前瞻到次日交易日）",
             "SEED_RULE_FORWARD_DAYS": "缺前瞻天数开关",

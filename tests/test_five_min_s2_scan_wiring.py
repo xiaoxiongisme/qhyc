@@ -12,7 +12,8 @@ import ast
 from pathlib import Path
 
 _REPO = Path(__file__).resolve().parents[1]
-_SCHED = (_REPO / "app" / "scheduler.py").read_text(encoding="utf-8")
+from app.jobs.source_tree import has_registered_job, read_scheduler_sources as _read_sched
+_SCHED = _read_sched(_REPO)
 
 
 def _fn_src(name: str) -> str:
@@ -65,7 +66,7 @@ def test_white_job_untouched():
 
 def test_cron_registered_but_switch_default_off():
     """注册 ≠ 会下单：cron 已注册，但开关默认关。"""
-    assert 'id="five_min_s2_scan"' in _SCHED
+    assert has_registered_job(_REPO, "five_min_s2_scan")
     jobs = (_REPO / "app" / "scheduler_jobs.py").read_text(encoding="utf-8")
     assert 'JobSpec("five_min_s2_scan"' in jobs
     mig = (_REPO / "migrations" / "090_five_min_s2_scan.sql").read_text(encoding="utf-8")

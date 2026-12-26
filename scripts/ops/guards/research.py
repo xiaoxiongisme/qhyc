@@ -63,7 +63,7 @@ def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "tick_fn": "def _s2_manual_tick_job(" in sched and "manual.scan_and_notify" in sched,
         "plan_review": "manual.build_plan" in sched and "manual.build_review" in sched,
         "registry": all(f'JobSpec("s2_manual_{x}"' in jobs for x in ("tick", "plan", "review")),
-        "registered": all(f'id="s2_manual_{x}"' in sched for x in ("tick", "plan", "review")),
+        "registered": all(__import__("app.jobs.source_tree", fromlist=["has_registered_job"]).has_registered_job(Path(__file__).resolve().parents[2], f"s2_manual_{x}") for x in ("tick", "plan", "review")),
     }
     try:
         rows = c.rows("SELECT to_regclass('manual_trading.setting') IS NOT NULL")
@@ -1707,9 +1707,9 @@ def _c_review_duplicates_controlled(c: Ctx) -> tuple[bool, str, str, str]:
     v5x = _5m_src("app", "backtest", "v5x_backtest.py")
     checks = {
         "shared_order_helper": "def _submit_five_min_sim_order(" in sched,
-        "single_submit_endpoint": sched[:sched.find("def _five_min_exit_job(")].count("submit_sim_order(req)") == 1,
-        "white_uses_helper": '_submit_five_min_sim_order(\n                it, pool_id="5m-sim"' in sched,
-        "s2_uses_helper": '_submit_five_min_sim_order(\n                it, pool_id="5m-s2-sim"' in sched,
+        "single_submit_endpoint": __import__("app.jobs.source_tree", fromlist=["get_function_source"]).get_function_source(Path(__file__).resolve().parents[2], "_submit_five_min_sim_order").count("submit_sim_order(req)") == 1,
+        "white_uses_helper": '_submit_five_min_sim_order(\n                it, pool_id="5m-sim"' in __import__("app.jobs.source_tree", fromlist=["get_function_source"]).get_function_source(Path(__file__).resolve().parents[2], "_five_min_scan_job"),
+        "s2_uses_helper": '_submit_five_min_sim_order(\n                it, pool_id="5m-s2-sim"' in __import__("app.jobs.source_tree", fromlist=["get_function_source"]).get_function_source(Path(__file__).resolve().parents[2], "_five_min_s2_scan_job"),
         "evx_single_state_machine": "update_evx_stop(evx_plan" in engine
                                      and "decide_evx(" in engine
                                      and "bars_held=k - fill_i)" in engine
@@ -2030,9 +2030,8 @@ def _c_res_ab_gates_enforced(c: Ctx) -> tuple[bool, str, str, str]:
         if "app.research.ab_framework verify" not in txt:
             bad.append("研究协议缺 verify 复核命令")
 
-    sched = (root / "app" / "scheduler.py").read_text(
-        encoding="utf-8", errors="ignore")
-    if "ab_v5x" in sched:
+    from app.jobs.source_tree import ast as _st_ast, iter_job_declarations
+    if any("ab_v5x" in _st_ast.dump(c) for c in iter_job_declarations(root)):
         bad.append("A/B 脚本被注册进调度器：研究必须手工触发")
 
     return (not bad), label, " ".join(obs), ("" if not bad else "；".join(bad))

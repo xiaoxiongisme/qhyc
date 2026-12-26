@@ -202,7 +202,8 @@ def _c_ops_push_pnl_wired(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("app/scheduler.py 缺失")
     else:
         try:
-            src = sched.read_text(encoding="utf-8")
+            from app.jobs.source_tree import read_scheduler_sources
+            src = read_scheduler_sources(root)
             tree = ast.parse(src)
             defined = {n.name for n in ast.walk(tree)
                        if isinstance(n, ast.FunctionDef)}
@@ -512,8 +513,8 @@ def _c_v5x_brief_wired(c: Ctx) -> tuple[bool, str, str, str]:
     root = Path(__file__).resolve().parents[2]
     bad, obs = [], []
     try:
-        sch = ast.parse((root / "app" / "scheduler.py").read_text(
-            encoding="utf-8", errors="ignore"))
+        from app.jobs.source_tree import read_scheduler_sources
+        sch = ast.parse(read_scheduler_sources(root))
         job = next((n for n in ast.walk(sch) if isinstance(n, ast.FunctionDef)
                     and n.name == "_v5x_close_scan_job"), None)
         if job is None or not any(
@@ -578,8 +579,8 @@ def _c_v5x_hourlybrief_wired(c: Ctx) -> tuple[bool, str, str, str]:
     root = Path(__file__).resolve().parents[2]
     bad, obs = [], []
     try:
-        sch = ast.parse((root / "app" / "scheduler.py").read_text(
-            encoding="utf-8", errors="ignore"))
+        from app.jobs.source_tree import has_registered_job, read_scheduler_sources
+        sch = ast.parse(read_scheduler_sources(root))
         job = next((n for n in ast.walk(sch) if isinstance(n, ast.FunctionDef)
                     and n.name == "_v5x_hourly_brief_job"), None)
         if job is None or not any(
@@ -600,7 +601,7 @@ def _c_v5x_hourlybrief_wired(c: Ctx) -> tuple[bool, str, str, str]:
                         and kw.value.value == "v5x_hourly_brief":
                     return True
             return False
-        if not any(_addjob_has_id(n) for n in ast.walk(sch)):
+        if not has_registered_job(root, "v5x_hourly_brief"):
             bad.append("sched.add_job 未注册 id=v5x_hourly_brief")
         else:
             obs.append("作业已注册")
@@ -721,12 +722,8 @@ def _c_kpi_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
     root = Path(__file__).resolve().parents[2]
     script = root / "scripts" / "ops" / "kpi_daily_snapshot.py"
     src = script.read_text(encoding="utf-8") if script.is_file() else ""
-    try:
-        sched = (root / "app" / "scheduler.py").read_text(encoding="utf-8")
-    except OSError:
-        sched = ""
-    job_id = ('id="kpi_daily_snapshot"' in sched
-              and "_kpi_daily_snapshot_job" in sched)
+    from app.jobs.source_tree import find_function_def, has_registered_job
+    job_id = has_registered_job(root, "kpi_daily_snapshot") and find_function_def(root, "_kpi_daily_snapshot_job") is not None
     writes = "INSERT INTO ops.optimization_kpi_snapshot" in src
     table_ok = c.scalar(
         "SELECT count(*) FROM information_schema.tables "
@@ -743,9 +740,11 @@ def _c_kpi_snapshot_wired(c: Ctx) -> tuple[bool, str, str, str]:
     # `_scripts_dir() / "kpi_daily_snapshot.py"`（实际在 scripts/ops/ 下）
     # 导致作业每天 is_file()=False → 静默 return → 流水假绿 success，
     # 快照自上线起从未自动成功。这里钉住正确写法并禁止旧写法回归。
-    if '"ops" / "kpi_daily_snapshot.py"' not in sched:
+    from app.jobs.source_tree import get_function_source
+    _kpi_job_src = get_function_source(root, "_kpi_daily_snapshot_job")
+    if '"ops" / "kpi_daily_snapshot.py"' not in _kpi_job_src:
         bad.append("作业内脚本路径未含 ops/ 子目录（CL-20261215-03 回归）")
-    if '_scripts_dir() / "kpi_daily_snapshot.py"' in sched:
+    if '_scripts_dir() / "kpi_daily_snapshot.py"' in _kpi_job_src:
         bad.append("作业内仍存在漏 ops/ 的旧路径写法")
     if not writes:
         bad.append("脚本里没有对快照表的 INSERT（写了但没入库）")
@@ -888,10 +887,10 @@ def _c_ops_kpi_snapshot_timeout(c: Ctx) -> tuple[bool, str, str, str]:
     p_collect = src.find("collect(s, day)")
     if p_to >= 0 and p_collect >= 0 and p_to > p_collect:
         bad.append("statement_timeout 设在 collect 之后（防挂起无效）")
-    if sched.is_file():
-        ssrc = sched.read_text(encoding="utf-8", errors="ignore")
+    if True:
+        from app.jobs.source_tree import get_function_source
         # 只检查 _kpi_daily_snapshot_job 函数体内有 timeout=
-        fn = ssrc.split("def _kpi_daily_snapshot_job", 1)[-1].split("\ndef ", 1)[0]
+        fn = get_function_source(root, "_kpi_daily_snapshot_job")
         if "timeout=600" not in fn:
             bad.append("调度器快照作业缺 subprocess timeout=600（双重保险丢失）")
     observed = (f"statement_timeout={'有' if p_to >= 0 else '无'} "

@@ -255,7 +255,8 @@ def test_scheduler_declares_every5_and_index_gate():
     # 节奏、指数层每轮补调用、watch_out=watch，只是不再要求旧的限频写法。
     import pathlib
 
-    src = pathlib.Path("app/scheduler.py").read_text(encoding="utf-8")
+    from app.jobs.source_tree import read_scheduler_sources
+    src = read_scheduler_sources()
     assert 'CronTrigger(minute="*/5"' in src
     assert "_extend_index_8888()" in src
     assert "watch_out=watch" in src
