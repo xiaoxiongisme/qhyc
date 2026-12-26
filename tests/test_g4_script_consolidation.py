@@ -33,11 +33,11 @@ def _ok_rows():
         ("cron_weekly_pgdump", "crontab", "scripts/ops/weekly_pgdump.sh", "30 4 * * 0"),
         ("cron_backup_health_daily", "crontab", "scripts/ops/weekly_pgdump.sh --report-only", "15 8 * * *"),
         ("cron_manual_tunnel_url_sync", "crontab", "scripts/ops/manual_tunnel_url_sync.sh", "* * * * *"),
-        ("cron_dr_restore_drill", "crontab", "/home/ubuntu/qhyc_work/scripts/dr_restore_drill.sh", "10 5 * * 0"),
+        ("cron_dr_restore_drill", "crontab", "scripts/ops/dr_restore_drill.sh", "10 5 * * 0"),
     ]
 
 
-def test_g4_source_aligned_accepts_consolidated_and_dr_untouched():
+def test_g4_source_aligned_accepts_all_consolidated_incl_dr():
     ok, _, obs, err = _c_ops_schedule_source_aligned(_Ctx(_ok_rows()))
     assert ok, err
 
@@ -48,10 +48,16 @@ def test_g4_source_aligned_rejects_external_opt_and_modified_dr():
     ok, _, _, err = _c_ops_schedule_source_aligned(_Ctx(rows))
     assert not ok and "cron_ops_monitor" in err
 
+    # CL-20261226-204 后：DR 回退外部路径或改动 schedule 一律拒绝（迁移 139 历史文件本身不改）
     rows2 = _ok_rows()
-    rows2[-1] = ("cron_dr_restore_drill", "crontab", "scripts/ops/dr_restore_drill.sh", "10 5 * * 0")
+    rows2[-1] = ("cron_dr_restore_drill", "crontab", "/home/ubuntu/qhyc_work/scripts/dr_restore_drill.sh", "10 5 * * 0")
     ok2, _, _, err2 = _c_ops_schedule_source_aligned(_Ctx(rows2))
     assert not ok2 and "DR" in err2
+
+    rows3 = _ok_rows()
+    rows3[-1] = ("cron_dr_restore_drill", "crontab", "scripts/ops/dr_restore_drill.sh", "0 4 * * 0")
+    ok3, _, _, err3 = _c_ops_schedule_source_aligned(_Ctx(rows3))
+    assert not ok3 and "DR" in err3
 
 
 def test_migration_139_pins_dr_exclusion():
