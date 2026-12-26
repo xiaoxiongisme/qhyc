@@ -183,20 +183,36 @@ def _root_used_pct() -> float:
     return round(used * 100, 2)
 
 
-def _median_ms(fn, *, reps_max: int = 3) -> tuple[float, object]:
-    """计时：先跑 1 次试探，<3s 再跑满 3 次取中位数（抗单次抖动且避免慢查询重复拖时）。"""
+def _paired_median_ms(fn_a, fn_b, *, pairs: int = 4, slow_pair_ms: float = 4000.0):
+    """AB/BA 交叉平衡成对交错计时，消除「先跑完 A 块再跑 B 块」的段间负载漂移假慢。
+
+    实测教训（2026-12-26 首日）：分块计时使 E1 min30 得 0.83x 假慢；改成交错配对后
+    8 组 A-B 交替 E1 胜 8/8、中位 1.12x。顺序按奇偶对互换（pair0: A→B, pair1: B→A），
+    抵消缓存预热与单向时间趋势偏差。首对若 >slow_pair_ms 则降为 2 对防慢查询拖时。
+    返回 (med_a_ms, val_a_last, med_b_ms, val_b_last, b_wins, n_pairs)。
+    """
     import statistics
-    vals = []
-    out = None
-    t0 = time.monotonic()
-    out = fn()
-    vals.append((time.monotonic() - t0) * 1000.0)
-    if vals[0] < 3000.0:
-        for _ in range(reps_max - 1):
-            t1 = time.monotonic()
-            out = fn()
-            vals.append((time.monotonic() - t1) * 1000.0)
-    return round(float(statistics.median(vals)), 2), out
+    # 1 轮不计时预热（让两边走相同的计划缓存/缓冲页预热路径）
+    fn_a()
+    fn_b()
+    ta: list[float] = []
+    tb: list[float] = []
+    out_a, out_b = None, None
+    n_pairs = pairs
+    i = 0
+    while i < n_pairs:
+        if i % 2 == 0:
+            t0 = time.monotonic(); out_a = fn_a(); ta.append((time.monotonic() - t0) * 1000.0)
+            t1 = time.monotonic(); out_b = fn_b(); tb.append((time.monotonic() - t1) * 1000.0)
+        else:
+            t1 = time.monotonic(); out_b = fn_b(); tb.append((time.monotonic() - t1) * 1000.0)
+            t0 = time.monotonic(); out_a = fn_a(); ta.append((time.monotonic() - t0) * 1000.0)
+        if i == 0 and max(ta[0], tb[0]) > slow_pair_ms:
+            n_pairs = min(n_pairs, 2)
+        i += 1
+    wins = sum(1 for a, b in zip(ta, tb) if b < a)
+    return (round(float(statistics.median(ta)), 2), out_a,
+            round(float(statistics.median(tb)), 2), out_b, wins, len(ta))
 
 
 def _run_e2_set_meta(s, src: str, freq: str, syms: list[str]):
@@ -239,8 +255,7 @@ def _run_e2_set_meta(s, src: str, freq: str, syms: list[str]):
         return {r[0]: r[1] for r in s.execute(text(E2_SET_META_SQL),
                                              {"sp_syms": sp_syms, "freq": freq}).fetchall()}
 
-    c_ms, loop_map = _median_ms(_loop)
-    k_ms, set_map = _median_ms(_set)
+    c_ms, loop_map, k_ms, set_map, _wins, _np = _paired_median_ms(_loop, _set, pairs=6)
     diff = len(set(loop_map) ^ set(set_map)) + sum(
         1 for k in set(loop_map) & set(set_map) if loop_map[k] != set_map[k])
     return len(loop_map), diff, c_ms, k_ms, loop_map == set_map
@@ -250,12 +265,14 @@ def _run_e3_delta_window(s, src: str, dst: str, freq: str, lo, hi, syms: list[st
     """E3 对照：SP 45 天修订扫描窗口 vs 候选 6h 高频窄窗口（另查 >6h 修订漏检风险）。"""
     w45_lo = s.execute(text("SELECT now() - interval '45 days'")).scalar()
     w6_lo = s.execute(text("SELECT now() - interval '6 hours'")).scalar()
-    c_ms, (n45, d45) = _median_ms(lambda: s.execute(
-        text(E3_WINDOW_SQL.format(src=src, dst=dst)),
-        {"wlo": w45_lo, "hi": hi, "syms": syms, "freq": freq}).one(), reps_max=2)
-    k_ms, (n6, d6) = _median_ms(lambda: s.execute(
-        text(E3_WINDOW_SQL.format(src=src, dst=dst)),
-        {"wlo": w6_lo, "hi": hi, "syms": syms, "freq": freq}).one(), reps_max=3)
+    c_ms, (n45, d45), k_ms, (n6, d6), _wins, _np = _paired_median_ms(
+        lambda: s.execute(
+            text(E3_WINDOW_SQL.format(src=src, dst=dst)),
+            {"wlo": w45_lo, "hi": hi, "syms": syms, "freq": freq}).one(),
+        lambda: s.execute(
+            text(E3_WINDOW_SQL.format(src=src, dst=dst)),
+            {"wlo": w6_lo, "hi": hi, "syms": syms, "freq": freq}).one(),
+        pairs=4, slow_pair_ms=2500.0)
     # 候选正确性口径：窄窗口自身覆盖范围内必须 diff=0（窄窗口外 >6h 修订漏检风险写入 note）
     diff_leak_note = (f"45d扫描行={n45}/diff={d45}; 6h扫描行={n6}/diff={d6}; "
                       f"扫描行缩减={round(n45 / max(n6, 1), 1)}x；"
@@ -335,20 +352,22 @@ def main() -> int:
         results = []
         exp_results = []
         for freq, (src, dst) in FREQS.items():
-            ctrl_ms, (checked, diff) = _median_ms(lambda src=src, dst=dst, freq=freq: s.execute(
-                text(RECON_SQL.format(src=src, dst=dst)),
-                {"lo": lo, "hi": hi, "syms": syms, "freq": freq}).one())
+            # 对照组与 E1 在同一 AB/BA 交叉配对实验中计时，共用同一份对照中位数（彻底同源可比）
+            ctrl_ms, (checked, diff), e1_ms, (c1, d1), e1_wins, e1_np = _paired_median_ms(
+                lambda src=src, dst=dst, freq=freq: s.execute(
+                    text(RECON_SQL.format(src=src, dst=dst)),
+                    {"lo": lo, "hi": hi, "syms": syms, "freq": freq}).one(),
+                lambda src=src, dst=dst, freq=freq: s.execute(
+                    text(LATERAL_RECON_SQL.format(src=src, dst=dst)),
+                    {"lo": lo, "hi": hi, "syms": syms, "freq": freq}).one(),
+                pairs=4, slow_pair_ms=6000.0)
             diff = int(diff)
             results.append((as_of, freq, lo, hi, int(checked), diff, ctrl_ms, root_pct, args.data_pct, diff == 0))
 
-            # E1：单次 LATERAL vs 5 次标量子查询（与对照组同一 median 基准）
-            e1_ms, (c1, d1) = _median_ms(lambda src=src, dst=dst, freq=freq: s.execute(
-                text(LATERAL_RECON_SQL.format(src=src, dst=dst)),
-                {"lo": lo, "hi": hi, "syms": syms, "freq": freq}).one())
             e1_eq = (d1 == 0 and c1 == checked)
             exp_results.append(("E1_LATERAL_ONESHOT", freq, int(c1), int(d1), ctrl_ms, e1_ms,
                                 round(ctrl_ms / max(e1_ms, 0.01), 2), e1_eq,
-                                "单次 LEFT JOIN LATERAL 替代 5 次重复标量子查询，与生产 BA 逐列 IS DISTINCT FROM 对拍"))
+                                f"单次 LEFT JOIN LATERAL 替代 5 次重复标量子查询；AB/BA配对{e1_np}组 B胜{e1_wins}/{e1_np}；与生产 BA 逐列 IS DISTINCT FROM 对拍"))
 
             # E2：集合化 meta 指纹预聚合 vs SP 逐 symbol 3 查询循环
             n2, d2, c2, k2, eq2 = _run_e2_set_meta(s, src, freq, syms)

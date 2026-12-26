@@ -25,6 +25,28 @@ def test_exp_sql_and_script_have_no_production_writes():
     assert "shadow_cl18.l2_recon_exp_log" in src
 
 
+def test_paired_median_ms_counterbalanced_order_and_speedup(monkeypatch):
+    clock = [0.0]
+    calls: list[str] = []
+
+    def fake_monotonic():
+        return clock[0]
+
+    def fn_a():
+        calls.append("A")
+        clock[0] += 0.020  # A 每次 20ms
+
+    def fn_b():
+        calls.append("B")
+        clock[0] += 0.010  # B 每次 10ms
+
+    monkeypatch.setattr(s.time, "monotonic", fake_monotonic)
+    ma, _, mb, _, wins, np_ = s._paired_median_ms(fn_a, fn_b, pairs=4)
+    # 交错顺序严格为 A B / B A / A B / B A（不计预热首两轮）
+    assert "".join(calls)[:2] == "AB" and "".join(calls)[2:] == "ABBAABBA"
+    assert ma == 20.0 and mb == 10.0 and wins == 4 and np_ == 4
+
+
 def test_e1_lateral_sql_produces_identical_columns_shape():
     q = s.LATERAL_RECON_SQL.format(src="l1_mkt.bar_5m", dst="l2_adj.bar_5m_ba")
     # off.off 必须只来自单次 LATERAL 子查询，不再含 5 次重复标量子查询
