@@ -74,8 +74,8 @@ def _c_ops_schedule_source_aligned(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append(f"scheduled_task_run_status_check 未含 skipped 或未 VALIDATE: {cdef[:120]}")
     except Exception as exc:  # noqa: BLE001
         bad.append(f"CHECK 约束查询失败 {type(exc).__name__}")
-    # G-4（CL-20261226-42）：非 DR 运维脚本统一仓内路径 + tunnel 守护纳入 task_runner；
-    # DR 字典行留待 DR 红后专项收编，此处显式断言 DR 行未被顺手改动。
+    # G-4（CL-20261226-42）非 DR 脚本收编 + CL-20261226-204 DR 演练脚本收编完成：
+    # 全部 7 个 crontab 运维任务 target 均须为仓内路径，DR 另钉死精确 target 与节奏防回退。
     try:
         g4_rows = {r[0]: (r[1], r[2], r[3]) for r in c.rows(
             "SELECT task_id, executor, coalesce(target, ''), coalesce(schedule, '') "
@@ -87,6 +87,7 @@ def _c_ops_schedule_source_aligned(c: Ctx) -> tuple[bool, str, str, str]:
         need_g4 = (
             "cron_ops_monitor", "cron_ops_monitor_daily", "cron_ops_cleanup",
             "cron_weekly_pgdump", "cron_backup_health_daily", "cron_manual_tunnel_url_sync",
+            "cron_dr_restore_drill",
         )
         for tid in need_g4:
             rec = g4_rows.get(tid)
@@ -101,8 +102,10 @@ def _c_ops_schedule_source_aligned(c: Ctx) -> tuple[bool, str, str, str]:
         if g4_rows.get("cron_manual_tunnel_url_sync", ("", "", ""))[2] != "* * * * *":
             bad.append("cron_manual_tunnel_url_sync schedule 非 * * * * *")
         dr_rec = g4_rows.get("cron_dr_restore_drill")
-        if dr_rec is None or dr_rec[1] != "/home/ubuntu/qhyc_work/scripts/dr_restore_drill.sh":
-            bad.append("DR 字典 target 今晚不得改动")
+        if (dr_rec is None or dr_rec[0] != "crontab"
+                or dr_rec[1] != "scripts/ops/dr_restore_drill.sh" or dr_rec[2] != "10 5 * * 0"):
+            bad.append(f"DR 字典未按仓内收编口径对齐（须 crontab + target='scripts/ops/dr_restore_drill.sh' "
+                       f"+ schedule='10 5 * * 0'）: {dr_rec!r}")
     except Exception as exc:  # noqa: BLE001
         bad.append(f"G-4 收编核对失败 {type(exc).__name__}: {str(exc)[:100]}")
     if bad:

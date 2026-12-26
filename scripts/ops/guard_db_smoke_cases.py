@@ -854,12 +854,14 @@ SMOKE_CASES_RAW = [{'key': 'BAR-GRID-VALID',
             "* * *', true, 'scripts/ops/manual_tunnel_url_sync.sh') ON CONFLICT (task_id) DO NOTHING",
             'INSERT INTO ops.scheduled_task (task_id, name, purpose, executor, schedule, enabled, target) '
             "VALUES ('cron_dr_restore_drill', 'cron_dr_restore_drill', 'smoke', 'crontab', '10 5 * * 0', "
-            "true, '/home/ubuntu/qhyc_work/scripts/dr_restore_drill.sh') ON CONFLICT (task_id) DO NOTHING"],
+            "true, 'scripts/ops/dr_restore_drill.sh') ON CONFLICT (task_id) DO NOTHING"],
   'dirty': ["UPDATE ops.scheduled_task SET target = '/opt/qhyc-ops/ops_cleanup.sh' WHERE task_id = "
-            "'cron_ops_cleanup'"],
+            "'cron_ops_cleanup'",
+            "UPDATE ops.scheduled_task SET target = '/home/ubuntu/qhyc_work/scripts/dr_restore_drill.sh' "
+            "WHERE task_id = 'cron_dr_restore_drill'"],
   'empty': ['DELETE FROM ops.scheduled_task'],
   'expect_empty_false': True,
-  'note': '非 DR 脚本 target 收编',
+  'note': '运维脚本（含 DR）target 收编',
   'wl': None,
   'dirty_wl': None,
   'empty_wl': None},

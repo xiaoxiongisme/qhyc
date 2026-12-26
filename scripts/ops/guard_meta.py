@@ -176,7 +176,7 @@ GUARD_META: dict[str, GuardMeta] = {
     'OPS-DB-OOM-KILL-WATCH': GuardMeta("INVARIANT"),
     'OPS-DCE-SINA-WIRED': GuardMeta("WIRING", dual_run_pytest=True),
     'OPS-DEPLOY-MARK-HEAD': GuardMeta("WIRING", dual_run_pytest=True),
-    'OPS-DR-RESTORE-DRILL': GuardMeta("INVARIANT", expected_skip_reasons=("尚无演练记录",)),  # DR 分支逻辑今晚不动，显式登记跳过理由
+    'OPS-DR-RESTORE-DRILL': GuardMeta("INVARIANT", expected_skip_reasons=("尚无演练记录",)),  # CL-20261226-204 已完成根因修复与收编，保留显式跳过理由登记
     'OPS-DR-RESTORE-DRILL-PRESENT': GuardMeta("INVARIANT"),
     'OPS-EXIT-SCAN-FAIL': GuardMeta("INVARIANT"),
     'OPS-FACTOR-FRESHNESS-COVERAGE': GuardMeta("WIRING", dual_run_pytest=True),

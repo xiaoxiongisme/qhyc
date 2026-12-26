@@ -1,133 +1,242 @@
 #!/usr/bin/env bash
-# CL-20261215-08：灾备可恢复性演练（把"备份成功"变成"可恢复"这个被检查的事实）
+# CL-20261215-08 灾备可恢复性演练；CL-20261226-204 根因修复与仓内/task_runner 收编。
 #
-# 为什么需要它
-# ------------
-# 周备份脚本（weekly_pgdump.sh）每周报 "pg_dump done"，但它的校验只有
-#   `pg_restore --list`（只验证 TOC 能否解析），**从未真正恢复过**。
-# 同时 pg_dump 连续 4 个周日输出同一条警告：
-#   "there are circular foreign-key constraints on this table: hypertable / chunk /
-#    continuous_agg ... You might not be able to restore the dump without using
-#    --disable-triggers or temporarily dropping the constraints."
-# 这条警告从未被处理。第十一轮盲区扫描实测：
-#   * schema 恢复到空库 → hypertable 数 = 0、通过父表查不到任何 K 线；
-#   * 族级数据恢复 → 源 9,234,363 行 / 恢复后 189,325 行（压缩载荷未随 dump 落盘）。
-# 即：**"备份每周成功"目前不能证明灾备可用**。本脚本就是把这件事变成每日可查的事实。
+# 收编后单一真相 = 仓内 scripts/ops/dr_restore_drill.sh（宿主 crontab 经 task_runner.py 调用）。
+# 仓外 /home/ubuntu/qhyc_work/scripts/dr_restore_drill.sh 仅为转发 shim（原脚本已备份退役），禁止再改外部副本。
 #
-# 做法（与周备份同口径，full dump）
-#   1. 空间预检（dump + 恢复后库约需 2.5× 当前库大小）；
-#   2. pg_dump -Fc 全库；
-#   3. 建临时库 + CREATE EXTENSION timescaledb；
-#   4. **走 TimescaleDB 官方恢复流程**：timescaledb_pre_restore() → pg_restore
-#      → timescaledb_post_restore()（压缩超表必须如此，否则恢复出来是空壳）；
-#   5. 比对关键表行数与 hypertable 数量 → 覆盖率 / RTO；
-#   6. 落库 ops.dr_restore_drill（守卫消费）→ 清理临时库与 dump。
-#
-# 退出码：0=ok；1=degraded（覆盖率不足）；2=fail（恢复过程出错）
+# CL-20261226-204 四项根因修复（不放宽任何判定阈值）：
+#  1) 空间预检拆成两个真实文件系统分别核验：dump 落在容器 TMP_DIR（overlay 根盘），恢复库 TMPDB
+#     落在 PGDATA_DIR（/dev/vdb 数据盘）。旧版只测宿主 `/` 却拿 1.5×DB_BYTES 一笔算总账，与 12-25
+#     数据盘迁移拓扑脱节（DB-1 回收后旧预检又会因库变小而误放行为隐性假绿）。
+#  2) 覆盖率改按「每张关键表最小覆盖率 min_cov」判定（旧版四表加总 coverage 会掩盖小表丢行：
+#     如 bar_15m 丢 20% 仅拉低总覆盖率约 0.4%）；并要求 hypertables_dst == hypertables_src（旧版只查 >0）。
+#  3) timescaledb_pre_restore()/post_restore() 返回值与退出码、psql 查询 rc、记录 INSERT 的
+#     ON_ERROR_STOP 退出码全部硬核验（旧版全部 >/dev/null 2>&1 吞错；SQL 报错被当成 0 行）。恢复失败时
+#     把 pg_restore stderr 尾部写入 detail，不再盲查。所有字符串经 psql -v :'var' 绑定防引号注入。
+#  4) 临时库名含 PID 防同秒碰撞；日志目录 mktemp 唯一化并在 cleanup 清理；trap 安装于 main 内，
+#     纯函数 check_space / compute_status 可被单测 source 后直接调用（source 零副作用）。
+
 set -uo pipefail
 
 PG="${QHYC_PG_CONTAINER:-qhyc-timescaledb}"
 DB="${DR_DB:-futures}"
-PSQL="psql -U futures -d ${DB}"
 MIN_COVERAGE="${DR_MIN_COVERAGE:-0.99}"
-# 参与比对的关键表（覆盖 L1 行情层与 L2 后复权层）
 KEY_TABLES="${DR_KEY_TABLES:-l1_mkt.bar_5m,l1_mkt.bar_15m,l2_adj.bar_5m_ba,l0_raw.minute_bar}"
-TMPDB="dr_drill_$(date +%s)"
-IN_CONTAINER="/tmp/${TMPDB}.dump"
-HOST_DUMP="/home/ubuntu/qhyc_work/backup/drill/${TMPDB}.dump"
-T0=$(date +%s)
-
-mkdir -p "$(dirname "$HOST_DUMP")"
+PGDATA_DIR="${DR_PGDATA_DIR:-/var/lib/postgresql/data}"
+TMP_DIR="${DR_DUMP_DIR:-/tmp}"
 
 log() { echo "[dr_drill $(date -Is)] $*"; }
 
-cleanup() {
-    docker exec "$PG" dropdb -U futures --if-exists "$TMPDB" >/dev/null 2>&1
-    docker exec "$PG" rm -f "$IN_CONTAINER" >/dev/null 2>&1
-    rm -f "$HOST_DUMP"
+# 纯函数：双文件系统空间预检。返回 0=通过(stdout 空)，1=读数非法，2=某文件系统空间不足
+check_space() {
+    local db="${1:-}" free_tmp="${2:-}" free_pg="${3:-}"
+    if [[ ! "$db" =~ ^[0-9]+$ ]] || [[ ! "$free_tmp" =~ ^[0-9]+$ ]] || [[ ! "$free_pg" =~ ^[0-9]+$ ]]; then
+        echo "空间预检读数非非负整数: db=${db} free_tmp=${free_tmp} free_pgdata=${free_pg}"
+        return 1
+    fi
+    local dump_need=$(( db / 2 ))
+    local restore_need=$(( db * 3 / 2 ))
+    if [ "$free_tmp" -le "$dump_need" ]; then
+        echo "容器临时盘(${TMP_DIR})空间不足: need=${dump_need}B free=${free_tmp}B"
+        return 2
+    fi
+    if [ "$free_pg" -le "$restore_need" ]; then
+        echo "PG数据盘(${PGDATA_DIR})空间不足: need=${restore_need}B free=${free_pg}B（拒绝降阈值防写满生产盘）"
+        return 2
+    fi
+    echo ""
+    return 0
 }
-trap cleanup EXIT
 
-# ---------- 1. 空间预检 ----------
-DB_BYTES=$(docker exec "$PG" psql -U futures -d "$DB" -Atc \
-    "SELECT pg_database_size(current_database())")
-FREE_BYTES=$(df -B1 --output=avail / | tail -1)
-# dump（压缩后约 0.25×库）+ 恢复出来的库（约 1.0×库）+ 余量（0.25×库）
-NEED=$((DB_BYTES * 3 / 2))
-if [ "$FREE_BYTES" -lt "$NEED" ]; then
-    log "ABORT: 空间不足 need=${NEED}B free=${FREE_BYTES}B"
-    docker exec "$PG" $PSQL -q -c \
-        "INSERT INTO ops.dr_restore_drill (target, status, detail)
-         VALUES ('${KEY_TABLES}', 'fail', '空间不足，未执行恢复演练')" >/dev/null 2>&1
-    exit 2
+# 纯函数：综合状态 ok / degraded / fail。degraded 返回给 main 映射退出码 1
+compute_status() {
+    local dump_rc="${1:-1}" pre_ok="${2:-0}" post_ok="${3:-0}" restore_rc="${4:-1}" query_err="${5:-1}"
+    local ht_src="${6:-0}" ht_dst="${7:-0}" min_cov="${8:-0}" min_lim="${9:-0.99}"
+    if [ "$dump_rc" != "0" ] || [ "$pre_ok" != "1" ] || [ "$post_ok" != "1" ] \
+       || [ "$restore_rc" != "0" ] || [ "$query_err" != "0" ]; then
+        echo "fail"; return 0
+    fi
+    if [ "$ht_src" -le 0 ] || [ "$ht_dst" -ne "$ht_src" ]; then
+        echo "fail"; return 0
+    fi
+    if awk -v c="$min_cov" -v m="$min_lim" 'BEGIN{ exit !(c+0 < m+0) }'; then
+        echo "degraded"; return 0
+    fi
+    echo "ok"
+}
+
+# 单次 psql 标量查询（开启 ON_ERROR_STOP）；调用方必须检查 rc 与非负整数格式
+q_scalar() {
+    local dbname="$1" sql="$2"
+    docker exec "$PG" psql -U futures -d "$dbname" -v ON_ERROR_STOP=1 -Atc "$sql" 2>/dev/null
+}
+
+clean_err_tail() {
+    local f="$1"
+    [ -f "$f" ] || { echo ""; return 0; }
+    tail -n 6 "$f" 2>/dev/null | tr '\n\r' '  ' | tr "'" ' ' | cut -c1-450
+}
+
+main() {
+    local T0 TMPDB IN_CONTAINER LOG_DIR
+    T0=$(date +%s)
+    TMPDB="dr_drill_$(date +%s)_$$"
+    IN_CONTAINER="${TMP_DIR%/}/${TMPDB}.dump"
+    LOG_DIR=$(mktemp -d /tmp/dr_drill_logs.XXXXXX)
+
+    cleanup() {
+        docker exec "$PG" dropdb -U futures --if-exists "$TMPDB" >/dev/null 2>&1
+        docker exec "$PG" rm -f "$IN_CONTAINER" >/dev/null 2>&1
+        rm -rf "$LOG_DIR"
+    }
+    trap cleanup EXIT
+
+    record_fail() {
+        local msg="$1"
+        docker exec "$PG" psql -U futures -d "$DB" -v ON_ERROR_STOP=1 -q \
+            -v tgt="$KEY_TABLES" -v det="$msg" \
+            -c "INSERT INTO ops.dr_restore_drill (target, status, detail) VALUES (:'tgt', 'fail', :'det')" \
+            >"$LOG_DIR/insert_fail.log" 2>&1
+        local irc=$?
+        log "FAIL: ${msg} (insert_rc=${irc})"
+        if [ "$irc" -ne 0 ]; then
+            echo "[dr_drill] 严重：写入失败状态记录失败！$(clean_err_tail "$LOG_DIR/insert_fail.log")" >&2
+        fi
+        return 2
+    }
+
+    # 1) 双文件系统空间预检
+    local DB_BYTES FREE_TMP FREE_PG SP_RC SP_MSG
+    DB_BYTES=$(q_scalar "$DB" "SELECT pg_database_size(current_database())")
+    if [ $? -ne 0 ]; then
+        record_fail "读取源库 pg_database_size 失败（psql 非零退出）"
+        return 2
+    fi
+    FREE_TMP=$(docker exec "$PG" df -B1 "$TMP_DIR" 2>/dev/null | awk 'END{print $4}')
+    FREE_PG=$(docker exec "$PG" df -B1 "$PGDATA_DIR" 2>/dev/null | awk 'END{print $4}')
+    SP_MSG=$(check_space "$DB_BYTES" "$FREE_TMP" "$FREE_PG")
+    SP_RC=$?
+    if [ "$SP_RC" -ne 0 ]; then
+        record_fail "$SP_MSG"
+        return 2
+    fi
+    log "空间预检通过 db_bytes=${DB_BYTES}B tmp_free=${FREE_TMP}B pgdata_free=${FREE_PG}B"
+
+    # 2) 全量 dump（进容器内 TMP_DIR，写后由 cleanup 精确删除）
+    log "dump 开始 …（低优先级 nice/ionice）"
+    docker exec "$PG" nice -n 10 ionice -c2 -n7 pg_dump -U futures -Fc -d "$DB" -f "$IN_CONTAINER" \
+        >"$LOG_DIR/dump.log" 2>&1
+    local DUMP_RC=$?
+    if [ "$DUMP_RC" -ne 0 ]; then
+        record_fail "pg_dump 失败 rc=${DUMP_RC}: $(clean_err_tail "$LOG_DIR/dump.log")"
+        return 2
+    fi
+    local DUMP_BYTES
+    DUMP_BYTES=$(docker exec "$PG" stat -c %s "$IN_CONTAINER" 2>/dev/null || echo 0)
+    [[ "$DUMP_BYTES" =~ ^[0-9]+$ ]] || DUMP_BYTES=0
+    log "dump 完成 ${DUMP_BYTES}B"
+
+    # 3) 建临时库 + 扩展（全部检查退出码）
+    if ! docker exec "$PG" createdb -U futures "$TMPDB" >"$LOG_DIR/createdb.log" 2>&1; then
+        record_fail "createdb 失败: $(clean_err_tail "$LOG_DIR/createdb.log")"
+        return 2
+    fi
+    if ! docker exec "$PG" psql -U futures -d "$TMPDB" -v ON_ERROR_STOP=1 -q \
+        -c "CREATE EXTENSION IF NOT EXISTS timescaledb;" >"$LOG_DIR/ext.log" 2>&1; then
+        record_fail "临时库 CREATE EXTENSION timescaledb 失败: $(clean_err_tail "$LOG_DIR/ext.log")"
+        return 2
+    fi
+
+    # 4) 官方恢复流程：pre_restore 不过则直接 fail 不进入 restore
+    local PRE_OUT PRE_RC PRE_OK POST_OUT POST_RC POST_OK RESTORE_RC
+    PRE_OUT=$(docker exec "$PG" psql -U futures -d "$TMPDB" -v ON_ERROR_STOP=1 -Atc \
+        "SELECT timescaledb_pre_restore();" 2>"$LOG_DIR/pre.err")
+    PRE_RC=$?
+    PRE_OK=0
+    if [ "$PRE_RC" -eq 0 ] && [ "$(echo "$PRE_OUT" | tr -d '[:space:]')" = "t" ]; then PRE_OK=1; fi
+    if [ "$PRE_OK" -ne 1 ]; then
+        record_fail "timescaledb_pre_restore 未返回 true (rc=${PRE_RC}, out=${PRE_OUT}): $(clean_err_tail "$LOG_DIR/pre.err")"
+        return 2
+    fi
+
+    docker exec "$PG" nice -n 10 ionice -c2 -n7 pg_restore -U futures -d "$TMPDB" "$IN_CONTAINER" \
+        >"$LOG_DIR/restore.log" 2>&1
+    RESTORE_RC=$?
+
+    POST_OUT=$(docker exec "$PG" psql -U futures -d "$TMPDB" -v ON_ERROR_STOP=1 -Atc \
+        "SELECT timescaledb_post_restore();" 2>"$LOG_DIR/post.err")
+    POST_RC=$?
+    POST_OK=0
+    if [ "$POST_RC" -eq 0 ] && [ "$(echo "$POST_OUT" | tr -d '[:space:]')" = "t" ]; then POST_OK=1; fi
+
+    # 5) 逐表精确比对（最小覆盖率 + hypertable 数相等；查询报错记 QUERY_ERR=1 绝不默认 0 行）
+    local SRC_ROWS=0 DST_ROWS=0 DETAIL="" QUERY_ERR=0 MIN_COV="1.0000" MIN_COV_NUM="1.0000"
+    local t s d s_rc d_rc cov_t ht_src_raw ht_dst_raw HT_SRC HT_DST TOTAL_COV
+    for t in ${KEY_TABLES//,/ }; do
+        if [[ ! "$t" =~ ^[a-zA-Z0-9_]+\.[a-zA-Z0-9_]+$ ]]; then
+            QUERY_ERR=1
+            DETAIL="${DETAIL}非法表名:${t}; "
+            continue
+        fi
+        s=$(q_scalar "$DB" "SELECT count(*) FROM ${t}"); s_rc=$?
+        d=$(q_scalar "$TMPDB" "SELECT count(*) FROM ${t}"); d_rc=$?
+        if [ "$s_rc" -ne 0 ] || [ "$d_rc" -ne 0 ] || [[ ! "$s" =~ ^[0-9]+$ ]] || [[ ! "$d" =~ ^[0-9]+$ ]]; then
+            QUERY_ERR=1
+            s=0; d=0
+            DETAIL="${DETAIL}${t}:COUNT查询失败(s_rc=${s_rc},d_rc=${d_rc}); "
+        else
+            cov_t=$(awk -v s="$s" -v d="$d" 'BEGIN{ if (s>0) printf "%.4f", d/s; else if (d==0) printf "1.0000"; else printf "0.0000" }')
+            MIN_COV_NUM=$(awk -v m="$MIN_COV_NUM" -v c="$cov_t" 'BEGIN{ print (c<m ? c : m) }')
+            DETAIL="${DETAIL}${t}:${s}->${d}(cov=${cov_t}); "
+        fi
+        SRC_ROWS=$((SRC_ROWS + s)); DST_ROWS=$((DST_ROWS + d))
+    done
+    MIN_COV=$(awk -v m="$MIN_COV_NUM" 'BEGIN{ printf "%.4f", m }')
+
+    ht_src_raw=$(q_scalar "$DB" "SELECT count(*) FROM timescaledb_information.hypertables")
+    local hts_rc=$?
+    ht_dst_raw=$(q_scalar "$TMPDB" "SELECT count(*) FROM timescaledb_information.hypertables")
+    local htd_rc=$?
+    if [ "$hts_rc" -ne 0 ] || [ "$htd_rc" -ne 0 ] || [[ ! "$ht_src_raw" =~ ^[0-9]+$ ]] || [[ ! "$ht_dst_raw" =~ ^[0-9]+$ ]]; then
+        QUERY_ERR=1
+        HT_SRC=0; HT_DST=0
+        DETAIL="${DETAIL}hypertables计数失败; "
+    else
+        HT_SRC="$ht_src_raw"; HT_DST="$ht_dst_raw"
+    fi
+
+    TOTAL_COV=$(awk -v s="$SRC_ROWS" -v d="$DST_ROWS" 'BEGIN{ if (s>0) printf "%.4f", d/s; else print "0.0000" }')
+    local ELAPSED STATUS STATUS_INT
+    ELAPSED=$(( $(date +%s) - T0 ))
+    STATUS=$(compute_status "$DUMP_RC" "$PRE_OK" "$POST_OK" "$RESTORE_RC" "$QUERY_ERR" "$HT_SRC" "$HT_DST" "$MIN_COV" "$MIN_COVERAGE")
+
+    local FULL_DETAIL INS_RC
+    FULL_DETAIL="rc(dump/pre/post/restore)=${DUMP_RC}/${PRE_OK}/${POST_OK}/${RESTORE_RC}; min_cov=${MIN_COV} total_cov=${TOTAL_COV} min_req=${MIN_COVERAGE}; ${DETAIL} restore_err_tail=$(clean_err_tail "$LOG_DIR/restore.log")"
+
+    # psql :'var' 安全转义单引号，禁止注入或引号截断 SQL；写入失败必须非零退出
+    docker exec "$PG" psql -U futures -d "$DB" -v ON_ERROR_STOP=1 -q \
+        -v tgt="$KEY_TABLES" -v st="$STATUS" -v det="$FULL_DETAIL" \
+        -c "INSERT INTO ops.dr_restore_drill
+              (target, src_rows, restored_rows, coverage, hypertables_src, hypertables_dst,
+               elapsed_s, dump_bytes, status, detail)
+            VALUES (:'tgt', ${SRC_ROWS}, ${DST_ROWS}, ${MIN_COV}, ${HT_SRC}, ${HT_DST},
+                    ${ELAPSED}, ${DUMP_BYTES}, :'st', :'det')" >"$LOG_DIR/insert.log" 2>&1
+    INS_RC=$?
+    if [ "$INS_RC" -ne 0 ]; then
+        echo "[dr_drill] 严重：写入演练结果记录失败 rc=${INS_RC}！$(clean_err_tail "$LOG_DIR/insert.log")" >&2
+        return 2
+    fi
+
+    log "结果 status=${STATUS} min_cov=${MIN_COV} total_cov=${TOTAL_COV} 行 ${SRC_ROWS}->${DST_ROWS} hypertable ${HT_SRC}->${HT_DST} 耗时 ${ELAPSED}s"
+    case "$STATUS" in
+        ok)       STATUS_INT=0 ;;
+        degraded) STATUS_INT=1 ;;
+        *)        STATUS_INT=2 ;;
+    esac
+    return "$STATUS_INT"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+    exit $?
 fi
-
-# ---------- 2. 全量 dump ----------
-log "dump 开始 …（低优先级，避免与交易时段数据管线抢 IO）"
-docker exec "$PG" nice -n 10 ionice -c2 -n7 pg_dump -U futures -Fc -d "$DB" -f "$IN_CONTAINER" \
-    >/tmp/dr_drill_dump.log 2>&1
-if [ $? -ne 0 ]; then
-    log "dump 失败"
-    docker exec "$PG" $PSQL -q -c \
-        "INSERT INTO ops.dr_restore_drill (target, status, detail)
-         VALUES ('${KEY_TABLES}', 'fail', 'pg_dump 失败')" >/dev/null 2>&1
-    exit 2
-fi
-DUMP_BYTES=$(docker exec "$PG" stat -c %s "$IN_CONTAINER" 2>/dev/null || echo 0)
-log "dump 完成 ${DUMP_BYTES}B"
-
-# ---------- 3. 建临时库 ----------
-docker exec "$PG" dropdb -U futures --if-exists "$TMPDB" >/dev/null 2>&1
-docker exec "$PG" createdb -U futures "$TMPDB" >/dev/null 2>&1
-docker exec "$PG" psql -U futures -d "$TMPDB" -q -c "CREATE EXTENSION IF NOT EXISTS timescaledb;" \
-    >/dev/null 2>&1
-
-# ---------- 4. 官方恢复流程 ----------
-docker exec "$PG" psql -U futures -d "$TMPDB" -Atc "SELECT timescaledb_pre_restore();" \
-    >/dev/null 2>&1
-docker exec "$PG" nice -n 10 ionice -c2 -n7 pg_restore -U futures -d "$TMPDB" "$IN_CONTAINER" \
-    >/tmp/dr_drill_restore.log 2>&1
-RESTORE_RC=$?
-docker exec "$PG" psql -U futures -d "$TMPDB" -Atc "SELECT timescaledb_post_restore();" \
-    >/dev/null 2>&1
-
-# ---------- 5. 比对 ----------
-SRC_ROWS=0; DST_ROWS=0
-DETAIL=""
-for t in ${KEY_TABLES//,/ }; do
-    s=$(docker exec "$PG" psql -U futures -d "$DB" -Atc "SELECT count(*) FROM ${t}" 2>/dev/null | tr -d '[:space:]')
-    d=$(docker exec "$PG" psql -U futures -d "$TMPDB" -Atc "SELECT count(*) FROM ${t}" 2>/dev/null | tr -d '[:space:]')
-    [ -z "$s" ] && s=0; [ -z "$d" ] && d=0
-    SRC_ROWS=$((SRC_ROWS + s)); DST_ROWS=$((DST_ROWS + d))
-    DETAIL="${DETAIL}${t}:${s}->${d}; "
-done
-HT_SRC=$(docker exec "$PG" psql -U futures -d "$DB" -Atc "SELECT count(*) FROM timescaledb_information.hypertables" | tr -d '[:space:]')
-HT_DST=$(docker exec "$PG" psql -U futures -d "$TMPDB" -Atc "SELECT count(*) FROM timescaledb_information.hypertables" | tr -d '[:space:]')
-[ -z "$HT_SRC" ] && HT_SRC=0; [ -z "$HT_DST" ] && HT_DST=0
-
-COV=$(awk -v s="$SRC_ROWS" -v d="$DST_ROWS" 'BEGIN{ if (s>0) printf "%.4f", d/s; else print "0" }')
-ELAPSED=$(( $(date +%s) - T0 ))
-
-if [ "$RESTORE_RC" -ne 0 ] || [ "${HT_DST:-0}" -eq 0 ]; then
-    STATUS=fail
-elif awk -v c="$COV" -v m="$MIN_COVERAGE" 'BEGIN{ exit !(c+0 < m+0) }'; then
-    STATUS=degraded
-else
-    STATUS=ok
-fi
-
-docker exec "$PG" $PSQL -q -c \
-    "INSERT INTO ops.dr_restore_drill
-       (target, src_rows, restored_rows, coverage, hypertables_src, hypertables_dst,
-        elapsed_s, dump_bytes, status, detail)
-     VALUES ('${KEY_TABLES}', ${SRC_ROWS}, ${DST_ROWS}, ${COV}, ${HT_SRC}, ${HT_DST},
-             ${ELAPSED}, ${DUMP_BYTES}, '${STATUS}',
-             'restore_rc=${RESTORE_RC}; ${DETAIL}')" >/dev/null 2>&1
-
-log "结果 status=${STATUS} coverage=${COV} 行 ${SRC_ROWS}->${DST_ROWS} hypertable ${HT_SRC}->${HT_DST} 耗时 ${ELAPSED}s"
-
-case "$STATUS" in
-    ok)       exit 0 ;;
-    degraded) exit 1 ;;
-    *)        exit 2 ;;
-esac

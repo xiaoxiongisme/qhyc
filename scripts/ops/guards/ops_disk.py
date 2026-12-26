@@ -494,7 +494,7 @@ def _c_dr_restore_drill(c: Ctx) -> tuple[bool, str, str, str]:
     从未被处理。实测：schema 恢复到空库后 hypertable 数=0、通过父表查不到任何
     K 线；族级恢复 923 万行 → 18.9 万行。
     本守卫消费 scripts/ops/dr_restore_drill.sh 的演练记录：
-      * status=ok 且覆盖率 ≥ 99% 且 hypertable 数 > 0 且在 35 天内 → PASS；
+      * status=ok 且覆盖率 ≥ 99% 且 hypertables_dst == hypertables_src > 0 且在 35 天内 → PASS；
       * 有记录但失败 / 覆盖率不足 / 超期 → FAIL（block）；
       * 完全没有记录 → PASS（缺席由 OPS-DR-RESTORE-DRILL-PRESENT 以 warn 提示）。
     """
@@ -519,7 +519,8 @@ def _c_dr_restore_drill(c: Ctx) -> tuple[bool, str, str, str]:
     at = drilled_at if getattr(drilled_at, "tzinfo", None) else drilled_at.replace(tzinfo=_tz.utc)
     age_d = (now - at).total_seconds() / 86400.0
     cov_f = float(cov or 0)
-    ok = (str(status) == "ok" and cov_f >= 0.99 and int(ht_dst or 0) > 0 and age_d <= 35)
+    ok = (str(status) == "ok" and cov_f >= 0.99 and int(ht_src or 0) > 0
+          and int(ht_dst or 0) == int(ht_src or 0) and age_d <= 35)
     observed = (f"status={status} 覆盖率={cov_f:.4f} 行 {int(src or 0)}→{int(dst or 0)} "
                 f"hypertable {int(ht_src or 0)}→{int(ht_dst or 0)}")
     if ok:

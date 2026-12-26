@@ -18,7 +18,7 @@
 - `docker-compose.yml` 中 `scheduler` 服务带 `CLOUD_SYNC_ENABLED=1`，是本地「云→地」同步专用容器定义；
   云端调度器由 systemd `qhyc-scheduler` 运行 `python -m app.scheduler`，**不得误删该 compose 服务**。
 - `/opt/qhyc-ops/state` 仍被生产 `ops_monitor.py` 的 `LEGACY_STATE_DIR` 读取，**不得删除 `/opt/qhyc-ops/` 目录**。
-- DR 演练（`dr_restore_drill.sh`、`cron_dr_restore_drill`、DR 字典 target）在 DR 根因修复前一律保持原样。
+- DR 演练已于 CL-20261226-204 完成根因修复与收编：唯一执行入口为仓内 `scripts/ops/dr_restore_drill.sh`，crontab 经 `task_runner.py` 包装（节奏 `10 5 * * 0` 不变），字典 target 为 `scripts/ops/dr_restore_drill.sh`。
 - 既有 `archive/deprecated_20261129/`、`archive/deprecated_20261226/` 为更早批次的历史归档（以 `_probe_*` 诊断脚本为主），
   与本目录 Q3 `scripts/ops/attic/` 不冲突；后续新增 `scripts/ops` 一次性脚本统一走 Q3 → `attic/`。
 
@@ -73,7 +73,7 @@
 | `audit_chunk_baseline.py` | Q2 | 新压缩 chunk 补审并登记 ops.dq_chunk_baseline 的运维工具（DATA-CHUNK-BASELINE-PINNED 基线来源） |
 | `build_flow_gap_profile.py` | Q2 | 守卫修复提示指定的量能缺口画像手工生成工具（--apply 才写库） |
 | `diff_registry_vs_runtime.py` | Q2 | JobCatalog 声明 vs DB 字典 vs 运行时 _build_scheduler 三方差异手工对拍工具（S3 配套） |
-| `dr_restore_drill.sh` | Q2 | 仓内备份副本（按『选甲』今晚仓外 DR 脚本/crontab/DB target 不动，待 DR 根因修复后 Task #59 收编） |
+| `dr_restore_drill.sh` | Q2 | DR 恢复演练唯一执行脚本（CL-20261226-204 收编仓内 + task_runner；双盘空间预检、单表最小覆盖率、pre/post/restore/INSERT rc 全核验；外部原路径仅留转发 shim） |
 | `drill_portfolio_brake.py` | Q2 | 组合熔断事务内演练手工工具（change_log.py 帮助文案指定路径，零残留零推送） |
 | `fix_contract_daily_dq.py` | Q2 | 守卫 DATA-CONTRACT-DAILY-CLEAN 修复提示指定的手工修复脚本（--apply 才写库） |
 | `plf_mi_roll_rule.py` | Q2 | migration 118 注释指引的按需 PLF-MI 移仓规则手工查询工具 |
