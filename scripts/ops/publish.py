@@ -71,6 +71,20 @@ DEPLOY_MARK = ".deployed_sha"  # 生产仓库根，untracked；守卫 C5 读它
 #: 守护在途采集；重启 qhyc-api 前先抢同一把锁并持锁执行 restart，避免在途 fetch
 #: 被 docker restart 误杀成 exit 137（11-13 00:30 实证）。路径与 fetch cron 一致。
 FETCH_LOCK = "/tmp/fetch_1min.lock"
+#: CL-20261226-25（G-1）：热采集 cron_fetch_contract_hot 用另一把锁
+#: （/tmp/fetch_contract_hot.lock），此前重启只抢 FETCH_LOCK，导致 12-26 02:20
+#: 发布重启把在途热采集撞成 exit 137。重启 api 必须同时持两把锁。
+FETCH_HOT_LOCK = "/tmp/fetch_contract_hot.lock"
+
+#: G-1 预跑门禁 staging 目录：宿主路径在 /app/runtime 的 bind mount 源下，
+#: 因此同一个 qhyc-api 容器内可通过 /app/runtime/staging/<name> 直接访问。
+STAGE_HOST_ROOT = "/home/ubuntu/qhyc_work/share/runtime/staging"
+STAGE_CONTAINER_ROOT = "/app/runtime/staging"
+#: -m 自动暂存白名单：只允许已知源码目录 + 源码扩展名，杜绝 git add -A 把杂物入库。
+AUTO_ADD_DIRS = ("app/", "scripts/", "tests/", "migrations/", ".github/",
+                 "config/", "docs/")
+AUTO_ADD_SUFFIXES = {".py", ".sql", ".sh", ".yml", ".yaml", ".toml", ".ini",
+                     ".cfg", ".md"}
 
 #: compose 里 bind 到**单个文件**的挂载（源路径 basename 带扩展名）。
 #: 这些路径若被误建成目录，docker restart 会直接失败并把容器留在 Exited。
@@ -94,6 +108,108 @@ def _run(cmd: list[str], cwd: Path | None = None, check: bool = True,
 
 def _ssh(script: str, check: bool = True, timeout: int = 120) -> str:
     return _run(["ssh", PROD_HOST, script], check=check, timeout=timeout)
+
+
+def _ssh_rc(script: str, timeout: int = 120) -> tuple[int, str]:
+    """执行远端脚本并显式带回 returncode（防坑 #9：rc 被吞成假绿）。"""
+    p = subprocess.run(["ssh", PROD_HOST, script],
+                       capture_output=True, text=True, timeout=timeout)
+    return p.returncode, (p.stdout or "") + (p.stderr or "")
+
+
+def _is_auto_addable(path: str) -> bool:
+    """判断未跟踪路径是否属于 -m 可自动纳入的源码白名单（纯函数）。"""
+    if not path or path.startswith("/") or ".." in path.split("/"):
+        return False
+    if "\\" in path:
+        return False
+    if path == "conftest.py":
+        return True
+    if not any(path.startswith(d) for d in AUTO_ADD_DIRS):
+        return False
+    dot = path.rfind(".")
+    if dot < 0:
+        return False
+    return path[dot:].lower() in AUTO_ADD_SUFFIXES
+
+
+def _plan_auto_add(untracked: list[str]) -> tuple[list[str], list[str]]:
+    """把未跟踪文件清单分成（自动 git add 列表, 拒绝自动提交列表）。"""
+    auto = sorted({p for p in untracked if _is_auto_addable(p)})
+    refused = sorted({p for p in untracked if not _is_auto_addable(p)})
+    return auto, refused
+
+
+def _build_restart_cmd(container: str = API_CONTAINER) -> str:
+    """构造同时持有冷、热采集锁的 api 重启命令（固定加锁顺序，防死锁）。"""
+    return (
+        f"flock -x -w 600 {FETCH_LOCK} -c "
+        f"\"flock -x -w 600 {FETCH_HOT_LOCK} -c 'docker restart {container}'\""
+    )
+
+
+def _cleanup_staging_worktree(host_dir: str) -> None:
+    """清理 staging worktree；容器测试残留的 uid=10001 文件用 sudo 兜底。"""
+    if (not host_dir.startswith(STAGE_HOST_ROOT + "/pre_")
+            or "/" in host_dir[len(STAGE_HOST_ROOT + "/pre_"):]):
+        raise ValueError(f"非法 staging 清理路径，拒绝 rm：{host_dir}")
+    _ssh(f"git -C {PROD_REPO} worktree remove --force {host_dir}", check=False)
+    _ssh(f"if [ -d {host_dir} ]; then sudo rm -rf {host_dir}; fi "
+         f"&& git -C {PROD_REPO} worktree prune", check=False, timeout=180)
+
+
+def _run_staging_pytest_gate(full_sha: str) -> None:
+    """在 git pull 之前，于生产宿主的隔离 worktree 中对候选提交全量跑 pytest。
+
+    任一步失败（含 app 导入路径未指向 staging、pytest 非 0、超时）都会抛
+    RuntimeError，使调用方在**生产工作树未改动**的状态下中止发布。
+    """
+    if len(full_sha) != 40 or any(c not in "0123456789abcdefABCDEF" for c in full_sha):
+        raise ValueError(f"非法提交 sha：{full_sha!r}")
+    sha = full_sha.lower()
+    name = f"pre_{sha[:12]}"
+    host_dir = f"{STAGE_HOST_ROOT}/{name}"
+    cont_dir = f"{STAGE_CONTAINER_ROOT}/{name}"
+    _cleanup_staging_worktree(host_dir)
+    try:
+        rc, out = _ssh_rc(
+            f"git -C {PROD_REPO} worktree add --detach {host_dir} {sha}",
+            timeout=180)
+        if rc != 0:
+            raise RuntimeError(f"创建 staging worktree 失败：\n{out[-2000:]}")
+        # web/dist 被 gitignore，宿主仓库没有，从运行中容器拷入以满足前端产物守卫。
+        rc, out = _ssh_rc(
+            f"docker cp {API_CONTAINER}:/app/web/dist {host_dir}/web/dist "
+            f"&& chmod -R a+rwX {host_dir}",
+            timeout=180)
+        if rc != 0:
+            raise RuntimeError(f"staging 初始化（web/dist/权限）失败：\n{out[-2000:]}")
+
+        rc, out = _ssh_rc(
+            f"docker exec -w {cont_dir} -e PYTHONPATH={cont_dir} "
+            f"-e PYTHONDONTWRITEBYTECODE=1 {API_CONTAINER} "
+            "python -c 'import app, pathlib, sys; "
+            "p=str(pathlib.Path(app.__file__).resolve()); "
+            "assert p.startswith(sys.argv[1] + \"/\"), (p, sys.argv[1]); "
+            "print(\"STAGE_APP_OK\", p)' " + cont_dir,
+            timeout=120)
+        if rc != 0:
+            raise RuntimeError(f"staging app 导入路径校验失败（未指向 staging）：\n{out[-2000:]}")
+
+        print(f"  开始 staging 全量 pytest（候选 {sha[:7]}）……")
+        rc, out = _ssh_rc(
+            f"docker exec -w {cont_dir} -e PYTHONPATH={cont_dir} "
+            f"-e PYTHONDONTWRITEBYTECODE=1 {API_CONTAINER} "
+            "python -m pytest tests -q -p no:cacheprovider --tb=short",
+            timeout=1800)
+        tail = out[-3500:]
+        print("  " + "\n  ".join(tail.strip().splitlines()[-8:]))
+        if rc != 0:
+            raise RuntimeError(f"staging pytest 失败（rc={rc}），已中止 pull：\n{tail}")
+        if " passed" not in out:
+            raise RuntimeError(f"staging pytest 输出无 passed 汇总，疑似空跑假绿：\n{tail}")
+    finally:
+        _cleanup_staging_worktree(host_dir)
 
 
 def _drain_minute_pipeline(timeout: int = 420) -> bool:
@@ -162,7 +278,10 @@ def _api_preflight() -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("-m", "--message", help="提交信息（给出则执行 git add -A + commit）")
+    ap.add_argument("-m", "--message",
+                    help="提交信息（git add -u + 白名单新源码自动 add 后 commit；白名单外未跟踪文件拒绝）")
+    ap.add_argument("--emergency-skip-staging-test", action="store_true",
+                    help="紧急故障通道：跳过 staging worktree pytest 门禁（事后须补台账说明）")
     ap.add_argument("--check", action="store_true", help="只检查，不做任何改动")
     ap.add_argument("--allow-dirty", action="store_true",
                     help="允许本地有未提交改动（只推送已有提交；不推荐）")
@@ -179,8 +298,27 @@ def main() -> int:
         if a.check:
             print("--check 与 -m 不能同时用")
             return 1
-        _run(["git", "-C", str(REPO), "add", "-A"])
-        _run(["git", "-C", str(REPO), "commit", "-m", a.message], check=False)
+        # CL-20261226-25：去掉裸 git add -u 之外的 -A；commit 失败必须中止（坑 #9）。
+        raw = _run(["git", "-C", str(REPO), "ls-files", "--others",
+                    "--exclude-standard", "-z"])
+        untracked = [p for p in raw.split("\0") if p]
+        auto, refused = _plan_auto_add(untracked)
+        if refused:
+            print("✗ 存在白名单外的未跟踪文件，拒绝 -m 自动提交（防杂物/产物混入仓库）：")
+            for p in refused:
+                print(f"   - {p}")
+            print("  请移出仓库、加入 .gitignore，或确认后先手工 git add 再跑发布。")
+            return 1
+        _run(["git", "-C", str(REPO), "add", "-u"])
+        if auto:
+            _run(["git", "-C", str(REPO), "add", "--", *auto])
+            print(f"自动纳入 {len(auto)} 个白名单新文件：{auto[:5]}{'...' if len(auto) > 5 else ''}")
+        staged = _run(["git", "-C", str(REPO), "diff", "--cached",
+                       "--name-only"]).strip()
+        if staged:
+            _run(["git", "-C", str(REPO), "commit", "-m", a.message], timeout=180)
+        else:
+            print("无已暂存改动可提交（只推送已有提交）")
     dirty = _run(["git", "-C", str(REPO), "status", "--porcelain", "-uno"]).strip()
     if dirty and not a.allow_dirty:
         print("⚠ 本地有未提交的已跟踪改动，先提交（或用 -m 自动提交）：")
@@ -284,6 +422,28 @@ def main() -> int:
     mark_before = _ssh(f"cd {PROD_REPO} && head -1 {DEPLOY_MARK} 2>/dev/null",
                        check=False).strip()
 
+    # ---- 4.8) G-1 staging pytest 门禁：pull 前用候选提交隔离预跑，红则不 pull ----
+    _banner("4.8 候选提交 staging pytest 预跑门禁")
+    prod_head_full = _ssh(f"cd {PROD_REPO} && git rev-parse HEAD").strip()
+    cand_full = _ssh(f"cd {PROD_REPO} && git rev-parse origin/{a.branch}").strip().lower()
+    local_full = _run(["git", "-C", str(REPO), "rev-parse", "HEAD"]).strip().lower()
+    if cand_full != local_full:
+        print(f"✗ 生产 fetch 到的 origin/{a.branch}={cand_full[:12]} 与本地 HEAD "
+              f"{local_full[:12]} 不一致（可能存在并发推送/分支错位），拒绝 pull")
+        return 1
+    if prod_head_full == cand_full:
+        print(f"生产 HEAD 已是候选 {cand_full[:7]}，无新代码落盘 → 跳过预跑")
+    elif a.emergency_skip_staging_test:
+        print("⚠ 已显式指定 --emergency-skip-staging-test：本次跳过 staging pytest "
+              "（仅应急通道，事后必须补 ops.change_log 登记）")
+    else:
+        try:
+            _run_staging_pytest_gate(cand_full)
+        except (RuntimeError, ValueError) as exc:
+            print(f"✗ staging pytest 门禁未通过（生产工作树未 pull）：{exc}")
+            return 1
+        print("  staging 全量 pytest 通过，放行生产 pull")
+
     # ---- 5) 拉取 + 比对 ----
     _banner("5/6 生产 pull")
     changed = _ssh(f"cd {PROD_REPO} && "
@@ -353,14 +513,12 @@ def main() -> int:
             print("  必须在 24h 内在 ops.change_log 补登记并安排重启；"
                   "次日 09:00 一致性守卫 C4 会报 DRIFT")
         else:
-            # ★ CL-20261113-02：重启前先抢 fetch 锁。flock -x 会阻塞到锁空闲
-            # （fetch 在途时），随后持锁执行 docker restart，保证重启期间无 fetch
-            # 在跑——避免在途 fetch 被误杀成 exit 137 的严重 jobfail 误报
-            # （11-13 00:30 实证）。fetch 单轮 ≤3min，故 600s 足够；持锁期间至多
-            # 一轮 fetch tick 因 flock -n 跳过（预期内、部署窗口内已降级）。
+            # ★ CL-20261113-02 + CL-20261226-25：重启前先抢冷、热两把 fetch 锁。
+            # 嵌套 flock -x -w 600 阻塞到两把锁均空闲后，持双锁执行 docker restart，
+            # 避免在途冷采集或热采集被误杀成 exit 137（12-26 02:20 热采集实证）。
             out = _ssh(
-                f"flock -x {FETCH_LOCK} -c 'docker restart {API_CONTAINER}'",
-                timeout=600,
+                _build_restart_cmd(API_CONTAINER),
+                timeout=1500,
             ).strip()
             print(f"  {API_CONTAINER} restart（已先等 fetch 锁）-> {out}")
             st = _ssh(f"docker ps --filter name={API_CONTAINER} --format "

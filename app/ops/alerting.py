@@ -1025,6 +1025,17 @@ def _check_push_fallback(session, cfg: AlertConfig) -> list[dict]:
                      "告警链路已接线，填入 URL 即自动降级生效；见 CL-20261110-06。")}]
 
 
+def _offsite_age_days(st: dict) -> int:
+    """异地备份年龄（天）：0 是真实值必须保留，仅缺失/None/非法值回落 999。"""
+    v = st.get("offsite_age_days")
+    if v is None:
+        return 999
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 999
+
+
 def _check_backup_capacity(session, cfg: AlertConfig) -> list[dict]:
     """周全量备份容量与状态（CL-20261112-06 P1，CL-20261112-08 改为对账式）。
 
@@ -1057,7 +1068,8 @@ def _check_backup_capacity(session, cfg: AlertConfig) -> list[dict]:
     copies = int(st.get("copies") or 0)
     remote = bool(st.get("remote_configured"))
     off_cp = int(st.get("offsite_copies") or 0)
-    off_age = int(st.get("offsite_age_days") or 999)
+    # CL-20261226-26：0 是合法天数，不能用 or 999（0 or 999 = 999 假超期显示）
+    off_age = _offsite_age_days(st)
     if total > float(cfg.backup_max_total_gb):
         problems.append("dump 总量 {0:.1f}G 超上限 {1:.0f}G".format(
             total, cfg.backup_max_total_gb))

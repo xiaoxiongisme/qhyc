@@ -409,6 +409,17 @@ def _c_data_disk_safe(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, label, " / ".join(obs), "；".join(bad)
 
 
+def _offsite_age_days(st: dict) -> int:
+    """异地备份年龄（天）：0 是真实值必须保留，仅缺失/None/非法值回落 999。"""
+    v = st.get("offsite_age_days")
+    if v is None:
+        return 999
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return 999
+
+
 def _c_backup_capacity_safe(c: Ctx) -> tuple[bool, str, str, str]:
     """备份不得把系统盘撑爆，且状态必须可见（CL-20261112-06 P1）。
 
@@ -453,7 +464,8 @@ def _c_backup_capacity_safe(c: Ctx) -> tuple[bool, str, str, str]:
             remote = bool(st.get("remote_configured"))
             relay = bool(st.get("relay_mode"))
             off_cp = int(st.get("offsite_copies") or 0)
-            off_age = int(st.get("offsite_age_days") or 999)
+            # CL-20261226-26：0 是合法天数，不能用 or 999（0 or 999 = 999 假超期显示）
+            off_age = _offsite_age_days(st)
             obs.append(f"dump总量={total:.1f}G/{max_total:.0f}G 可用={free:.1f}G"
                        f" 云端={copies}份 异地={off_cp}份/{off_age}天前"
                        f"{'（中转模式）' if relay else ''}")
