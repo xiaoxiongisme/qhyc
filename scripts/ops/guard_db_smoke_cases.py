@@ -95,7 +95,8 @@ TABLE_OV = {'public.v5x_signal_log': {'action': "'OPEN'",
                       'volume': '10',
                       'symbol': "'RB888'"}}
 
-NOISY_DEL = ['ops.scheduled_task',
+NOISY_DEL = ['l0_raw.minute_bar',  # CL-20261226-204：基座自动造数(ts=now())在非交易时段跑 smoke 会残留为 offhours 行
+           'ops.scheduled_task',
  'ops.scheduled_task_run',
  'ops.invariant_run',
  'ops.invariant_check',

@@ -192,6 +192,12 @@ class TestDrGuardsAndConsolidationContract(unittest.TestCase):
         self.assertIn("schedule = '10 5 * * 0'", m)
         self.assertNotIn("ALTER", m.upper())
 
+    def test_smoke_noisy_del_cleans_auto_minute_bar_baseline(self):
+        # 根因回归：smoke 基座自动给每表插 ts=now() 行并先 commit，NOISY_DEL 随后才清理；
+        # 若 minute_bar 不在 NOISY_DEL，周日/夜间运行 smoke 时基座行本身即 offhours 污染全部用例。
+        from scripts.ops.guard_db_smoke_cases import NOISY_DEL
+        self.assertIn("l0_raw.minute_bar", NOISY_DEL)
+
 
 if __name__ == "__main__":
     unittest.main()
