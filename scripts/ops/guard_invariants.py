@@ -196,6 +196,7 @@ from scripts.ops.guards.ops import (  # noqa: F401
     _c_ops_guard_modular_wired,
     _c_ops_collect_concurrency_bounded,
     _c_ops_guard_split_ast_complete,
+    _c_ops_shadow_l2_boundary,
 )
 from scripts.ops.guards.research import (  # noqa: F401
     _c_s2_manual_isolated,
@@ -1129,6 +1130,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-GUARD-MODULAR-WIRED", "守卫按域拆模块接线与死脚本归档（CL-20261226-11）", "block", _c_ops_guard_modular_wired),
     ("OPS-COLLECT-CONCURRENCY-BOUNDED", "采集并发度上界与并发抓取/串行落库结构（CL-20261226-12）", "block", _c_ops_collect_concurrency_bounded),
     ("OPS-GUARD-SPLIT-AST-COMPLETE", "守卫域模块 AST 顶层节点 100% 覆盖与注册一一对应（CL-20261226-14）", "block", _c_ops_guard_split_ast_complete),
+    ("OPS-SHADOW-L2-BOUNDARY", "L2 后复权影子对拍隔离性与 5 交易日样本进度（CL-20261226-18）", "block", _c_ops_shadow_l2_boundary),
     # CL-20261226-13 · 守卫同族全表扫一次清零
     ("DATA-CHUNK-BASELINE-PINNED", "守卫 chunk 生命周期分层与压缩块基线钉住（CL-20261226-13）", "block", _c_data_chunk_baseline_pinned),
 ]

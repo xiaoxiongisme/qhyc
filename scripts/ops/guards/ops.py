@@ -2225,3 +2225,46 @@ def _c_ops_guard_split_ast_complete(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append(f"域函数与注册不对齐 def_only={only_def[:3]} reg_only={only_reg[:3]}")
     obs = f"modules={len([p for p in sorted(gdir.glob('*.py')) if p.name not in ('__init__.py','common.py','aggregate.py')])} funcs={len(seen)} registered={len(gi.INVARIANTS)} dup={len(dup)}"
     return (not bad), label, obs, "; ".join(bad)
+
+
+def _c_ops_shadow_l2_boundary(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-18：L2 后复权影子对拍隔离性与样本进度（方案一 5 交易日门槛）。
+
+    只钉隔离性与进度，不把「尚未满 5 个交易日」误判为 FAIL：
+    ① 影子脚本对拍阶段必须只读、写入目标仅限 shadow_cl18.l2_recon_log；
+    ② 影子脚本不得含任何 l2_adj.* 生产写操作；
+    ③ 输出连续全等天数 streak/5，满门槛后由用户拍板是否优化 SP/压缩策略。
+    """
+    label = "L2 后复权影子对拍隔离性与样本进度（CL-20261226-18）"
+    root = Path(__file__).resolve().parents[2]
+    script = root / "scripts/ops/shadow_l2_recon.py"
+    bad: list[str] = []
+    if not script.is_file():
+        bad.append("shadow_l2_recon.py 缺失")
+    else:
+        src = script.read_text(encoding="utf-8")
+        if "SET TRANSACTION READ ONLY" not in src:
+            bad.append("对拍阶段未设只读事务")
+        if "shadow_cl18.l2_recon_log" not in src:
+            bad.append("影子日志写入目标缺失")
+        for forbidden in ("INSERT INTO l2_adj", "UPDATE l2_adj", "DELETE FROM l2_adj", "DROP TABLE l2_adj"):
+            if forbidden in src.upper():
+                bad.append(f"影子脚本含生产写操作 {forbidden}")
+    exists = bool(c.scalar("SELECT to_regclass('shadow_cl18.l2_recon_log') IS NOT NULL"))
+    if not exists:
+        bad.append("shadow_cl18.l2_recon_log 不存在")
+    streak, rows_n = 0, 0
+    if exists:
+        rows = c.rows("""
+            SELECT as_of_date, count(*) AS n,
+                   count(*) FILTER (WHERE bitwise_equal) AS eq
+            FROM shadow_cl18.l2_recon_log GROUP BY 1 ORDER BY 1 DESC
+        """)
+        rows_n = len(rows)
+        for r in rows:
+            if r[1] == 4 and r[2] == 4:
+                streak += 1
+            else:
+                break
+    obs = f"isolation=Y streak={streak}/5 sampled_days={rows_n} ready={streak >= 5}"
+    return (not bad), label, obs, "; ".join(bad)
