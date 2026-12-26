@@ -77,5 +77,7 @@
 | `fix_contract_daily_dq.py` | Q2 | 守卫 DATA-CONTRACT-DAILY-CLEAN 修复提示指定的手工修复脚本（--apply 才写库） |
 | `plf_mi_roll_rule.py` | Q2 | migration 118 注释指引的按需 PLF-MI 移仓规则手工查询工具 |
 | `rebuild_l1_grid.py` | Q2 | migration 067 报错文案与 app/core/config.py 注释指定的历史 L1 网格手工重建工具 |
+| `import_ledger_shadow.py` | Q2 | 第5批细项6：券商权益/持仓 CSV 或手工权益原子导入 `ledger_*_shadow` 影子表（AST 测试硬锁禁止写实盘表） |
+| `ledger_shadow_eval.py` | Q2 | 第5批细项6：`brake_scalar` 实验组影子计算与旧参考曲线对拍（只读 DB，满20日仅给待拍板状态绝不自动激活） |
 | `normalize_single_side_caliber.py` | Q3 | 历史一次性口径归一/指数层修复脚本（已完成且带备份/审计表留证），本次 git mv 入 attic 观察 1 个发布周期 |
 | `repair_index_layer.py` | Q3 | 历史一次性口径归一/指数层修复脚本（已完成且带备份/审计表留证），本次 git mv 入 attic 观察 1 个发布周期 |
