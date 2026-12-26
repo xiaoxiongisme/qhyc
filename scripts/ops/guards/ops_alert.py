@@ -520,6 +520,8 @@ def _c_deploy_mark_head(c: Ctx) -> tuple[bool, str, str, str]:
     tail-41 取后 41 行恰好留下旧首行），C5 永远漂移。修复=先把旧内容裁到 40 行
     再 prepend 新首行。本守卫静态钉死正确写法，行为层由 check_git_prod_sync C5 覆盖。
     """
+    import ast  # noqa: PLC0415
+
     label = "部署标记满额时仍写新首行（head -n 40 prepend，非 tail-41）"
     p = Path(__file__).resolve().parents[2] / "scripts" / "ops" / "publish.py"
     src = p.read_text(encoding="utf-8", errors="ignore") if p.is_file() else ""
@@ -528,14 +530,39 @@ def _c_deploy_mark_head(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("publish.py 未用 head -n 40 裁剪旧标记（满额时会丢新首行）")
     if "| tail -n 41 > {DEPLOY_MARK}.tmp" in src:
         bad.append("publish.py 仍用旧的 tail-41 写法（CL-20261209-11 已证伪）")
-    # 用不含转义的锚点：写入命令必须同时含 {head}（新首行）与 printf，
-    # 避免 f-string 里 \\n 的反斜杠层级在守卫/源码两处写法不一致造成假 FAIL。
-    write_line = next((ln for ln in src.splitlines() if "{head}" in ln and "printf" in ln), "")
-    if not write_line:
-        bad.append("publish.py 未把 {head} 用 printf 写在新首行")
+    # CL-20261226-203：升级为 AST + 真实函数行为断言（不再用脆弱 "{head}" 子串匹配）。
+    # 1) AST 断言 .deployed_sha 首行 printf 写入的是 40 位完整变量 head_full（非 7 位 head）
+    printf_names: set[str] = set()
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.JoinedStr):
+            consts = "".join(v.value for v in node.values
+                             if isinstance(v, ast.Constant) and isinstance(v.value, str))
+            if "printf" in consts:
+                printf_names |= {v.value.id for v in node.values
+                                 if isinstance(v, ast.FormattedValue)
+                                 and isinstance(v.value, ast.Name)}
+    if "head_full" not in printf_names:
+        bad.append(f"publish.py printf 写入未用完整 head_full（AST 见变量={sorted(printf_names)}）")
+    # 2) 行为断言：真实加载 publish.py 纯函数，直接验证「SHA+时间戳整行」不会误判未收口
+    behav_ok = False
+    try:
+        pub = _load_script_module("qhyc_publish_mark_guard", "scripts/ops/publish.py")
+        h1 = "cb526f2a067ed71ebd9856bf14c5f04be63f03a7"
+        h2 = "ad494065844353ec4246f0539cbb04756485621b"
+        checks = [
+            pub._is_deploy_mark_pending(f"{h1} 2026-12-26T15:06:43Z\n", h1) is False,
+            pub._is_deploy_mark_pending(f"{h1[:7]} 2026-12-26T15:06:43Z\n", h1) is False,
+            pub._is_deploy_mark_pending(f"{h1} 2026-12-26T15:06:43Z\n", h2) is True,
+            pub._is_deploy_mark_pending("", h1) is True,
+        ]
+        behav_ok = all(checks)
+        if not behav_ok:
+            bad.append(f"_is_deploy_mark_pending 行为断言失败: {checks}")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"加载 publish.py 行为断言异常: {type(exc).__name__}: {exc}")
     obs = (f"head40={'head -n 40 {DEPLOY_MARK}' in src} "
            f"old_tail41={'| tail -n 41 > {DEPLOY_MARK}.tmp' in src} "
-           f"write_line={bool(write_line)}")
+           f"ast_head_full={'head_full' in printf_names} behav_ok={behav_ok}")
     return not bad, label, obs, "" if not bad else "；".join(bad)
 
 
