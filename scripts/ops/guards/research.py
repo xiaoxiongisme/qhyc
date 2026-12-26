@@ -273,33 +273,9 @@ def _c_s2_report_price_guard(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "读取失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
 
-def _c_s2_flat_start(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261213-09：明早按空仓开始——历史 SIM 幽灵 plan 必须清场。
-
-    实证 2026-12-13：9 个 S2 SIM plan 仍 OPEN（12-07~12-11，FG/OI/I/EB/SS/SM/RM/M/SF），
-    对应 execution_order FILLED 但无真实成交（全 channel=SIM）。用户拍板历史信号不再推送、
-    明早按空仓开始。断言此刻：five_min_exit_plan 无 OPEN/EXIT_PENDING 的 S2 计划，
-    且 manual_trading.position 无在场人工持仓（本就为空）。窗口=当前态，不靠时间衰减。
-    """
-    label = "空仓重启：无在场SIM plan与人工持仓"
-    try:
-        plans = c.rows("""
-            SELECT count(*) FROM five_min_exit_plan
-            WHERE status IN ('OPEN','EXIT_PENDING')
-        """)
-        positions = c.rows("""
-            SELECT count(*) FROM manual_trading.position
-            WHERE status IN ('OPEN','EXIT_PENDING')
-        """)
-        n_plan = int(plans[0][0]) if plans else -1
-        n_pos = int(positions[0][0]) if positions else -1
-        ok = n_plan == 0 and n_pos == 0
-        obs = f"open_plan={n_plan}/open_pos={n_pos}"
-        detail = "空仓确认" if ok else (
-            f"仍有 {n_plan} 个在场SIM plan、{n_pos} 个在场人工持仓（应清场）")
-        return ok, label, obs, detail
-    except Exception as exc:  # noqa: BLE001
-        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+# CL-20261226-27：一次性空仓验收断言 S2-FLAT-START（原 _c_s2_flat_start）已退役，
+# 不再作为常驻 block 守卫（正常 S2 持仓期会误报）。历史源码与验收记录见
+# git 092045e:scripts/ops/guards/research.py 及 ops.change_log CL-20261214-03。
 
 
 def _c_s2_boundary_bar_window(c: Ctx) -> tuple[bool, str, str, str]:

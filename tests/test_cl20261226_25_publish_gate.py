@@ -66,6 +66,7 @@ def test_staging_gate_happy_path(monkeypatch):
     joined = "\n".join(calls)
     assert "worktree add --detach" in joined
     assert "/app/web/dist" in joined
+    assert "config/cloud.yaml" in joined
     assert "app.__file__" in joined
     assert "python -m pytest tests" in joined
     assert cleanups[0] == cleanups[-1]  # 首尾都清理（幂等）

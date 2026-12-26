@@ -378,10 +378,10 @@ def _c_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
         读取，且 'unknown' 不是 5 段 cron。谁"顺手补一条合法 cron"，双跑就静默
         变单跑，11:15 / 14:15 两根非整点 bar 永远不被评估（CL-20261108-28 栽过）。
 
-    断言三面（都是「此刻可判」）：
-      1. 两个扫描作业的字典值 == 由 `SCAN_MINUTES` 推出的 crontab（同源，不另抄）；
-      2. `scheduler.py` 里 fusion 的 `minute="5,35"` 字面量必须与 `SCAN_MINUTES`
-         一致 —— 否则有人改了常量却没改代码，两边会再次分叉；
+    断言四面（都是「此刻可判」；CL-20261226-28 起 V3.4 fusion_scan 正式退役）：
+      1. `v5x_scan` 的字典值 == 由 `SCAN_MINUTES` 推出的 crontab（同源，不另抄）；
+      2. 退役的 `fusion_scan` 在 `ops.scheduled_task.enabled=false` 且 `scheduler.py`
+         无 `add_job(id='fusion_scan')`（反向钉死退役，防回流双跑）；
       3. `v5x_snapshot` 必须登记、executor 非 apscheduler、schedule 保持惰性
          （非 5 段 cron）、且 `meta.code_cron` 非空 —— 意图不能丢。
          刻意不写 `5 15 * * 1-5`：`from_crontab` 的星期位 0=周一，`1-5` 会被
@@ -399,7 +399,9 @@ def _c_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
     bad: list[str] = []
     observed: list[str] = []
     scan_cron = ",".join(str(m) for m in SCAN_MINUTES) + " * * * *"
-    expected = {"fusion_scan": scan_cron, "v5x_scan": scan_cron}
+    # CL-20261226-28：V3.4 fusion_scan 正式退役，只保留 v5x_scan 的节奏对齐要求；
+    # fusion_scan 改为反向断言「字典停用 + 代码无注册」，防止退役后回流双跑。
+    expected = {"v5x_scan": scan_cron}
 
     rows = c.rows(
         "SELECT task_id, coalesce(schedule,''), executor, coalesce(meta->>'code_cron','') "
@@ -416,14 +418,18 @@ def _c_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
         if have.strip() != want:
             bad.append(f"{tid} 字典 schedule={have!r} != 代码期望 {want!r}")
 
-    # 代码侧：fusion_scan 那个 add_job 的 minute 字面量必须与 SCAN_MINUTES 同源
-    # （按 id 精确定位，不能扫全文件 —— 文件里有几十个 CronTrigger，取到别的作业
-    #   的 minute='35' 会得到假 FAIL）
+    fusion_row = c.rows(
+        "SELECT enabled FROM ops.scheduled_task WHERE task_id = 'fusion_scan'")
+    fusion_enabled = bool(fusion_row[0][0]) if fusion_row else None
+    observed.append(f"fusion_scan.enabled={fusion_enabled!r}")
+    if fusion_enabled is not False:
+        bad.append("退役作业 fusion_scan 在 ops.scheduled_task 未停用(enabled!=false)")
+
     try:
         src = (Path(__file__).resolve().parents[2] / "app" / "scheduler.py").read_text(
             encoding="utf-8")
         tree = ast.parse(src)
-        fusion_minutes = None
+        fusion_add_jobs = 0
         for n in ast.walk(tree):
             if not isinstance(n, ast.Call):
                 continue
@@ -433,21 +439,11 @@ def _c_schedule_parity(c: Ctx) -> tuple[bool, str, str, str]:
                 continue
             kws = {kw.arg: kw.value for kw in n.keywords if kw.arg}
             idv = kws.get("id")
-            if not (isinstance(idv, ast.Constant) and idv.value == "fusion_scan"):
-                continue
-            trig = kws.get("trigger")
-            if isinstance(trig, ast.Call):
-                for kw in trig.keywords:
-                    if kw.arg == "minute":
-                        fusion_minutes = (kw.value.value
-                                          if isinstance(kw.value, ast.Constant) else "<expr>")
-        want_minutes = ",".join(str(m) for m in SCAN_MINUTES)
-        observed.append(f"code_minute={fusion_minutes!r}")
-        if fusion_minutes is None:
-            bad.append("scheduler.py 未找到 id='fusion_scan' 的 add_job(minute=...)")
-        elif fusion_minutes != want_minutes:
-            bad.append(f"scheduler.py 里 fusion_scan 的 CronTrigger(minute={fusion_minutes!r}) "
-                       f"与 SCAN_MINUTES={want_minutes!r} 不一致")
+            if isinstance(idv, ast.Constant) and idv.value == "fusion_scan":
+                fusion_add_jobs += 1
+        observed.append(f"fusion_add_job={fusion_add_jobs}")
+        if fusion_add_jobs != 0:
+            bad.append(f"scheduler.py 仍注册 {fusion_add_jobs} 个 id='fusion_scan' 的 add_job（退役回流）")
     except Exception as exc:                              # noqa: BLE001
         bad.append(f"scheduler.py AST 检查失败：{type(exc).__name__}: {exc}")
 

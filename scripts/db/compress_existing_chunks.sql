@@ -18,8 +18,13 @@
 SELECT compress_chunk(i, if_not_compressed => true)
 FROM show_chunks('l0_raw.minute_bar', older_than => INTERVAL '30 days') i;
 
+-- CL-20261226-29（DB-4）：存量窗口与 policy_compression 30 天对齐（原 60 天落后于策略），
+-- 并补齐此前漏掉的 bar_5m_ba（策略 compress_after 同步由 7 天调回 30 天）。
 SELECT compress_chunk(i, if_not_compressed => true)
-FROM show_chunks('l1_mkt.bar_5m', older_than => INTERVAL '60 days') i;
+FROM show_chunks('l1_mkt.bar_5m', older_than => INTERVAL '30 days') i;
+
+SELECT compress_chunk(i, if_not_compressed => true)
+FROM show_chunks('l2_adj.bar_5m_ba', older_than => INTERVAL '30 days') i;
 
 -- ★ 2026-11-12（CL-20261111-14）：补齐 6 张从未纳入压缩体系的 bar hypertable。
 --   审计实测这 6 表 compression_enabled=f、无策略、也不在本文件目标列表里，

@@ -206,7 +206,6 @@ from scripts.ops.guards.research import (  # noqa: F401
     _c_s2_manual_reply_reachable,
     _c_s2_manual_fixed_domain,
     _c_s2_report_price_guard,
-    _c_s2_flat_start,
     _c_s2_boundary_bar_window,
     _c_s2_placed_no_deadlock,
     _c_s2_manual_validity_caliber,
@@ -631,7 +630,6 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      _c_ops_qhyc_pipeline_off),
     ("S2-REPORT-PRICE-GUARD", "上报价偏离校验接线（0.5R拒绝+1%告警）", "block",
      _c_s2_report_price_guard),
-    ("S2-FLAT-START", "空仓重启：无在场SIM plan与人工持仓", "block", _c_s2_flat_start),
     # CL-20261214-04：末根bar信号静默丢失防回归（运行时行为 + 源码接线）。
     ("S2-BOUNDARY-BAR-WINDOW", "S2时段末根bar信号窗口覆盖（防静默丢失）", "block",
      _c_s2_boundary_bar_window),

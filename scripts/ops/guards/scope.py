@@ -154,8 +154,11 @@ def _c_index_in_scope(c: Ctx) -> tuple[bool, str, str, str]:
     n_scope = c.scalar(
         SQL_COMMON['K13'])
     if not n_scope:
-        return True, "L1 指数层新数据 ⊆ 口径", (
-            "口径视图无 8888 符号（fail-open），跳过本断言"), ""
+        # CL-20261226-27：口径视图 8888 符号为 0 说明白名单/口径视图本身异常，
+        # 跳过断言等于放行一切口径外指数派生——必须 fail-closed。
+        return False, "L1 指数层新数据 ⊆ 口径", (
+            "口径视图无 8888 符号（fail-closed，拒绝跳过）"), (
+            "l3_ref.v_tradable_scope 中 8888 符号数为 0，口径可能已失效，禁止放行")
     rows = c.rows("""
         SELECT symbol, max(bucket) AS mx
         FROM l1_mkt.bar_60m

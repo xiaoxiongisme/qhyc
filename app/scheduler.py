@@ -2918,27 +2918,11 @@ def _build_scheduler() -> BlockingScheduler:
     )
     logger.info("[scheduler] registered S2 manual tick/plan/review (default OFF)")
 
-    # 融合策略实时信号扫描：每个整点后 :05/:35 触发（小时线落盘后再生成信号/推送，
-    # 与每小时 :00 的 hourly_collect 错开，避免重叠；与每日三次 ingest 并行，互不影响）
-    if settings.fusion.enabled:
-        sched.add_job(
-            _fusion_scan_job,
-            trigger=CronTrigger(minute="5,35", timezone=settings.env.TZ),
-            id="fusion_scan",
-            replace_existing=True,
-            max_instances=1,
-            coalesce=True,
-        )
-        logger.info("[scheduler] registered fusion_scan at :05/:35 (post hourly collect)")
-        # 注册 ≠ 会跑。真正的实盘开关在 job 内部（CL-20261108-27）：
-        # 关掉时整轮直接 return，日志只有 debug，所以启动时**必须**把当前推送源说清楚，
-        # 否则「作业在跑但永远不出信号」是最难排查的一类静默故障。
-        if _switch_on("fusion_v34_live_enabled", "QH_FUSION_V34_LIVE", default=False):
-            logger.info("[scheduler] V3.4 实盘推送 = 开启（fusion_v34_live_enabled=true）")
-        else:
-            logger.warning(
-                "[scheduler] V3.4 实盘推送 = 关闭（fusion_v34_live_enabled=false）→ "
-                "fusion_scan 每轮空跑，生产推送源为 V5X.3（v5x_live_enabled）")
+    # CL-20261226-28：V3.4 fusion_scan 正式退役，不再向 APScheduler 注册。
+    # 此前 fusion_v34_live_enabled=false 时作业仍每 :05/:35 触发并整轮 early-return，
+    # 制造「调度在跑」的假活跃与 DB 字典 enabled=t。生产推送源唯一为 S2
+    # （见 STRATEGY-PRIMARY-PUSH-S2）；函数体留待第 3 批 handler 拆分统一归档。
+    logger.info("[scheduler] V3.4 fusion_scan 已退役（不注册调度），生产推送源为 S2")
 
     # V5X.3 小时级信号扫描（C3-min，CL-20261108-08）：每小时 :05 与 :35。
     # **无条件注册**，由 job 内部读 cfg_feature_switch.v5x_live_enabled 决定跑不跑 ——
@@ -3327,16 +3311,20 @@ def _build_scheduler() -> BlockingScheduler:
                     "(collect_member_rank_summary_daily)")
 
     if _switch_on("factor_value_enabled", "FACTOR_VALUE_ENABLED", default=True):
+        # CL-20261226-29（N5）：由 18:00 后移到 19:15。原 18:00 轮早于上游
+        # warehouse_receipt（18:40）与 collect_roll_yield（19:10），导致
+        # warehouse_receipt_z / roll_yield_z 用前一日值；实测上游平均耗时 0.4/0.8 分钟，
+        # 19:15 既在两者收口后，又在 19:30 factor_freshness_daily 之前（本身仅 ~24s）。
         sched.add_job(
             _factor_value_b_job,
-            trigger=CronTrigger(hour=18, minute=0, timezone=settings.env.TZ),
+            trigger=CronTrigger(hour=19, minute=15, timezone=settings.env.TZ),
             id="factor_value_b_daily",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
             misfire_grace_time=3600,
         )
-        logger.info("[scheduler] registered cron 18:00 (factor_value_b_daily / B+C 组)")
+        logger.info("[scheduler] registered cron 19:15 (factor_value_b_daily / B+C 组，在 roll_yield 之后)")
 
     # ★ 2026-11-07 新增：因子级新鲜度巡检 + 自动补算（依赖链末端）。
     #   排在 19:10 collect_roll_yield 之后、20:00 pre_night 之前。

@@ -177,9 +177,12 @@ def _run_staging_pytest_gate(full_sha: str) -> None:
             timeout=180)
         if rc != 0:
             raise RuntimeError(f"创建 staging worktree 失败：\n{out[-2000:]}")
-        # web/dist 被 gitignore，宿主仓库没有，从运行中容器拷入以满足前端产物守卫。
+        # web/dist 被 gitignore（宿主仓库没有）从运行中容器拷入；
+        # config/cloud.yaml 同样被 gitignore，缺它 staging 主连配置会退化成空集（假绿/错 skip）。
         rc, out = _ssh_rc(
             f"docker cp {API_CONTAINER}:/app/web/dist {host_dir}/web/dist "
+            f"&& if [ -f {PROD_REPO}/config/cloud.yaml ]; then "
+            f"cp {PROD_REPO}/config/cloud.yaml {host_dir}/config/cloud.yaml; fi "
             f"&& chmod -R a+rwX {host_dir}",
             timeout=180)
         if rc != 0:
