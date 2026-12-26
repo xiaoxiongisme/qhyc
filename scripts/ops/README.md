@@ -57,6 +57,7 @@
 | `push_spool_replay.py` | Q1 | DB target: push_spool_replay；运行代码引用(app/jobs/risk_ops.py)；守卫钉住(misc_v5x.py) |
 | `rebuild_roll_all_freqs.py` | Q1 | 运行代码引用(app/jobs/bars_derived.py)；守卫钉住(misc_roll.py) |
 | `reclaim_cold_overlay_chunks.py` | Q1 | 守卫钉住(ops_disk.py) |
+| `reclaim_compressed_shells.py` | Q2 | DB-1 第3步候选甲回收工具（用户 2026-12-26 授权）：默认 compress_chunk + VACUUM FULL 串行小批、lock_timeout=3s、单批独立 CL |
 | `reconcile_daily_derived.py` | Q1 | crontab 调度；DB target: daily_derived_reconcile；守卫钉住(data.py) |
 | `repair_dce_rank_sina.py` | Q1 | 测试钉住(test_dce_rank_continuity.py) |
 | `s2_dual_track_recon.py` | Q1 | crontab 调度；DB target: cron_s2_dual_track_recon；运行代码引用(app/ops/s2_dual_attribution.py) |
