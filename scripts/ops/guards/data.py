@@ -504,12 +504,14 @@ def _c_index_8888_seam(c: Ctx) -> tuple[bool, str, str, str]:
           FROM l0_raw.minute_bar
           WHERE layer='index' AND src='local_csv_synth_8888'
             AND ts >= now() - interval '400 days'
+            AND symbol LIKE '%8888'
           ORDER BY symbol, ts DESC
         ), i AS (
           SELECT DISTINCT ON (symbol) symbol, close AS ic, ts AS its
           FROM l0_raw.minute_bar
           WHERE layer='index' AND src='incr_synth_8888'
             AND ts >= now() - interval '60 days'
+            AND symbol LIKE '%8888'
           ORDER BY symbol, ts ASC
         )
         SELECT count(*) FROM h JOIN i USING (symbol)
@@ -522,7 +524,7 @@ def _c_index_8888_seam(c: Ctx) -> tuple[bool, str, str, str]:
     n = int(rows[0][0]) if rows else 0
     ok = n == 0
     return (ok, "8888 指数层相邻接缝跳变 ≤ 2000 点",
-            f"异常品种数 {n}",
+            f"异常品种数 {n} / 8888 域收敛（CL-20261226-16）",
             "" if ok else
             f"{n} 个 8888 品种相邻接缝跳变 >2000 点 → seam delta 疑似失效（P0-2）")
 
