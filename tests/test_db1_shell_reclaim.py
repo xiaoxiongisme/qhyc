@@ -125,7 +125,7 @@ def _cand(**kw):
     base = dict(hypertable_schema="l0_raw", hypertable_name="minute_bar",
                 chunk_schema="_timescaledb_internal", chunk_name="_hyper_73_7866_chunk",
                 range_start="2026-08-05T08:00:00+08", range_end="2026-09-04T08:00:00+08",
-                time_col="ts", heap_bytes=985964544, idx_bytes=352419840, n_indexes=3)
+                time_col="ts", time_is_date=False, heap_bytes=985964544, idx_bytes=352419840, n_indexes=3)
     base.update(kw)
     return base
 
@@ -187,6 +187,29 @@ class ReclaimShellUnitTests(unittest.TestCase):
         # VACUUM 之后必须再核验 is_compressed 与父表切片行数
         tail = sqls[i_vac:]
         self.assertTrue(any("is_compressed" in s for s in tail))
+
+    def test_date_column_uses_pure_date_bounds_not_timestamptz(self):
+        # 回归 CL-20261226-103 假阳性：date 列必须用 date 边界与 YYYY-MM-DD 参数
+        sql_d = m.sql_parent_slice_count("l0_raw", "daily_bar", "trade_date", True)
+        self.assertIn("CAST(:r0 AS date)", sql_d)
+        self.assertIn("CAST(:r1 AS date)", sql_d)
+        self.assertNotIn("timestamptz", sql_d)
+        sql_ts = m.sql_parent_slice_count("l0_raw", "minute_bar", "ts", False)
+        self.assertIn("CAST(:r0 AS timestamptz)", sql_ts)
+
+        conn = FakeConn(parent_rows_seq=(59380, 59380))
+        c = _cand(
+            hypertable_schema="l0_raw", hypertable_name="daily_bar",
+            chunk_name="_hyper_1_51_chunk", time_col="trade_date", time_is_date=True,
+            range_start="2025-06-11 08:00:00+08:00", range_end="2025-09-09 08:00:00+08:00")
+        rec = m.process_chunk(conn, c)
+        self.assertEqual(rec["outcome"], "OK_RECLAIMED")
+        slice_calls = [(sql, prm) for sql, prm in conn.calls if "FROM \"l0_raw\".\"daily_bar\"" in sql]
+        assert len(slice_calls) == 2, slice_calls
+        for sql, prm in slice_calls:
+            self.assertIn("CAST(:r0 AS date)", sql)
+            self.assertEqual(prm["r0"], "2025-06-11")
+            self.assertEqual(prm["r1"], "2025-09-09")
 
     def test_plan_with_decompresschunk_fails_closed(self):
         conn = FakeConn(plan="Custom Scan (DecompressChunk) -> Seq Scan")

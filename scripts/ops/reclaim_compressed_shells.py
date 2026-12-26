@@ -58,6 +58,11 @@ WITH c AS (
            ch.chunk_schema, ch.chunk_name,
            ch.range_start, ch.range_end,
            d.column_name AS time_col,
+           EXISTS (SELECT 1 FROM information_schema.columns ic
+                    WHERE ic.table_schema = ch.hypertable_schema
+                      AND ic.table_name = ch.hypertable_name
+                      AND ic.column_name = d.column_name
+                      AND ic.data_type = 'date') AS time_is_date,
            pg_relation_size(format('%I.%I', ch.chunk_schema, ch.chunk_name)::regclass) AS heap_bytes,
            pg_indexes_size(format('%I.%I', ch.chunk_schema, ch.chunk_name)::regclass) AS idx_bytes,
            (SELECT count(*) FROM pg_index i
@@ -149,11 +154,17 @@ def sql_raw_only_count(chunk_schema: str, chunk_name: str) -> str:
     return f"SELECT count(*) FROM ONLY {qtable(chunk_schema, chunk_name)}"
 
 
-def sql_parent_slice_count(ht_schema: str, ht_name: str, time_col: str) -> str:
+def sql_parent_slice_count(ht_schema: str, ht_name: str, time_col: str, time_is_date: bool = False) -> str:
+    # 根因排坑（CL-20261226-103 实测）：daily_bar.trade_date 是 date，而 chunk range_start
+    # 是 UTC 零点对应的 '08:00+08' timestamptz。若对 date 列传 timestamptz 边界，TimescaleDB
+    # 行级 Vectorized Filter 用 date(timestamptz)（午夜），而列存 _ts_meta_max_1（date 型）裁剪
+    # 却按 timestamptz '08:00' 比较，导致仅含边界日期的压缩批被整批误裁（差 1~53 行假阳性）。
+    # 故 date 型时间列必须 CAST AS date 并传纯 'YYYY-MM-DD'，使行过滤与元数据裁剪同为 date=date。
+    ctype = "date" if time_is_date else "timestamptz"
     return (
         f"SELECT count(*) FROM {qtable(ht_schema, ht_name)} "
-        f"WHERE {validate_ident(time_col)} >= CAST(:r0 AS timestamptz) "
-        f"AND {validate_ident(time_col)} < CAST(:r1 AS timestamptz)"
+        f"WHERE {validate_ident(time_col)} >= CAST(:r0 AS {ctype}) "
+        f"AND {validate_ident(time_col)} < CAST(:r1 AS {ctype})"
     )
 
 
@@ -246,8 +257,12 @@ def process_chunk(conn, cand: dict) -> dict:
     assert_raw_plan_no_decompress(conn, cs, cn)
 
     # 3) 父表该块时间切片逻辑行数（before）
-    pr_before = _scalar_first(run_sql(conn, sql_parent_slice_count(hs, hn, tcol),
-                                     {"r0": cand["range_start"], "r1": cand["range_end"]}))
+    t_is_date = bool(cand.get("time_is_date"))
+    rec["time_is_date"] = t_is_date
+    r0_param = str(cand["range_start"])[:10] if t_is_date else cand["range_start"]
+    r1_param = str(cand["range_end"])[:10] if t_is_date else cand["range_end"]
+    pr_before = _scalar_first(run_sql(conn, sql_parent_slice_count(hs, hn, tcol, t_is_date),
+                                     {"r0": r0_param, "r1": r1_param}))
 
     # 4) 默认 compress_chunk 追压晚到原堆行入列存
     tc = time.monotonic()
@@ -295,8 +310,8 @@ def process_chunk(conn, cand: dict) -> dict:
     if not is_comp_after:
         raise DataIntegrityError(f"{full_chunk} 回收后 is_compressed=false，疑似被解压！")
 
-    pr_after = _scalar_first(run_sql(conn, sql_parent_slice_count(hs, hn, tcol),
-                                    {"r0": cand["range_start"], "r1": cand["range_end"]}))
+    pr_after = _scalar_first(run_sql(conn, sql_parent_slice_count(hs, hn, tcol, t_is_date),
+                                    {"r0": r0_param, "r1": r1_param}))
     if int(pr_after) != int(pr_before):
         raise DataIntegrityError(
             f"{full_chunk} 父表切片行数前后不一致: before={pr_before} after={pr_after}，立即硬中止"
@@ -414,7 +429,7 @@ def select_candidates(conn, *, limit: int, min_age_hours: int, slack_bytes: int,
     }).fetchall()
     # 兼容无 sqlalchemy Row 的场景（FakeConn 直接给 dict 列表）
     keys = ("hypertable_schema", "hypertable_name", "chunk_schema", "chunk_name",
-            "range_start", "range_end", "time_col", "heap_bytes", "idx_bytes", "n_indexes")
+            "range_start", "range_end", "time_col", "time_is_date", "heap_bytes", "idx_bytes", "n_indexes")
     out = []
     for r in rows:
         if isinstance(r, dict):
