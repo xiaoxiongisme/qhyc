@@ -2228,14 +2228,15 @@ def _c_ops_guard_split_ast_complete(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_ops_shadow_l2_boundary(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20261226-18：L2 后复权影子对拍隔离性与样本进度（方案一 5 交易日门槛）。
+    """CL-20261226-18 / -21：L2 影子对拍隔离性、实验组接线与联合样本进度。
 
     只钉隔离性与进度，不把「尚未满 5 个交易日」误判为 FAIL：
-    ① 影子脚本对拍阶段必须只读、写入目标仅限 shadow_cl18.l2_recon_log；
-    ② 影子脚本不得含任何 l2_adj.* 生产写操作；
-    ③ 输出连续全等天数 streak/5，满门槛后由用户拍板是否优化 SP/压缩策略。
+    ① 脚本对拍阶段必须 READ ONLY，写入仅限 shadow_cl18.l2_recon_log 与 l2_recon_exp_log；
+    ② 严禁任何 l2_adj.* 写操作，且实验组函数与实验表写入必须真实接线（表建了没人读坑#7）；
+    ③ streak 升级为方案一联合门槛：对照 4/4 全等 + 实验 12/12 全等且 speedup>1
+       + 水位不高于首日基线 +1.0pp 显式容差（容正常业务日增长，拒绝异常膨胀）。
     """
-    label = "L2 后复权影子对拍隔离性与样本进度（CL-20261226-18）"
+    label = "L2 后复权影子对拍隔离性、实验组接线与样本进度（CL-20261226-18/21）"
     root = Path(__file__).resolve().parents[2]
     script = root / "scripts/ops/shadow_l2_recon.py"
     bad: list[str] = []
@@ -2246,25 +2247,23 @@ def _c_ops_shadow_l2_boundary(c: Ctx) -> tuple[bool, str, str, str]:
         if "SET TRANSACTION READ ONLY" not in src:
             bad.append("对拍阶段未设只读事务")
         if "shadow_cl18.l2_recon_log" not in src:
-            bad.append("影子日志写入目标缺失")
+            bad.append("影子对照日志写入目标缺失")
+        if "shadow_cl18.l2_recon_exp_log" not in src or "_run_e2_set_meta(" not in src:
+            bad.append("实验组日志写入或 _run_e2_set_meta 未真接线")
         for forbidden in ("INSERT INTO l2_adj", "UPDATE l2_adj", "DELETE FROM l2_adj", "DROP TABLE l2_adj"):
             if forbidden in src.upper():
                 bad.append(f"影子脚本含生产写操作 {forbidden}")
     exists = bool(c.scalar("SELECT to_regclass('shadow_cl18.l2_recon_log') IS NOT NULL"))
+    exp_exists = bool(c.scalar("SELECT to_regclass('shadow_cl18.l2_recon_exp_log') IS NOT NULL"))
     if not exists:
         bad.append("shadow_cl18.l2_recon_log 不存在")
-    streak, rows_n = 0, 0
-    if exists:
-        rows = c.rows("""
-            SELECT as_of_date, count(*) AS n,
-                   count(*) FILTER (WHERE bitwise_equal) AS eq
-            FROM shadow_cl18.l2_recon_log GROUP BY 1 ORDER BY 1 DESC
-        """)
-        rows_n = len(rows)
-        for r in rows:
-            if r[1] == 4 and r[2] == 4:
-                streak += 1
-            else:
-                break
-    obs = f"isolation=Y streak={streak}/5 sampled_days={rows_n} ready={streak >= 5}"
+    if not exp_exists:
+        bad.append("shadow_cl18.l2_recon_exp_log 实验表不存在")
+    streak, rows_n, last_info = 0, 0, ""
+    if exists and exp_exists:
+        from scripts.ops.shadow_l2_recon import compute_streak
+        streak, last_info = compute_streak(c.session)
+        rows_n = int(c.scalar("SELECT count(DISTINCT as_of_date) FROM shadow_cl18.l2_recon_log") or 0)
+    obs = (f"isolation=Y streak={streak}/5 sampled_days={rows_n} ready={streak >= 5} "
+           f"edge[{last_info[:80]}]")
     return (not bad), label, obs, "; ".join(bad)
