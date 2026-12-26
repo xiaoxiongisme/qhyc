@@ -950,10 +950,12 @@ def _c_guard_utc_semi_open(c: Ctx) -> tuple[bool, str, str, str]:
     bad: list[str] = []
     if "_sh_day_utc_bounds" not in src:
         bad.append("缺少 _sh_day_utc_bounds helper")
-    n_bad = src.count("(b.ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)")
+    n_bad_text = src.count("(b.ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)")
+    n_bad = ast_str_count(src, "(b.ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:target AS date)")
     if n_bad > 1:  # 1 次为本守卫自身的静态检查字面量
         bad.append("仍有时区函数包裹列的按日谓词")
-    n_semi = src.count("b.ts >= :lo AND b.ts < :hi")
+    n_semi_text = src.count("b.ts >= :lo AND b.ts < :hi")
+    n_semi = ast_str_count(src, "b.ts >= :lo AND b.ts < :hi")
     if n_semi < 2:
         bad.append(f"UTC 半开区间调用仅 {n_semi} 处（应 >= 2）")
     days = [r[0] for r in c.rows(
@@ -969,7 +971,9 @@ def _c_guard_utc_semi_open(c: Ctx) -> tuple[bool, str, str, str]:
             lo=lo, hi=hi, d=days[0]) or 0)
         if drift:
             bad.append(f"{days[0]} 半开区间与上海自然日边界漂移 {drift} 行")
-    return (not bad), label, f"semi_open_calls={n_semi} boundary_drift={drift}", (
+    return (not bad), label, (
+        f"semi_open_calls={n_semi}(文本{n_semi_text}) bad={n_bad}(文本{n_bad_text}) boundary_drift={drift}"
+    ), (
         "" if not bad else "；".join(bad))
 
 

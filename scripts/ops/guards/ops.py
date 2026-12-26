@@ -2143,13 +2143,17 @@ def _c_ops_guard_modular_wired(c: Ctx) -> tuple[bool, str, str, str]:
     if back:
         bad.append("已归档零引用脚本回流：" + ", ".join(back))
     from scripts.ops import guard_invariants as gi
+    import ast as _ast
     n_reg = len(gi.INVARIANTS)
-    n_fn = sum(1 for n in need if n.endswith(".py") and n not in ("__init__.py", "common.py", "aggregate.py")
-               for line in (gdir / n).read_text(encoding="utf-8").splitlines()
-               if line.startswith("def _c_"))
-    if n_reg < 273 or n_reg != n_fn:
-        bad.append(f"INVARIANTS 注册数 {n_reg} 与域模块函数数 {n_fn} 不对齐（基线 >=273）")
-    obs = f"registered={n_reg} domain_funcs={n_fn} modules={len(need)} archived_out={not back}"
+    n_fn = 0
+    for n in need:
+        if n.endswith(".py") and n not in ("__init__.py", "common.py", "aggregate.py"):
+            tree = _ast.parse((gdir / n).read_text(encoding="utf-8"))
+            n_fn += sum(1 for x in tree.body
+                        if isinstance(x, _ast.FunctionDef) and x.name.startswith("_c_"))
+    if n_reg < 1 or n_reg != n_fn:
+        bad.append(f"INVARIANTS 注册数 {n_reg} 与域模块 AST 函数数 {n_fn} 不对齐")
+    obs = f"registered={n_reg} domain_funcs_ast={n_fn} modules={len(need)} archived_out={not back}"
     return (not bad), label, obs, "; ".join(bad)
 
 

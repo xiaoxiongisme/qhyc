@@ -1557,10 +1557,12 @@ def _c_data_caliber_loader_wired(c: Ctx) -> tuple[bool, str, str, str]:
     try:
         src = (_REPO_ROOT / "scripts" / "load_local_csv_1min.py").read_text(
             encoding="utf-8", errors="ignore")
+        n_text = src.count("fac = _single_side_factor(exchange, df[\"ts\"])")
+        n_ast = ast_assign_call_count(src, "_single_side_factor")
         has_factor = ("PRE2020_DOUBLE_EXCH" in src
                       and "SINGLE_SIDE_CUTOFF" in src
-                      and "def _single_side_factor" in src
-                      and src.count("fac = _single_side_factor(exchange, df[\"ts\"])") == 2)
+                      and ast_def_count(src, "_single_side_factor") >= 1
+                      and n_ast == 2)
         no_static_dce = ('vol = vol / 2.0' not in src
                          and 'if exchange == "DCE":' not in src)
         has_meta = ('"caliber_oi": "single_side"' in src
@@ -1572,7 +1574,7 @@ def _c_data_caliber_loader_wired(c: Ctx) -> tuple[bool, str, str, str]:
         """)
         ok = has_factor and no_static_dce and has_meta and col == 1
         return ok, "loader 按 (exchange,ts) 分段归一 volume+OI，caliber_oi 列存在", \
-            f"factor={has_factor}, no_static_dce={no_static_dce}, meta={has_meta}, col={col}", (
+            f"factor={has_factor}(ast={n_ast}/text={n_text}), no_static_dce={no_static_dce}, meta={has_meta}, col={col}", (
                 "" if ok else "检查 CL-20261224-02 代码与 migration 122 是否已发布到生产")
     except Exception as exc:  # noqa: BLE001
         return False, "loader 单边口径接线", "检查失败", \
@@ -1869,14 +1871,18 @@ def _c_data_chunk_baseline_pinned(c: Ctx) -> tuple[bool, str, str, str]:
         if rows:
             bad.append(f"{ct} 漏审压缩块 {len(rows)} 个")
     src = guard_source()
-    n_call = src.count("_chunk_lifecycle_check(")
-    if n_call < 4:  # 1 处定义 + 3 处守卫调用
-        bad.append(f"_chunk_lifecycle_check 出现 {n_call} 处（应 >= 4）")
-    n_old = src.count("SELECT 1 FROM {t} WHERE volume < 0 LIMIT 1")
+    n_call_text = src.count("_chunk_lifecycle_check(")
+    n_call = ast_call_count(src, "_chunk_lifecycle_check")
+    if n_call < 3:  # 3 处真实守卫调用（AST 不计 def 名）
+        bad.append(f"_chunk_lifecycle_check AST 调用 {n_call} 处（应 >= 3）")
+    n_old_text = src.count("SELECT 1 FROM {t} WHERE volume < 0 LIMIT 1")
+    n_old = ast_str_count(src, "SELECT 1 FROM {t} WHERE volume < 0 LIMIT 1")
     if n_old > 1:  # 1 次为本守卫自身的静态检查字面量
         bad.append(f"仍存在旧全表扫写法 {n_old} 处")
     mc = (Path(__file__).resolve().parents[2] / "app/ingest/minute_collector.py").read_text(
         encoding="utf-8")
     if "n_bad_vol" not in mc or "9_223_372_036_854_775_807" not in mc:
         bad.append("采集侧负量/INT64 溢出入口防线缺失")
-    return (not bad), label, f"漏审=0 / 分层调用={n_call} / 旧全表扫={n_old - 1}", "; ".join(bad)
+    return (not bad), label, (
+        f"漏审=0 / 分层调用={n_call}(文本{n_call_text}) / 旧全表扫={n_old - 1}(文本{n_old_text - 1})"
+    ), "; ".join(bad)

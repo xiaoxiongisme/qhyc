@@ -503,3 +503,52 @@ def guard_source() -> str:
     for _n in ("common", "scope", "data", "ops", "ops_schedule", "ops_alert", "ops_disk", "research", "plf", "evidence", "misc", "misc_v5x", "misc_5m", "misc_roll"):
         parts.append((_dir / f"{_n}.py").read_text(encoding="utf-8", errors="ignore"))
     return "\n".join(parts)
+
+
+# CL-20261226-15：静态自读断言的 AST 结构判据（替代 src.count 文本计数）
+def ast_call_count(source: str, name: str) -> int:
+    """统计源码中真实调用 name(...) 的 AST 节点数（排除注释/字符串/def 名）。"""
+    tree = ast.parse(source)
+    return sum(1 for n in ast.walk(tree)
+               if isinstance(n, ast.Call)
+               and ((isinstance(n.func, ast.Name) and n.func.id == name)
+                    or (isinstance(n.func, ast.Attribute) and n.func.attr == name)))
+
+
+def ast_def_count(source: str, name: str) -> int:
+    """统计源码中 def name(...) 的真实定义节点数。"""
+    tree = ast.parse(source)
+    return sum(1 for n in ast.walk(tree)
+               if isinstance(n, ast.FunctionDef) and n.name == name)
+
+
+def ast_assign_call_count(source: str, name: str) -> int:
+    """统计形如 ``<target> = name(...)`` 的赋值节点数。"""
+    tree = ast.parse(source)
+    return sum(1 for n in ast.walk(tree)
+               if isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+               and isinstance(n.value.func, ast.Name) and n.value.func.id == name)
+
+
+def ast_str_count(source: str, needle: str, *, scope_func: str | None = None) -> int:
+    """统计字符串常量字面量中包含 needle 的节点数（排除注释与 docstring）。
+
+    ``scope_func`` 限定到指定函数节点内部，便于对单条守卫函数体做防回退判定。
+    """
+    tree = ast.parse(source)
+    node: ast.AST = tree
+    if scope_func:
+        node = next((n for n in ast.walk(tree)
+                     if isinstance(n, ast.FunctionDef) and n.name == scope_func), None)
+        if node is None:
+            return 0
+    doc_ids: set[int] = set()
+    for n in ast.walk(node):
+        if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if (n.body and isinstance(n.body[0], ast.Expr)
+                    and isinstance(n.body[0].value, ast.Constant)
+                    and isinstance(n.body[0].value.value, str)):
+                doc_ids.add(id(n.body[0].value))
+    return sum(1 for n in ast.walk(node)
+               if isinstance(n, ast.Constant) and isinstance(n.value, str)
+               and id(n) not in doc_ids and needle in n.value)

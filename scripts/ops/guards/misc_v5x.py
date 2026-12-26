@@ -619,9 +619,11 @@ def _c_v5x_push_trade_only(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append(f"live.py 交易消息缺 {needle}")
     if '_KIND_TRADE = "v5x_trade"' not in brief_src:
         bad.append("brief.py 缺独立交易消息去重键")
-    if brief_src.count("send_notify(") < 2:
+    n_notify_text = brief_src.count("send_notify(")
+    n_notify_ast = ast_call_count(brief_src, "send_notify")
+    if n_notify_ast < 2:
         bad.append("brief.py 未分别推送交易/状态两条消息")
-    obs.append(f"send_notify_x{brief_src.count('send_notify(')}")
+    obs.append(f"send_notify_ast={n_notify_ast}/text={n_notify_text}")
 
     try:
         tree = ast.parse(brief_src)
