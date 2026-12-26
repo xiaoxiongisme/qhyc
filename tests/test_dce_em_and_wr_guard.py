@@ -327,8 +327,12 @@ def test_sina_backfill_early_return_includes_after_key(monkeypatch):
 def test_summary_aggregate_day_exchange_where_before_group_by(monkeypatch):
     """CL-20261226-22：--exchange 参数不得拼到 GROUP BY 之后（修前真实抛 DatatypeMismatch）。"""
     import sys
+    for k, v in (("POSTGRES_PASSWORD", "unit_test_pw"), ("POSTGRES_USER", "unit_test"),
+                 ("POSTGRES_DB", "unit_test"), ("POSTGRES_HOST", "127.0.0.1")):
+        monkeypatch.setenv(k, v)
     scripts_dir = str(Path(__file__).resolve().parents[1] / "scripts")
     monkeypatch.syspath_prepend(scripts_dir)
+    sys.modules.pop("collect_member_rank_summary", None)
     import collect_member_rank_summary as CMS
 
     captured = {}
