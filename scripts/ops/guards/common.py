@@ -198,6 +198,12 @@ EXPECTED_CRON_DOW: dict[str, str] = {
     # CL-20261206-07：人工盘前计划与收盘复盘均为工作日；DB必须写0-4。
     "s2_manual_plan": "mon-fri",
     "s2_manual_review": "mon-fri",
+    # CL-20261226-36（S3）：原误标 executor='manual' 的 4 个含星期位目录作业对齐后纳管星期意图。
+    # DB 写 APScheduler 数字（sun=6、mon-fri=0-4），from_crontab 实算触发星期与代码 day_of_week 一致。
+    "rebuild_dict_dryrun": "sun",
+    "sync_trading_cost": "sun",
+    "v5x_backfill": "mon-fri",
+    "v5x_snapshot": "mon-fri",
 }
 
 

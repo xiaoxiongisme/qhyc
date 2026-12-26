@@ -136,6 +136,8 @@ def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     for tid, ex, target, sched in rows:
         if ex == "crontab" and len((sched or "").split()) != 5:
             bad.append(f"{tid} executor=crontab 但 schedule={sched!r}（拿不到真实节奏）")
+        if ex == "apscheduler" and (sched or "").strip().lower() == "manual":
+            bad.append(f"{tid} executor=apscheduler 但 schedule='manual' 假标签（S3 要求真实节奏或显式 non-cron:/interval: 规格）")
         tgt = (target or "").strip()
         if not tgt:
             bad.append(f"{tid} target 为空（查不到真实入口）")
@@ -196,21 +198,52 @@ def _c_task_dict_aligned(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_switch_job_consistency(c: Ctx) -> tuple[bool, str, str, str]:
-    """代码开关（cfg_feature_switch）与字典开关（ops.scheduled_task）必须同向。
+    """代码开关（cfg_feature_switch）与字典开关（ops.scheduled_task）按 JobDef.switch_key 精确同向。
 
-    实测事故：data_selfcheck_enabled=t 但 data_selfcheck_daily.enabled=f，
-    后者把作业从调度器移除，日检从未执行。
+    CL-20261226-36（S3）重做：弃用 ``replace(switch_key, '_enabled', '')`` 名字拼接，
+    改由 ``JobCatalog`` 显式导出 ``(job_id, switch_key, switch_mode)`` VALUES 表精确连接：
+      · ``switch_mode='registration'``：开关控制是否注册进目录，要求 ``bool(sw) == bool(tk)``
+        （字典行缺失 tk=NULL 也记冲突，防「开关开、目录/字典却摘掉」）；
+      · ``switch_mode='internal'``：作业常驻注册、函数内部自检开关，只禁止 ``sw=True AND tk=False``
+        的「假开」（允许 ``sw=False, tk=True`` 常驻空转与 ``sw=False, tk=False`` 双关）；
+      · ``cfg_feature_switch`` 表中不存在的开关键（走 env/默认回退，如 ``factor_value_enabled``）
+        由 ``JOIN cfg_feature_switch`` 自然跳过，不误判 FAIL；要求分母 ``len(rows) > 0`` 防空集假绿。
     """
-    rows = c.rows("""
-        SELECT s.switch_key, s.enabled AS sw, t.task_id, t.enabled AS tk
-        FROM cfg_feature_switch s
-        JOIN ops.scheduled_task t
-          ON t.task_id = replace(replace(s.switch_key, '_enabled', ''), 'data_selfcheck', 'data_selfcheck_daily')
-        WHERE s.switch_key LIKE '%\\_enabled'
+    import re as _re  # noqa: PLC0415
+
+    from app.jobs.catalog import build_job_catalog  # noqa: PLC0415
+
+    pairs = sorted({(jd.job_id, jd.switch_key, jd.switch_mode) for jd in build_job_catalog()
+                    if jd.switch_key})
+    for tid, skey, mode in pairs:
+        if not (_re.fullmatch(r"[A-Za-z0-9_]+", tid) and _re.fullmatch(r"[A-Za-z0-9_]+", skey)
+                and mode in ("registration", "internal")):
+            return False, "开关表与任务字典同向", "非法 switch 绑定", f"{tid}/{skey}/{mode}"
+    if not pairs:
+        return False, "开关表与任务字典同向", "JobCatalog switch_key 绑定为空", "分母为空拒绝真空 PASS"
+
+    values_sql = ", ".join(f"('{t}', '{k}', '{m}')" for t, k, m in pairs)
+    rows = c.rows(f"""
+        SELECT p.task_id, p.switch_key, p.switch_mode, s.enabled AS sw, t.enabled AS tk
+        FROM (VALUES {values_sql}) AS p(task_id, switch_key, switch_mode)
+        JOIN cfg_feature_switch s ON s.switch_key = p.switch_key
+        LEFT JOIN ops.scheduled_task t ON t.task_id = p.task_id
+        ORDER BY p.task_id
     """)
-    bad = [f"{r[0]}={r[1]} vs {r[2]}={r[3]}" for r in rows if bool(r[1]) != bool(r[3])]
-    return not bad, "开关表与任务字典同向", f"比对 {len(rows)} 对，冲突 {len(bad)}", (
-        "双开关打架：" + "; ".join(bad) if bad else "")
+    bad: list[str] = []
+    for tid, skey, mode, sw, tk in rows:
+        sw_b = bool(sw)
+        tk_b = None if tk is None else bool(tk)
+        if mode == "registration":
+            if tk_b is None or sw_b != tk_b:
+                bad.append(f"{skey}={sw_b} vs {tid}={tk_b}(registration)")
+        elif mode == "internal":
+            if sw_b and tk_b is not True:
+                bad.append(f"{skey}={sw_b} vs {tid}={tk_b}(internal假开)")
+    ok = (not bad) and len(rows) > 0
+    return ok, "开关表与任务字典按显式 switch_key 同向", (
+        f"显式VALUES绑定 {len(pairs)} 项，表内比对 {len(rows)} 对（非空分母），冲突 {len(bad)}"
+    ), ("双开关打架：" + "; ".join(bad) if bad else ("比对为空" if not rows else ""))
 
 
 def _c_weekly_dow(c: Ctx) -> tuple[bool, str, str, str]:
@@ -219,7 +252,7 @@ def _c_weekly_dow(c: Ctx) -> tuple[bool, str, str, str]:
     旧实现只查「三个周度作业星期位 != 6」，挡不住 `1-5` 这种范围错位：
     `0 17 * * 1-5` 本意工作日，在 CronTrigger.from_crontab 里是周二~周六，
     于是每个周一 inventory 都不跑（11-02、11-09 无流水），数据静默断供。
-    现在对**全部**带星期位的 apscheduler 作业，直接算真实触发星期集合比对。
+    现在对**全部带星期位的合法 5 段** apscheduler 作业（排除 interval:/non-cron: 非 cron 规格），直接算真实触发星期集合比对。
     """
     from apscheduler.triggers.cron import CronTrigger  # noqa: PLC0415
     from zoneinfo import ZoneInfo  # noqa: PLC0415
@@ -227,6 +260,7 @@ def _c_weekly_dow(c: Ctx) -> tuple[bool, str, str, str]:
     rows = c.rows("""
         SELECT task_id, schedule FROM ops.scheduled_task
         WHERE enabled AND executor = 'apscheduler'
+          AND cardinality(regexp_split_to_array(btrim(schedule), '\\s+')) = 5
           AND split_part(schedule, ' ', 5) <> '*'
     """)
     bad: list[str] = []

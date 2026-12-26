@@ -17,7 +17,7 @@
 3. **存储过程执行记录** :func:`call_sp_recorded` / :func:`sp_enabled` ——
    CALL 存储过程同样过字典门并记流水（用户要求"存储过程也需要"）。
 4. **APScheduler 监听** :func:`apply_registry_to_scheduler` —— 统一给调度器
-   挂：① 字典禁用的作业移除；② 按字典 ``schedule`` 列（标准 5 段 cron）重注册作业
+   挂：① 字典禁用的作业跨 executor 移除（只按 task_id 求交）；② 按字典 ``schedule`` 列（5 段 cron 或 ``interval:<秒>``）重注册作业
    触发时间，使 DB 成为频率单一真相、覆盖代码硬编码 cron；③ 全部作业的
    SUBMITTED/EXECUTED/ERROR/MISSED 事件落流水（不依赖各作业自己写 task_run）。
 5. **周期再同步** :func:`resync_jobs_from_db` —— 由内置 ``scheduler_resync`` 作业
@@ -35,9 +35,12 @@
 """
 from __future__ import annotations
 
+import json
+import os
 import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Iterator
 
 from sqlalchemy import text
@@ -51,6 +54,96 @@ _WARN_LOCK = threading.Lock()
 #: 系统/运维类作业：永不被字典禁用逻辑移除（避免"自我关停"再同步等基础设施）。
 #: 这些作业的"启用"由代码保证，但频率仍可由 DB schedule 调。
 SYSTEM_JOBS: set[str] = {"scheduler_resync"}
+
+#: DB 字典最近一次读取是否走了本地快照降级（degraded）与配置错误集合（可观测）。
+LAST_REGISTRY_DEGRADED: bool = False
+_CONFIG_ERRORS: set[str] = set()
+
+
+def registry_config_errors() -> set[str]:
+    return set(_CONFIG_ERRORS)
+
+
+def _snapshot_file() -> Path:
+    env = os.environ.get("QHYC_REGISTRY_SNAPSHOT")
+    if env:
+        return Path(env)
+    return Path(__file__).resolve().parents[2] / "runtime" / "task_registry_snapshot.json"
+
+
+def _save_snapshot(db: dict[str, dict[str, Any]]) -> None:
+    """持久化最近一次成功读取的字典覆盖层快照（内容未变不写盘，异常不影响调度）。"""
+    try:
+        fp = _snapshot_file()
+        payload = json.dumps({"saved_at": datetime.now(timezone.utc).isoformat(), "tasks": db},
+                             ensure_ascii=False, sort_keys=True)
+        if fp.is_file() and fp.read_text(encoding="utf-8") == payload:
+            return
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = fp.with_suffix(fp.suffix + f".{os.getpid()}.tmp")
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, fp)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"[task_registry] 写本地字典快照失败（不影响本次调度）: {exc}")
+
+
+def _load_snapshot() -> dict[str, dict[str, Any]] | None:
+    try:
+        fp = _snapshot_file()
+        if not fp.is_file():
+            return None
+        obj = json.loads(fp.read_text(encoding="utf-8"))
+        tasks = obj.get("tasks")
+        if not isinstance(tasks, dict):
+            return None
+        return {
+            str(k): {
+                "schedule": "" if v.get("schedule") is None else str(v.get("schedule")),
+                "enabled": bool(v.get("enabled")),
+            }
+            for k, v in tasks.items() if isinstance(v, dict)
+        }
+    except Exception as exc:  # noqa: BLE001
+        _warn_once("snapshot_unreadable", f"[task_registry] 本地字典快照不可读: {exc}")
+        return None
+
+
+def _load_overrides_from_db() -> dict[str, dict[str, Any]] | None:
+    """读取字典覆盖层（task_id -> schedule/enabled），**不按 executor 过滤**。
+
+    失败时回退最近一次成功快照并置 ``LAST_REGISTRY_DEGRADED=True``（degraded 降级）；
+    无快照可用才返回 ``None``。绝不从字典 ``add_job``（调用方只与运行中 job 求交）。
+    """
+    global LAST_REGISTRY_DEGRADED
+    try:
+        from app.core.db import get_session_factory
+
+        factory = get_session_factory()
+        with factory() as s:
+            rows = s.execute(
+                text("SELECT task_id, schedule, enabled FROM ops.scheduled_task")
+            ).all()
+        db = {
+            str(r[0]): {
+                "schedule": ("" if r[1] is None else str(r[1])),
+                "enabled": bool(r[2]),
+            }
+            for r in rows
+        }
+        LAST_REGISTRY_DEGRADED = False
+        _save_snapshot(db)
+        return db
+    except Exception as exc:  # noqa: BLE001
+        snap = _load_snapshot()
+        if snap is not None:
+            LAST_REGISTRY_DEGRADED = True
+            _warn_once(
+                "registry_degraded_snapshot",
+                f"[task_registry] 读取 DB 字典失败，启用本地快照降级 degraded=True（{len(snap)} 条）: {exc}",
+            )
+            return snap
+        LAST_REGISTRY_DEGRADED = False
+        return None
 
 
 def _warn_once(key: str, msg: str) -> None:
@@ -107,35 +200,30 @@ def task_enabled(task_id: str, default: bool = True) -> bool:
 
 
 def disabled_apscheduler_jobs() -> set[str] | None:
-    """返回字典中 enabled=false 的 apscheduler 作业 id 集合。
+    """返回字典中 ``enabled=false`` 的作业 id 集合（**跨 executor**，只看 task_id 匹配）。
 
-    表不可用返回 ``None``（调用方按"无禁用"处理）。
+    S3（CL-20261226-36）根因修复：旧版 ``WHERE executor = 'apscheduler'`` 让误标
+    ``manual`` 的 APScheduler job（如 ``v5x_scan``）绕过禁用门。executor 只描述归属，
+    不参与禁用过滤。调用方仅对 ``sched.get_jobs()`` 现有 id 求交移除，**绝不从字典 add_job**，
+    故 ``crontab``/``tsdb_job``/``systemd`` 行不可能被混进 APScheduler。
+
+    表与快照均不可用返回 ``None``（调用方按"无禁用"处理）。
     """
-    from app.core.db import get_session_factory
-
-    try:
-        factory = get_session_factory()
-        with factory() as s:
-            rows = s.execute(
-                text(
-                    "SELECT task_id FROM ops.scheduled_task "
-                    "WHERE executor = 'apscheduler' AND enabled = false"
-                )
-            ).scalars()
-        return set(rows)
-    except Exception as exc:  # noqa: BLE001
+    db = _load_overrides_from_db()
+    if db is None:
         _warn_once(
             "registry_unavailable_disabled",
-            f"[task_registry] 读取禁用清单失败（迁移 043 未应用？）：{exc}；不移除任何作业",
+            "[task_registry] 读取禁用清单失败且无本地快照；不移除任何作业",
         )
         return None
+    return {tid for tid, rec in db.items() if not rec["enabled"]}
 
 
 # ---------------------------------------------------------------------------
 # 流水记录
 # ---------------------------------------------------------------------------
 
-def _ensure_task_row(session: Any, task_id: str) -> None:
+def _ensure_task_row(session: Any, task_id: str, *, executor: str = "manual") -> None:
     """在**同一会话/事务**内确保字典行存在：缺则补一行最小行（fail-loud 留痕）。
 
     没有这一步，未登记 task_id 的流水会因外键直接插入失败——运行证据静默丢失，
@@ -151,11 +239,12 @@ def _ensure_task_row(session: Any, task_id: str) -> None:
         text(
             "INSERT INTO ops.scheduled_task "
             "(task_id, name, purpose, executor, schedule) "
-            "VALUES (:id, :id, :purpose, 'manual', 'unknown') "
+            "VALUES (:id, :id, :purpose, :executor, 'unknown') "
             "ON CONFLICT (task_id) DO NOTHING"
         ),
         {
             "id": task_id,
+            "executor": executor,
             "purpose": "待补录：由运行记录自动创建，请补全 name/purpose/schedule "
                        "并跑 scripts/ops/sync_task_registry.py",
         },
@@ -226,6 +315,7 @@ def record_start(
     trigger: str = "auto",
     payload: dict | None = None,
     host: str | None = None,
+    executor: str = "manual",
 ) -> int | None:
     """插入一条 running 流水，返回 run id（供 :func:`record_finish` 更新）。
 
@@ -241,7 +331,7 @@ def record_start(
     try:
         factory = get_session_factory()
         with factory() as s:
-            _ensure_task_row(s, task_id)
+            _ensure_task_row(s, task_id, executor=executor)
             if srt:
                 dup = s.execute(
                     text(
@@ -405,52 +495,30 @@ def _parse_db_cron(expr: Any, tz: Any) -> Any | None:
         return None
 
 
-def _reregister_schedules_from_db(sched: Any) -> None:
-    """按字典 ``schedule`` 列重注册 apscheduler 作业的触发时间。
+def _parse_db_trigger(expr: Any, tz: Any) -> Any | None:
+    """解析 DB schedule：支持合法 5 段 cron 与 ``interval:<秒>``；其余返回 ``None``。
 
-    在 :func:`apply_registry_to_scheduler` 内、禁用作业移除之后调用：读取
-    ``ops.scheduled_task(executor='apscheduler')`` 的 schedule 列，对当前已注册的作业
-    用 ``CronTrigger.from_crontab`` 重建触发器（``sched.reschedule_job`` 保留
-    func/args/kwargs/max_instances/coalesce 等，仅换触发时间）。合法的 schedule 即视为
-    频率的"单一真相"，覆盖 ``_build_scheduler`` 里的硬编码 ``CronTrigger``；非法/空则
-    保留代码默认。任何异常只记日志，不影响调度器启动。
+    ``manual``、``non-cron:...`` 等说明性文本返回 ``None``（不重写现有触发器），
+    但 ``manual`` 在 ``_check_manual_schedule_errors`` 中显式判配置错误告警，绝不静默放过。
     """
-    tz = getattr(sched, "timezone", None)
-    try:
-        from app.core.db import get_session_factory
-
-        factory = get_session_factory()
-        with factory() as s:
-            rows = s.execute(
-                text(
-                    "SELECT task_id, schedule FROM ops.scheduled_task "
-                    "WHERE executor = 'apscheduler'"
-                )
-            ).all()
-    except Exception as exc:  # noqa: BLE001
-        _warn_once(
-            "registry_unavailable_schedule",
-            f"[task_registry] 读取 schedule 列失败（沿用代码默认 cron）: {exc}",
-        )
-        return
-
-    db_schedule = {str(r[0]): ("" if r[1] is None else str(r[1])) for r in rows}
-    for job in sched.get_jobs():
-        expr = db_schedule.get(job.id)
-        if not expr:  # 未登记 schedule 的作业：保留代码默认
-            continue
-        trigger = _parse_db_cron(expr, tz)
-        if trigger is None:
-            continue
+    if expr is None:
+        return None
+    text_expr = str(expr).strip()
+    if text_expr.lower().startswith("interval:"):
+        raw_sec = text_expr.split(":", 1)[1].strip()
         try:
-            sched.reschedule_job(job.id, trigger=trigger)
-            logger.info(
-                f"[task_registry] 作业 {job.id} 触发时间已按字典 schedule={expr!r} 重注册"
-            )
+            sec = float(raw_sec)
+            if sec <= 0:
+                raise ValueError("interval seconds must be positive")
+            from apscheduler.triggers.interval import IntervalTrigger
+            return IntervalTrigger(seconds=sec, timezone=tz)
         except Exception as exc:  # noqa: BLE001
-            logger.warning(
-                f"[task_registry] 作业 {job.id} 按 schedule 重注册失败（沿用默认）: {exc}"
+            _warn_once(
+                f"bad_interval:{text_expr}",
+                f"[task_registry] schedule 列 interval 值 {text_expr!r} 非法（忽略）: {exc}",
             )
+            return None
+    return _parse_db_cron(expr, tz)
 
 
 def _job_crontab(trigger: Any) -> str | None:
@@ -472,54 +540,118 @@ def _job_crontab(trigger: Any) -> str | None:
         return None
 
 
-def resync_jobs_from_db(sched: Any) -> None:
-    """周期再同步：把 DB 的 schedule/enabled 变更应用到运行中的作业，免重启。
+def _trigger_sig(trigger: Any) -> str | None:
+    """跨 CronTrigger / IntervalTrigger 的稳定比较签名（消除 Interval 每 5min 重排抖动）。"""
+    c = _job_crontab(trigger)
+    if c is not None:
+        return c
+    try:
+        from apscheduler.triggers.interval import IntervalTrigger
+        if isinstance(trigger, IntervalTrigger):
+            return str(trigger)
+    except Exception:  # noqa: BLE001
+        return None
+    return None
 
-    与 :func:`apply_registry_to_scheduler`（仅启动时跑一次）互补：本函数由内置的
-    ``scheduler_resync`` 作业定时调用，使 ``ops.scheduled_task`` 的频率/禁用变更
-    **即时生效**，无需 ``docker restart qhyc-api``：
 
-      * schedule 列（合法 5 段 cron）与当前触发时间不一致 → ``reschedule_job``；
-      * enabled=false 且作业当前在跑 → ``remove_job``（基础设施作业除外，见
-        :data:`SYSTEM_JOBS`，防止"自我关停"再同步）；
-      * 已按 DB 同步的作业不做任何动作（幂等，无抖动）。
+def _check_manual_schedule_errors(db: dict[str, dict[str, Any]], live_ids: set[str]) -> None:
+    """DB 写 ``schedule='manual'`` 但代码 ``JobDef`` 非 manual（且已注册运行）→ 配置错误告警。
 
-    已知限制：DB 新增/重新启用的作业（需重建 func/args，字典表未存）不在本函数范围，
-    仍须重启；本函数只处理"已注册作业的触发时间 + 禁用开关"。
-    任何异常只记日志，绝不拖垮调度器。
+    绝不把 ``manual`` 当作「静默保留代码 cron 的合法理由」；显式记入
+    ``registry_config_errors()`` 并打 ERROR 日志（不抛错搞挂调度器）。
+    """
+    try:
+        from app.jobs.catalog import build_job_catalog
+        catalog_ids = {jd.job_id for jd in build_job_catalog() if jd.job_id != "scheduler_resync"}
+    except Exception as exc:  # noqa: BLE001
+        _warn_once("catalog_import_for_manual_check", f"[task_registry] 读取 JobCatalog 失败: {exc}")
+        catalog_ids = set()
+    current: set[str] = set()
+    for tid in sorted(live_ids):
+        rec = db.get(tid)
+        if not rec:
+            continue
+        expr = rec["schedule"].strip().lower()
+        if expr == "manual" and tid in catalog_ids:
+            current.add(tid)
+            if tid not in _CONFIG_ERRORS:
+                logger.error(
+                    f"[task_registry][CONFIG_ERROR] 作业 {tid} 在 JobCatalog 非 manual，"
+                    f"但 DB schedule='manual'（配置错误，请改为真实 5 段 cron 或显式 "
+                    f"interval:/non-cron: 规格）"
+                )
+    _CONFIG_ERRORS.clear()
+    _CONFIG_ERRORS.update(current)
+
+
+def _reregister_schedules_from_db(sched: Any) -> None:
+    """按字典 ``schedule`` 列重注册运行中作业触发时间（跨 executor，只与 sched.get_jobs() 求交）。
+
+    DB 为运行时覆盖层：合法 5 段 cron 或 ``interval:<秒>`` 生效；其余保留代码默认
+    （其中 ``manual`` 判配置错误并告警）。从不从字典 ``add_job``。
     """
     tz = getattr(sched, "timezone", None)
-    try:
-        from app.core.db import get_session_factory
-
-        factory = get_session_factory()
-        with factory() as s:
-            rows = s.execute(
-                text(
-                    "SELECT task_id, schedule, enabled FROM ops.scheduled_task "
-                    "WHERE executor = 'apscheduler'"
-                )
-            ).all()
-    except Exception as exc:  # noqa: BLE001
+    db = _load_overrides_from_db()
+    if db is None:
         _warn_once(
-            "registry_unavailable_resync",
-            f"[task_registry] 周期再同步读取失败（跳过本次）: {exc}",
+            "registry_unavailable_schedule",
+            "[task_registry] 读取 schedule 列失败（沿用代码默认 cron）",
         )
         return
 
-    db = {
-        str(r[0]): {
-            "schedule": ("" if r[1] is None else str(r[1])),
-            "enabled": bool(r[2]),
-        }
-        for r in rows
-    }
+    jobs = sched.get_jobs()
+    _check_manual_schedule_errors(db, {j.id for j in jobs})
+    for job in jobs:
+        rec = db.get(job.id)
+        if not rec:
+            continue
+        expr = rec["schedule"]
+        if not expr or expr.strip().lower() == "manual":
+            continue
+        trigger = _parse_db_trigger(expr, tz)
+        if trigger is None:
+            continue
+        try:
+            cur = _trigger_sig(job.trigger)
+            new = _trigger_sig(trigger)
+            if cur is not None and cur == new:
+                continue
+            sched.reschedule_job(job.id, trigger=trigger)
+            logger.info(
+                f"[task_registry] 作业 {job.id} 触发时间已按字典 schedule={expr!r} 重注册"
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                f"[task_registry] 作业 {job.id} 按 schedule 重注册失败（沿用默认）: {exc}"
+            )
 
-    for job in sched.get_jobs():
+
+def resync_jobs_from_db(sched: Any) -> None:
+    """周期再同步：把 DB 的 schedule/enabled 变更应用到运行中的作业（跨 executor）。
+
+    匹配键只用 ``task_id``（去掉旧版 ``WHERE executor='apscheduler'`` 过滤）：
+      * enabled=false 且作业当前在跑 → ``remove_job``（:data:`SYSTEM_JOBS` 除外）；
+      * 合法 5 段 cron 或 ``interval:<秒>`` 且签名不同 → ``reschedule_job``；
+      * **绝不从字典 ``add_job``**：crontab/tsdb_job 行不可能混进 APScheduler，字典新增行
+        也不会热插进进程（需进程重启加载代码 handler，这是显式写明的架构限制）；
+      * 已按 DB 同步的作业不做任何动作（含 IntervalTrigger 签名比较，幂等无抖动）。
+    任何异常只记日志，绝不拖垮调度器。
+    """
+    tz = getattr(sched, "timezone", None)
+    db = _load_overrides_from_db()
+    if db is None:
+        _warn_once(
+            "registry_unavailable_resync",
+            "[task_registry] 周期再同步读取失败（跳过本次）",
+        )
+        return
+
+    jobs = sched.get_jobs()
+    _check_manual_schedule_errors(db, {j.id for j in jobs})
+    for job in jobs:
         rec = db.get(job.id)
         if rec is None:
             continue  # 纯代码作业（不在字典）：不动，交给代码默认
-        # ① 禁用：移除作业（基础设施作业除外，防自我关停）
         if not rec["enabled"] and job.id not in SYSTEM_JOBS:
             try:
                 sched.remove_job(job.id)
@@ -531,20 +663,19 @@ def resync_jobs_from_db(sched: Any) -> None:
                     f"[task_registry] 周期再同步移除作业 {job.id} 失败: {exc}"
                 )
             continue
-        # ② 频率：仅当与当前触发时间不一致才 reschedule（幂等，无抖动）
         expr = rec["schedule"]
-        if not expr:
+        if not expr or expr.strip().lower() == "manual":
             continue
-        trigger = _parse_db_cron(expr, tz)
+        trigger = _parse_db_trigger(expr, tz)
         if trigger is None:
             continue
         try:
-            cur = _job_crontab(job.trigger)
-            new = _job_crontab(trigger)
+            cur = _trigger_sig(job.trigger)
+            new = _trigger_sig(trigger)
         except Exception:  # noqa: BLE001
             cur = new = None
         if cur is not None and cur == new:
-            continue  # 已同步，跳过
+            continue
         try:
             sched.reschedule_job(job.id, trigger=trigger)
             logger.info(
@@ -724,7 +855,7 @@ def install_run_recorder(sched: Any) -> bool:
             except Exception as exc:  # noqa: BLE001
                 logger.opt(exception=True).warning(f"[silent-swallow] 异常被静默忽略（此处原本为 pass）: {exc}")
             key = _key(job_id, sched_times[0])
-        run_id = record_start(job_id, trigger="auto", payload=payload)
+        run_id = record_start(job_id, trigger="auto", payload=payload, executor="apscheduler")
         if run_id is not None and key:
             with pending_lock:
                 pending[key] = run_id
@@ -865,4 +996,5 @@ __all__ = [
     "apply_registry_to_scheduler",
     "install_run_recorder",
     "resync_jobs_from_db",
+    "registry_config_errors",
 ]

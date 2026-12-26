@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""S1 只读观察报告：JobCatalog 声明 vs DB 字典 ops.scheduled_task 差异对拍（不阻断）。
+"""JobCatalog 声明 vs DB 字典 vs 运行时 _build_scheduler 差异对拍报告（退出码恒 0 只读）。
 
 用法：
   python scripts/ops/diff_registry_vs_runtime.py [--json]
@@ -31,6 +31,13 @@ def main() -> int:
         )).fetchall()
     db = {str(r[0]): {"executor": str(r[1]), "enabled": bool(r[2]), "schedule": str(r[3] or "")} for r in rows}
 
+    from app.ops import task_registry as tr
+    from app.scheduler import _build_scheduler
+
+    sched = _build_scheduler()
+    runtime_ids = {j.id for j in sched.get_jobs()}
+    dict_disabled_catalog = {jid for jid in cat_ids if jid in db and not db[jid]["enabled"]}
+    expected_runtime = cat_ids - dict_disabled_catalog
     apsched_db = {k for k, v in db.items() if v["executor"] == "apscheduler"}
     in_cat_not_dict = sorted(cat_ids - set(db))
     in_cat_not_apsched_dict = sorted(cat_ids - apsched_db)
@@ -43,8 +50,22 @@ def main() -> int:
         if jid in db and len(db[jid]["schedule"].split()) != 5
     )
     out = {
-        "report": "s1_catalog_vs_dict_diff_observation",
+        "report": "s3_catalog_dict_runtime_diff",
         "non_blocking": True,
+        "runtime_job_count": len(runtime_ids),
+        "catalog_count_enabled_dict": len(expected_runtime),
+        "runtime_minus_catalog": sorted(runtime_ids - cat_ids),
+        "expected_runtime_minus_actual": sorted(expected_runtime - runtime_ids),
+        "actual_minus_expected_runtime": sorted(runtime_ids - expected_runtime),
+        "runtime_exact_match": runtime_ids == expected_runtime,
+        "in_catalog_but_executor_manual": sorted(
+            jid for jid in cat_ids if jid in db and db[jid]["executor"] == "manual"
+        ),
+        "in_catalog_but_schedule_manual": sorted(
+            jid for jid in cat_ids if jid in db and db[jid]["schedule"].strip().lower() == "manual"
+        ),
+        "degraded": bool(tr.LAST_REGISTRY_DEGRADED),
+        "config_errors": sorted(tr.registry_config_errors()),
         "catalog_count": len(cat_ids),
         "dict_apscheduler_count": len(apsched_db),
         "in_catalog_not_in_dict": in_cat_not_dict,
