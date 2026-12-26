@@ -2366,3 +2366,69 @@ def _c_ops_shadow_l2_boundary(c: Ctx) -> tuple[bool, str, str, str]:
     obs = (f"isolation=Y streak={streak}/5 sampled_days={rows_n} ready={streak >= 5} "
            f"{last_info[:120]}")
     return (not bad), label, obs, "; ".join(bad)
+
+
+def _browser_health_problems(st: dict, age_hours: float | None,
+                             last_wr_days: float | None) -> list[str]:
+    """浏览器健康 JSON 与仓单成功流水的纯判据（供守卫与单测共用）。"""
+    probs: list[str] = []
+    if st.get("ok") is not True or st.get("binary_ok") is not True \
+            or st.get("launch_persistent_ok") is not True \
+            or st.get("consumer_browser_available") is not True:
+        probs.append(f"浏览器自检标志位非全真(ok={st.get('ok')}, bin={st.get('binary_ok')}, "
+                     f"launch={st.get('launch_persistent_ok')}, wr={st.get('consumer_browser_available')})")
+    if age_hours is None:
+        probs.append("缺 checked_at_epoch 时间戳")
+    elif age_hours < -0.2 or age_hours > 26.0:
+        probs.append(f"browser_health.json 超期/时钟异常 age_hours={age_hours:.2f}（阈值 0~26h）")
+    if last_wr_days is None:
+        probs.append("近 10 天无 warehouse_receipt 成功运行记录")
+    elif last_wr_days > 10.0:
+        probs.append(f"warehouse_receipt 距上次成功 {last_wr_days:.1f} 天超 10 天")
+    return probs
+
+
+def _c_browser_runtime_health(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261226-31（细项 4B）：浏览器运行时可用且仓单链路真实有成功，而非只查路径字符串。
+
+    容器内无宿主 /opt/ms-playwright（已实测），故宿主 ensure_browser.py 每日
+    17:35 做真实 patchright 冒烟 + 消费方 browser_available() 探测并写
+    /app/runtime/browser_health.json；本守卫核对：
+      ① 自检四项标志位全 True 且 checked_at_epoch 新鲜（≤26h）；
+      ② DB 中 warehouse_receipt 近 10 天有真实 status='success' 运行（覆盖长假）。
+    """
+    import json  # noqa: PLC0415
+    import time as _time  # noqa: PLC0415
+
+    label = "仓单浏览器运行时健康（自检冒烟新鲜 + 仓单近期成功）"
+    p = Path("/app/runtime/browser_health.json")
+    if not p.exists():
+        return False, label, "无 browser_health.json", "ensure_browser.py 尚未运行或未落盘"
+    try:
+        st = json.loads(p.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "browser_health.json 解析失败", f"{type(exc).__name__}: {str(exc)[:120]}"
+
+    ep = st.get("checked_at_epoch")
+    try:
+        age_hours = (_time.time() - float(ep)) / 3600.0 if ep is not None else None
+    except (TypeError, ValueError):
+        age_hours = None
+    last_dt = c.scalar("""
+        SELECT max(finished_at) FROM ops.scheduled_task_run
+        WHERE task_id='warehouse_receipt' AND status='success'
+          AND finished_at > now() - interval '10 days'
+    """)
+    last_wr_days = None
+    if last_dt is not None:
+        from datetime import datetime as _dt, timezone as _tz
+        if getattr(last_dt, "tzinfo", None) is None:
+            last_dt = last_dt.replace(tzinfo=_tz.utc)
+        last_wr_days = (_dt.now(_tz.utc) - last_dt).total_seconds() / 86400.0
+
+    probs = _browser_health_problems(st, age_hours, last_wr_days)
+    age_txt = f"{age_hours:.1f}h" if age_hours is not None else "None"
+    wr_txt = f"{last_wr_days:.2f}d" if last_wr_days is not None else "None"
+    obs = (f"ok={st.get('ok')} binaries={len(st.get('binaries') or [])} "
+           f"自检age={age_txt} 仓单上次成功={wr_txt}")
+    return (not probs), label, obs, "；".join(probs)

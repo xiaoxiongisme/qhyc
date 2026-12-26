@@ -160,6 +160,7 @@ from scripts.ops.guards.ops_disk import (  # noqa: F401
     _c_ops_repo_hygiene_audit,
 )
 from scripts.ops.guards.ops import (  # noqa: F401
+    _c_browser_runtime_health,
     _c_roll_yield_zero_loud,
     _c_factor_freshness_coverage,
     _c_mpr_exit_exemption_wired,
@@ -1136,6 +1137,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-SHADOW-L2-BOUNDARY", "L2 后复权影子对拍隔离性与 5 交易日样本进度（CL-20261226-18）", "block", _c_ops_shadow_l2_boundary),
     # CL-20261226-13 · 守卫同族全表扫一次清零
     ("DATA-CHUNK-BASELINE-PINNED", "守卫 chunk 生命周期分层与压缩块基线钉住（CL-20261226-13）", "block", _c_data_chunk_baseline_pinned),
+    # CL-20261226-31 · 细项 4B 浏览器运行时真实可用（非路径字符串检查）
+    ("DATA-WR-BROWSER-READY", "仓单浏览器运行时健康（自检冒烟新鲜 + 仓单近期成功）", "block", _c_browser_runtime_health),
 ]
 
 
