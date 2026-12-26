@@ -23,7 +23,10 @@ if "sqlalchemy" not in sys.modules:
         import sqlalchemy  # noqa: F401
     except ImportError:
         _sa = types.ModuleType("sqlalchemy")
-        _sa.text = lambda s: s
+        class _FakeTextClause:
+            def __init__(self, s): self._s = s
+            def __str__(self): return self._s
+        _sa.text = lambda s: _FakeTextClause(s)
         sys.modules["sqlalchemy"] = _sa
 
 from scripts.ops import reclaim_compressed_shells as m  # noqa: E402
@@ -82,6 +85,7 @@ class FakeConn:
 
     def execute(self, sql, params=None):
         params = params or {}
+        sql = str(sql)
         self.calls.append((sql, params))
         s = " ".join(sql.split())
         if "current_setting('lock_timeout')" in s:
