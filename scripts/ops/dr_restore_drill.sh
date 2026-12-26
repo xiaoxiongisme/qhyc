@@ -108,8 +108,8 @@ main() {
 
     record_fail() {
         local msg="$1" irc
-        # 注意：psql -c 不插值 :'var'，必须经 stdin 传入 SQL
-        printf '%s\n' "INSERT INTO ops.dr_restore_drill (target, status, detail) VALUES (:'tgt', 'fail', :'det')" | \
+        # 注意：psql -c 不插值 :'var'，必须经 stdin 传入 SQL；stdin 模式语句必须以 ; 结尾
+        printf '%s\n' "INSERT INTO ops.dr_restore_drill (target, status, detail) VALUES (:'tgt', 'fail', :'det');" | \
             docker exec -i "$PG" psql -U futures -d "$DB" -v ON_ERROR_STOP=1 -q \
                 -v tgt="$KEY_TABLES" -v det="$msg" \
                 >"$LOG_DIR/insert_fail.log" 2>&1
@@ -235,7 +235,7 @@ main() {
           (target, src_rows, restored_rows, coverage, hypertables_src, hypertables_dst,
            elapsed_s, dump_bytes, status, detail)
         VALUES (:'tgt', ${SRC_ROWS}, ${DST_ROWS}, ${MIN_COV}, ${HT_SRC}, ${HT_DST},
-                ${ELAPSED}, ${DUMP_BYTES}, :'st', :'det')"
+                ${ELAPSED}, ${DUMP_BYTES}, :'st', :'det');"
     printf '%s\n' "$INS_SQL" | docker exec -i "$PG" psql -U futures -d "$DB" -v ON_ERROR_STOP=1 -q \
         -v tgt="$KEY_TABLES" -v st="$STATUS" -v det="$FULL_DETAIL" >"$LOG_DIR/insert.log" 2>&1
     INS_RC=$?

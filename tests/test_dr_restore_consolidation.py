@@ -317,6 +317,8 @@ class TestDrFullMainMocked(unittest.TestCase):
         self.assertIn(":'det'", r["sql"])
         self.assertIn("st=ok", r["vars"])
         self.assertIn(":'tgt'", r["sql"])
+        # psql stdin 模式按分号切分语句，缺少结尾 ; 会把下一条语句拼进 INSERT
+        self.assertTrue(r["sql"].rstrip().endswith(";"), f"stdin SQL must end with ;: {r['sql']!r}")
 
     def test_full_main_restore_failure_writes_fail_with_stderr_and_cleans(self):
         r = self._run_mock_main({"MOCK_RESTORE_RC": "1"})
@@ -336,6 +338,7 @@ class TestDrFullMainMocked(unittest.TestCase):
         self.assertIn("dropdb", r["calls"])
         self.assertIn("PG数据盘", r["vars"])
         self.assertIn("'fail'", r["sql"])
+        self.assertTrue(r["sql"].rstrip().endswith(";"), f"stdin fail SQL must end with ;: {r['sql']!r}")
         # 空间不足不得进入 pg_dump
         self.assertNotIn("dump 完成", r["stdout"])
 
