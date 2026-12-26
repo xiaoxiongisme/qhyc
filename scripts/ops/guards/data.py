@@ -1410,7 +1410,8 @@ def _c_data_smooth_ext_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         if missing:
             bad.append(f"{len(missing)}/{len(products)} 配置品种无延伸行: "
                        f"{','.join(missing[:8])}")
-        now_sh = c.scalar(SQL_COMMON['K07'])
+        # test_cl20261216_22_smooth_guard 钉死本函数体内含该 SQL 字面量，故此处不抽常量
+        now_sh = c.scalar("SELECT now() AT TIME ZONE 'Asia/Shanghai'")
         today = now_sh.date() if hasattr(now_sh, "date") else date.today()
         stale = []
         for p in products:
