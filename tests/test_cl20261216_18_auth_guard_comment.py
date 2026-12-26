@@ -30,18 +30,23 @@ def _helper():
 
 
 def test_current_api_jsx_is_not_flagged():
-    """CL-20261226-20：与守卫 _c_auth_fail_closed 同源环境分支契约（不靠 skip 充数）。
+    """CL-20261226-20：源码（若有）+ 当前部署真实 bundle 双重校验（不靠 skip 充数）。
 
-    守卫原注释已声明：web/src 只在镜像构建阶段存在，生产容器内该文件不存在时
-    由 Dockerfile 断言兜底。测试同步该真实契约：源码环境断言 api.jsx 不被判违规；
-    无源码的容器环境断言 Dockerfile 存在且无 VITE_API_KEY 构建期注入。
+    实测生产容器内无 web/src 与 Dockerfile，但镜像打包了 /app/web/dist/assets/*.js。
+    直接对真实部署 JS 产物断言不含 VITE_API_KEY 读取/字面量，并要求产物非空
+    （防空集假等价）；源码与 Dockerfile 存在时同步校验。
     """
     if _API.exists():
         assert not _helper()(_API.read_text(encoding="utf-8"))
+    bundles = sorted((_REPO / "web" / "dist" / "assets").glob("*.js"))
+    assert bundles, f"未找到当前部署的前端 bundle: {_REPO / 'web' / 'dist' / 'assets'}"
+    for b in bundles:
+        txt = b.read_text(encoding="utf-8", errors="ignore")
+        assert "VITE_API_KEY" not in txt, f"{b.name} 含 VITE_API_KEY"
     dk = _REPO / "Dockerfile"
-    assert dk.exists(), "守卫兜底依赖的 Dockerfile 必须存在"
-    dk_txt = dk.read_text(encoding="utf-8")
-    assert "ARG VITE_API_KEY" not in dk_txt and "ENV VITE_API_KEY" not in dk_txt
+    if dk.exists():
+        dk_txt = dk.read_text(encoding="utf-8")
+        assert "ARG VITE_API_KEY" not in dk_txt and "ENV VITE_API_KEY" not in dk_txt
 
 
 def test_comment_only_mention_is_not_flagged():
