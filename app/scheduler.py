@@ -53,6 +53,9 @@ from app.jobs.five_min_exit import (
     _five_min_s2_brief_job,
     _five_min_s2_eod_job,
 )
+from app.jobs.watermark_shadow import (  # noqa: F401  S5 影子 job re-export（保持外部打桩同址）
+    _five_min_s2_watermark_shadow_job,
+)
 from app.jobs.ingest_bars import (
     _daily_futures_refresh_job,
     _extend_index_8888,

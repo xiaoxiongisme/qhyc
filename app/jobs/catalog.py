@@ -198,6 +198,14 @@ def build_job_catalog(settings: Any = None, *, switch_on: Callable[..., bool] | 
                CronTrigger(minute="*/5", timezone=tz), switch_key="five_min_s2_sim_enabled",
                drain_class="critical_exit", task_type="five_min_s2_scan", label="sim", heartbeat_gap_days=_GAP_DAILY,
                log_message="[scheduler] registered five_min_s2_scan every 5min (sim, S2, switch-gated)"),
+        # S5（CL-20261226-41）：5m 数据水位影子实验组。2s 心跳但 IDLE/已完成桶零 SQL；
+        # 只写 ops.shadow_watermark_log，绝不替换本生产 five_min_s2_scan、绝不下单。
+        JobDef("five_min_s2_watermark_shadow", "app.jobs.watermark_shadow:_five_min_s2_watermark_shadow_job",
+               IntervalTrigger(seconds=2, timezone=tz), switch_key="five_min_s2_watermark_shadow_enabled",
+               switch_mode="internal", drain_class="batch", task_type="five_min_watermark_shadow",
+               label="shadow", misfire_grace_time=5,
+               watermark={"mode": "shadow_only", "expected_ratio": 0.95, "day_deadline_s": 90, "night_deadline_s": 120},
+               log_message="[scheduler] registered five_min_s2_watermark_shadow (2s shadow-only, no order, no prod write)"),
         JobDef("five_min_exit_scan", "app.jobs.five_min_exit:_five_min_exit_job",
                CronTrigger(minute="*/5", timezone=tz), switch_key="five_min_exit_sim_enabled",
                drain_class="critical_exit", task_type="five_min_exit_scan", label="exit", heartbeat_gap_days=_GAP_DAILY,
