@@ -106,9 +106,12 @@ def main() -> int:
             "SELECT max(trade_date) FROM futures_rule WHERE trade_date <= CURRENT_DATE"
         )).scalar())
         lo, hi = _sh_day_utc_bounds(as_of)
-        syms = s.execute(text("SELECT l3_ref.tradable_scope_array()")).scalar()
+        scope = s.execute(text("SELECT l3_ref.tradable_scope_array()")).scalar() or []
+        # 生产 l2_adj.bar_*_ba 仅覆盖 38 个 888 主连（不含 8888 指数层），
+        # 影子口径必须与生产 BA 表覆盖一致，否则 8888 会被误判为「缺行」。
+        syms = [x for x in scope if x.endswith("888") and not x.endswith("8888")]
         if not syms:
-            raise RuntimeError("l3_ref.tradable_scope_array() 为空，拒绝以全品种口径对拍")
+            raise RuntimeError("l3_ref.tradable_scope_array() 无 888 主连，拒绝以全品种口径对拍")
         s.execute(text("SET TRANSACTION READ ONLY"))
         results = []
         for freq, (src, dst) in FREQS.items():
