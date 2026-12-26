@@ -15,6 +15,10 @@
 #     把 pg_restore stderr 尾部写入 detail，不再盲查。所有字符串经 psql -v :'var' 绑定防引号注入。
 #  4) 临时库名含 PID 防同秒碰撞；日志目录 mktemp 唯一化并在 cleanup 清理；trap 安装于 main 内，
 #     纯函数 check_space / compute_status 可被单测 source 后直接调用（source 零副作用）。
+#  5) 00:05 全量实测补丁：psql -c 不做 :'var' 变量插值（会报 syntax error at or near ":"），所有含
+#     :'var' 的 INSERT 一律改走 stdin（printf | docker exec -i psql ... -v ...）；trap cleanup EXIT
+#     引用的 TMPDB / IN_CONTAINER / LOG_DIR 必须放全局作用域（main 内 local 在 return 后销毁会导致
+#     set -u 下 trap 报 unbound variable 而跳过 dropdb/rm 清理）。
 
 set -uo pipefail
 
@@ -24,6 +28,11 @@ MIN_COVERAGE="${DR_MIN_COVERAGE:-0.99}"
 KEY_TABLES="${DR_KEY_TABLES:-l1_mkt.bar_5m,l1_mkt.bar_15m,l2_adj.bar_5m_ba,l0_raw.minute_bar}"
 PGDATA_DIR="${DR_PGDATA_DIR:-/var/lib/postgresql/data}"
 TMP_DIR="${DR_DUMP_DIR:-/tmp}"
+
+# EXIT trap 在 main return 后才执行，以下三个清理目标变量必须为全局（禁止在 main 内 local）
+TMPDB=""
+IN_CONTAINER=""
+LOG_DIR=""
 
 log() { echo "[dr_drill $(date -Is)] $*"; }
 
@@ -78,26 +87,33 @@ clean_err_tail() {
 }
 
 main() {
-    local T0 TMPDB IN_CONTAINER LOG_DIR
+    local T0
     T0=$(date +%s)
     TMPDB="dr_drill_$(date +%s)_$$"
     IN_CONTAINER="${TMP_DIR%/}/${TMPDB}.dump"
     LOG_DIR=$(mktemp -d /tmp/dr_drill_logs.XXXXXX)
 
     cleanup() {
-        docker exec "$PG" dropdb -U futures --if-exists "$TMPDB" >/dev/null 2>&1
-        docker exec "$PG" rm -f "$IN_CONTAINER" >/dev/null 2>&1
-        rm -rf "$LOG_DIR"
+        if [ -n "${TMPDB:-}" ]; then
+            docker exec "$PG" dropdb -U futures --if-exists "$TMPDB" >/dev/null 2>&1
+        fi
+        if [ -n "${IN_CONTAINER:-}" ]; then
+            docker exec "$PG" rm -f "$IN_CONTAINER" >/dev/null 2>&1
+        fi
+        if [ -n "${LOG_DIR:-}" ] && [ -d "${LOG_DIR:-}" ]; then
+            rm -rf "$LOG_DIR"
+        fi
     }
     trap cleanup EXIT
 
     record_fail() {
-        local msg="$1"
-        docker exec "$PG" psql -U futures -d "$DB" -v ON_ERROR_STOP=1 -q \
-            -v tgt="$KEY_TABLES" -v det="$msg" \
-            -c "INSERT INTO ops.dr_restore_drill (target, status, detail) VALUES (:'tgt', 'fail', :'det')" \
-            >"$LOG_DIR/insert_fail.log" 2>&1
-        local irc=$?
+        local msg="$1" irc
+        # 注意：psql -c 不插值 :'var'，必须经 stdin 传入 SQL
+        printf '%s\n' "INSERT INTO ops.dr_restore_drill (target, status, detail) VALUES (:'tgt', 'fail', :'det')" | \
+            docker exec -i "$PG" psql -U futures -d "$DB" -v ON_ERROR_STOP=1 -q \
+                -v tgt="$KEY_TABLES" -v det="$msg" \
+                >"$LOG_DIR/insert_fail.log" 2>&1
+        irc=$?
         log "FAIL: ${msg} (insert_rc=${irc})"
         if [ "$irc" -ne 0 ]; then
             echo "[dr_drill] 严重：写入失败状态记录失败！$(clean_err_tail "$LOG_DIR/insert_fail.log")" >&2
@@ -213,14 +229,15 @@ main() {
     local FULL_DETAIL INS_RC
     FULL_DETAIL="rc(dump/pre/post/restore)=${DUMP_RC}/${PRE_OK}/${POST_OK}/${RESTORE_RC}; min_cov=${MIN_COV} total_cov=${TOTAL_COV} min_req=${MIN_COVERAGE}; ${DETAIL} restore_err_tail=$(clean_err_tail "$LOG_DIR/restore.log")"
 
-    # psql :'var' 安全转义单引号，禁止注入或引号截断 SQL；写入失败必须非零退出
-    docker exec "$PG" psql -U futures -d "$DB" -v ON_ERROR_STOP=1 -q \
-        -v tgt="$KEY_TABLES" -v st="$STATUS" -v det="$FULL_DETAIL" \
-        -c "INSERT INTO ops.dr_restore_drill
-              (target, src_rows, restored_rows, coverage, hypertables_src, hypertables_dst,
-               elapsed_s, dump_bytes, status, detail)
-            VALUES (:'tgt', ${SRC_ROWS}, ${DST_ROWS}, ${MIN_COV}, ${HT_SRC}, ${HT_DST},
-                    ${ELAPSED}, ${DUMP_BYTES}, :'st', :'det')" >"$LOG_DIR/insert.log" 2>&1
+    # psql :'var' 安全转义单引号，禁止注入或引号截断 SQL；必须走 stdin（-c 不插值）；写入失败必须非零退出
+    local INS_SQL
+    INS_SQL="INSERT INTO ops.dr_restore_drill
+          (target, src_rows, restored_rows, coverage, hypertables_src, hypertables_dst,
+           elapsed_s, dump_bytes, status, detail)
+        VALUES (:'tgt', ${SRC_ROWS}, ${DST_ROWS}, ${MIN_COV}, ${HT_SRC}, ${HT_DST},
+                ${ELAPSED}, ${DUMP_BYTES}, :'st', :'det')"
+    printf '%s\n' "$INS_SQL" | docker exec -i "$PG" psql -U futures -d "$DB" -v ON_ERROR_STOP=1 -q \
+        -v tgt="$KEY_TABLES" -v st="$STATUS" -v det="$FULL_DETAIL" >"$LOG_DIR/insert.log" 2>&1
     INS_RC=$?
     if [ "$INS_RC" -ne 0 ]; then
         echo "[dr_drill] 严重：写入演练结果记录失败 rc=${INS_RC}！$(clean_err_tail "$LOG_DIR/insert.log")" >&2

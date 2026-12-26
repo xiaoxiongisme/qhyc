@@ -6,6 +6,7 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import tempfile
 import types
 import unittest
 from datetime import datetime, timezone
@@ -197,6 +198,146 @@ class TestDrGuardsAndConsolidationContract(unittest.TestCase):
         # 若 minute_bar 不在 NOISY_DEL，周日/夜间运行 smoke 时基座行本身即 offhours 污染全部用例。
         from scripts.ops.guard_db_smoke_cases import NOISY_DEL
         self.assertIn("l0_raw.minute_bar", NOISY_DEL)
+
+
+_MOCK_DOCKER_BASH = r'''
+docker() {
+    local all="$*"
+    shift || true
+    while [[ "${1:-}" == "-i" || "${1:-}" == "-t" ]]; do shift; done
+    shift || true
+    local sub="${1:-}"
+    case "$sub" in
+        df)
+            local dpath="${@: -1}"
+            if [[ "$dpath" == *postgresql* ]]; then
+                echo "Filesystem 1B-blocks Used Available Use% Mounted on"
+                echo "/dev/vdb 200000000000 10000000000 ${MOCK_FREE_PG:-120000000000} 10% /var/lib/postgresql/data"
+            else
+                echo "Filesystem 1B-blocks Used Available Use% Mounted on"
+                echo "overlay 200000000000 10000000000 ${MOCK_FREE_TMP:-90000000000} 10% /"
+            fi
+            return 0
+            ;;
+        nice)
+            if [[ "$all" == *pg_dump* ]]; then
+                if [ "${MOCK_DUMP_RC:-0}" != "0" ]; then echo "mock_dump_error" >&2; return "${MOCK_DUMP_RC}"; fi
+                return 0
+            elif [[ "$all" == *pg_restore* ]]; then
+                if [ "${MOCK_RESTORE_RC:-0}" != "0" ]; then
+                    echo "ERROR: mock_restore_error_line from pg_restore" >&2
+                    return "${MOCK_RESTORE_RC}"
+                fi
+                return 0
+            fi
+            return 0
+            ;;
+        stat)
+            echo "8115830778"
+            return 0
+            ;;
+        dropdb)
+            echo "dropdb $all" >> "$MOCK_CALLS_LOG"
+            return 0
+            ;;
+        rm)
+            echo "rm $all" >> "$MOCK_CALLS_LOG"
+            return 0
+            ;;
+        createdb)
+            echo "createdb $all" >> "$MOCK_CALLS_LOG"
+            return 0
+            ;;
+        psql)
+            if [[ "$all" == *timescaledb_pre_restore* || "$all" == *timescaledb_post_restore* ]]; then
+                echo "t"; return 0
+            elif [[ "$all" == *"pg_database_size(current_database())"* ]]; then
+                echo "20000000000"; return 0
+            elif [[ "$all" == *hypertables* ]]; then
+                if [[ "$all" == *"-d dr_drill_"* ]]; then echo "${MOCK_HT_DST:-13}"; else echo "${MOCK_HT_SRC:-13}"; fi
+                return 0
+            elif [[ "$all" == *"count(*) FROM"* ]]; then
+                if [[ "$all" == *"-d dr_drill_"* ]]; then echo "${MOCK_DST_COUNT:-1000000}"; else echo "${MOCK_SRC_COUNT:-1000000}"; fi
+                return 0
+            else
+                printf '%s\n' "$all" >> "$MOCK_INSERT_VARS"
+                local a has_c=0
+                for a in "$@"; do [ "$a" = "-c" ] && has_c=1; done
+                if [ "$has_c" -eq 0 ]; then
+                    cat >> "$MOCK_INSERT_SQL"
+                    printf '\n' >> "$MOCK_INSERT_SQL"
+                fi
+                return "${MOCK_INSERT_RC:-0}"
+            fi
+            ;;
+    esac
+    return 0
+}
+'''
+
+
+class TestDrFullMainMocked(unittest.TestCase):
+    def _run_mock_main(self, env_overrides=None):
+        import os
+        with tempfile.TemporaryDirectory(prefix="dr_mock_test_") as td:
+            env = dict(os.environ)
+            env["MOCK_CALLS_LOG"] = os.path.join(td, "calls.log")
+            env["MOCK_INSERT_VARS"] = os.path.join(td, "insert_vars.log")
+            env["MOCK_INSERT_SQL"] = os.path.join(td, "insert_sql.log")
+            if env_overrides:
+                env.update(env_overrides)
+            cmd = f"source '{_SCRIPT}'\n{_MOCK_DOCKER_BASH}\nmain\nrc=$?\necho MAIN_RC=$rc\n"
+            bash = shutil.which("bash") or "/bin/bash"
+            p = subprocess.run([bash, "-c", cmd], capture_output=True, text=True, env=env, timeout=30)
+
+            def _rd(path):
+                return Path(path).read_text(encoding="utf-8") if Path(path).exists() else ""
+
+            mrc = None
+            for line in p.stdout.splitlines():
+                if line.startswith("MAIN_RC="):
+                    mrc = int(line.split("=", 1)[1].strip())
+            return {
+                "rc": p.returncode,
+                "main_rc": mrc,
+                "stdout": p.stdout,
+                "stderr": p.stderr,
+                "calls": _rd(env["MOCK_CALLS_LOG"]),
+                "vars": _rd(env["MOCK_INSERT_VARS"]),
+                "sql": _rd(env["MOCK_INSERT_SQL"]),
+            }
+
+    def test_full_main_happy_path_cleans_up_and_inserts_via_stdin(self):
+        r = self._run_mock_main()
+        self.assertEqual(r["main_rc"], 0, f"stdout={r['stdout']} stderr={r['stderr']}")
+        self.assertNotIn("unbound variable", r["stderr"])
+        self.assertIn("dropdb", r["calls"])
+        self.assertIn("rm -f", r["calls"])
+        # INSERT 必须走 stdin 文本（含 :'det' 占位），变量经 -v 传入且 st=ok
+        self.assertIn(":'det'", r["sql"])
+        self.assertIn("st=ok", r["vars"])
+        self.assertIn(":'tgt'", r["sql"])
+
+    def test_full_main_restore_failure_writes_fail_with_stderr_and_cleans(self):
+        r = self._run_mock_main({"MOCK_RESTORE_RC": "1"})
+        self.assertEqual(r["main_rc"], 2, f"stdout={r['stdout']} stderr={r['stderr']}")
+        self.assertNotIn("unbound variable", r["stderr"])
+        self.assertIn("dropdb", r["calls"])
+        self.assertIn("st=fail", r["vars"])
+        self.assertIn("mock_restore_error_line", r["vars"])
+        self.assertIn(":'det'", r["sql"])
+        # pg_restore 失败后仍走完 post_restore/逐表核对，由 compute_status 判 fail 并经 -v st 绑定写入
+        self.assertIn(":'st'", r["sql"])
+
+    def test_full_main_pg_space_shortage_aborts_and_cleans(self):
+        r = self._run_mock_main({"MOCK_FREE_PG": "1000000"})
+        self.assertEqual(r["main_rc"], 2, f"stdout={r['stdout']} stderr={r['stderr']}")
+        self.assertNotIn("unbound variable", r["stderr"])
+        self.assertIn("dropdb", r["calls"])
+        self.assertIn("PG数据盘", r["vars"])
+        self.assertIn("'fail'", r["sql"])
+        # 空间不足不得进入 pg_dump
+        self.assertNotIn("dump 完成", r["stdout"])
 
 
 if __name__ == "__main__":
