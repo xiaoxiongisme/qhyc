@@ -41,12 +41,32 @@ def test_auto_add_whitelist_blocks_junk_and_traversal():
 
 
 def test_restart_cmd_holds_both_fetch_locks():
+    import base64
     cmd = pub._build_restart_cmd("qhyc-api")
-    assert pub.FETCH_LOCK in cmd and pub.FETCH_HOT_LOCK in cmd
-    # 固定顺序：外层冷锁，内层热锁，最内层 docker restart
-    assert cmd.index(pub.FETCH_LOCK) < cmd.index(pub.FETCH_HOT_LOCK) < cmd.index("docker restart")
-    assert "docker restart qhyc-api" in cmd
-    assert pub.FETCH_HOT_LOCK == "/tmp/fetch_contract_hot.lock"
+    assert cmd.startswith("python3 -c ")
+    b64 = cmd.split("b64decode('", 1)[1].split("')", 1)[0]
+    py = base64.b64decode(b64).decode("utf-8")
+    assert py.index(pub.FETCH_MUTEX_KEY) < py.index(pub.FETCH_HOT_MUTEX_KEY) < py.index('"docker", "restart"')
+    assert pub.FETCH_MUTEX_KEY == "qhyc_tr:cron_fetch_1min"
+    assert pub.FETCH_HOT_MUTEX_KEY == "qhyc_tr:cron_fetch_contract_hot"
+    assert "qhyc_tr:cron_fetch_contract_hot" in py and "docker" in py
+    assert 'CONTAINER = \'qhyc-api\'' in py
+    assert "pg_advisory_lock(hashtextextended(" in py
+    assert "flock" not in py
+    # 子命令在持锁后执行，finally 释放锁
+    assert py.index("pg_advisory_lock(hashtextextended(") < py.index("subprocess.run([\"docker\", \"restart\"")
+    assert "pg_advisory_unlock(hashtextextended(" in py
+    with pytest.raises(ValueError):
+        pub._build_restart_cmd("qhyc-api; rm -rf /")
+
+
+def test_drain_blocks_on_failure_and_skip_drain_bypasses(monkeypatch):
+    monkeypatch.setattr(pub, "_ssh",
+                        lambda s, check=True, timeout=120: (_ for _ in ()).throw(RuntimeError("DRAIN TIMEOUT")))
+    assert pub._drain_before_restart(timeout=2) is False
+    # skip_drain 不调用远端且大声放行
+    monkeypatch.setattr(pub, "_ssh", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应调用")))
+    assert pub._drain_before_restart(timeout=2, skip_drain=True) is True
 
 
 def test_staging_gate_happy_path(monkeypatch):

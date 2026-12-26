@@ -20,10 +20,24 @@ def _c_ops_schedule_source_aligned(c: Ctx) -> tuple[bool, str, str, str]:
     比对两处真相；无镜像流水的任务跳过（不误伤从未触发过的低频任务）。
     """
     runner = _5m_src("scripts", "ops", "task_runner.py")
+    pub_src = _5m_src("scripts", "ops", "publish.py")
     static_ok = (
         "def _host_cron_spec(" in runner
         and 'payload["host_cron"]' in runner
         and "CAST(:'payload' AS jsonb)" in runner
+        # S4：task_runner PG advisory lock 互斥 + skipped 状态 + flock 降级 +
+        # 自动补登记如实标 crontab；publish 持同命名空间 PG 锁重启且排空超时可阻断。
+        and "pg_try_advisory_lock(hashtextextended(" in runner
+        and "pg_advisory_unlock(hashtextextended(" in runner
+        and "APP_NAME = \"qhyc_task_runner\"" in runner
+        and "_record_run(task_id, \"skipped\"" in runner
+        and "flock_fallback" in runner
+        and "'crontab', 'unknown'" in runner
+        and "FETCH_MUTEX_KEY = \"qhyc_tr:cron_fetch_1min\"" in pub_src
+        and "FETCH_HOT_MUTEX_KEY = \"qhyc_tr:cron_fetch_contract_hot\"" in pub_src
+        and "application_name='qhyc_task_runner'" in pub_src
+        and "--skip-drain" in pub_src
+        and "pg_advisory_lock(hashtextextended(" in pub_src
     )
     try:
         rows = c.rows("""
@@ -46,7 +60,20 @@ def _c_ops_schedule_source_aligned(c: Ctx) -> tuple[bool, str, str, str]:
             f"{type(exc).__name__}: {str(exc)[:180]}"
     bad = [f"{r[0]}(DB={r[1]!r}, 宿主={r[2]!r})" for r in rows]
     if not static_ok:
-        bad.append("task_runner.py 未镜像 host_cron（守卫静态断言失败）")
+        bad.append("task_runner/publish 未满足 host_cron 镜像或 S4 互斥锁静态断言")
+    try:
+        cdef = str(c.scalar(
+            "SELECT pg_get_constraintdef(oid) FROM pg_constraint "
+            "WHERE conrelid='ops.scheduled_task_run'::regclass "
+            "AND conname='scheduled_task_run_status_check'") or "")
+        cval = c.scalar(
+            "SELECT convalidated::text FROM pg_constraint "
+            "WHERE conrelid='ops.scheduled_task_run'::regclass "
+            "AND conname='scheduled_task_run_status_check'")
+        if "'skipped'" not in cdef or str(cval) not in ("t", "true", "True"):
+            bad.append(f"scheduled_task_run_status_check 未含 skipped 或未 VALIDATE: {cdef[:120]}")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"CHECK 约束查询失败 {type(exc).__name__}")
     if bad:
         return False, "DB调度与宿主crontab一致", f"不一致 {len(rows)} 项", \
             "；".join(bad[:8])

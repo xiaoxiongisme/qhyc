@@ -54,6 +54,8 @@ fast-forward 失败，只能 `git checkout --` 丢弃再拉。表面上补救了
 from __future__ import annotations
 
 import argparse
+import base64
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -67,14 +69,13 @@ API_CONTAINER = "qhyc-api"
 DB_CONTAINER = "qhyc-timescaledb"
 API_IMAGE_FALLBACK = "qhyc:latest"
 DEPLOY_MARK = ".deployed_sha"  # 生产仓库根，untracked；守卫 C5 读它
-#: CL-20261113-02：fetch cron（宿主 crontab）用 flock -n /tmp/fetch_1min.lock
-#: 守护在途采集；重启 qhyc-api 前先抢同一把锁并持锁执行 restart，避免在途 fetch
-#: 被 docker restart 误杀成 exit 137（11-13 00:30 实证）。路径与 fetch cron 一致。
-FETCH_LOCK = "/tmp/fetch_1min.lock"
-#: CL-20261226-25（G-1）：热采集 cron_fetch_contract_hot 用另一把锁
-#: （/tmp/fetch_contract_hot.lock），此前重启只抢 FETCH_LOCK，导致 12-26 02:20
-#: 发布重启把在途热采集撞成 exit 137。重启 api 必须同时持两把锁。
-FETCH_HOT_LOCK = "/tmp/fetch_contract_hot.lock"
+#: S4（互斥统一）：fetch 采集与重启互斥统一改为 PG 会话级 advisory lock，键名与
+#: task_runner.py 默认 mutex_key = 'qhyc_tr:<task_id>' 完全一致。此前用宿主
+#: /tmp/*.lock flock，task_runner 在锁外排队、publish 在锁内重启，两个锁命名空间
+#: 互不相通且重启等待期间新 cron 会冷启动撞车。现在重启在同一 psql 会话内按固定
+#: 顺序持有冷、热两把锁，持锁全程覆盖 docker restart。
+FETCH_MUTEX_KEY = "qhyc_tr:cron_fetch_1min"
+FETCH_HOT_MUTEX_KEY = "qhyc_tr:cron_fetch_contract_hot"
 
 #: G-1 预跑门禁 staging 目录：宿主路径在 /app/runtime 的 bind mount 源下，
 #: 因此同一个 qhyc-api 容器内可通过 /app/runtime/staging/<name> 直接访问。
@@ -140,12 +141,102 @@ def _plan_auto_add(untracked: list[str]) -> tuple[list[str], list[str]]:
     return auto, refused
 
 
+_RESTART_SCRIPT_TMPL = r'''
+import os, select, subprocess, sys, time
+
+KEYS = ["__FETCH_MUTEX__", "__FETCH_HOT_MUTEX__"]
+CONTAINER = __CONTAINER_REPR__
+PSQL = ["docker", "exec", "-i", "qhyc-timescaledb", "psql", "-X", "-q",
+        "-U", "futures", "-d", "futures", "-v", "ON_ERROR_STOP=1", "-t", "-A"]
+
+p = subprocess.Popen(PSQL, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE, bufsize=0)
+buf = b""
+seq = 0
+
+def ex(sql, timeout=30.0):
+    global buf, seq
+    seq += 1
+    m = ("__QHYC_PUB_MARK_%d__" % seq).encode("ascii")
+    body = sql.strip().rstrip(";")
+    p.stdin.write((body + ";\n\\echo " + m.decode("ascii") + "\n").encode("utf-8"))
+    p.stdin.flush()
+    end = time.monotonic() + timeout
+    while True:
+        lines = buf.split(b"\n")
+        for i, ln in enumerate(lines[:-1]):
+            if ln.strip() == m:
+                out = b"\n".join(lines[:i]).decode("utf-8", errors="replace").strip()
+                buf = b"\n".join(lines[i + 1:])
+                return out
+        if p.poll() is not None:
+            err = p.stderr.read() or b""
+            raise RuntimeError("psql exited rc=%s stderr=%s" % (
+                p.returncode, err.decode("utf-8", errors="replace")[-300:]))
+        rem = end - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(sql[:80])
+        r, _, _ = select.select([p.stdout], [], [], min(rem, 1.0))
+        if r:
+            chunk = os.read(p.stdout.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError("psql stdout EOF")
+            buf += chunk
+
+rc = 1
+try:
+    ex("SET application_name = 'qhyc_publish_restart'")
+    ex("SET lock_timeout = '1200s'")
+    for k in KEYS:
+        ex("SELECT pg_advisory_lock(hashtextextended('" + k + "', 0))", timeout=1230)
+    print("PG advisory locks held: " + ", ".join(KEYS), flush=True)
+    cp = subprocess.run(["docker", "restart", CONTAINER], stdin=subprocess.DEVNULL)
+    rc = cp.returncode
+finally:
+    try:
+        if p.poll() is None and p.stdin is not None:
+            for k in KEYS:
+                try:
+                    p.stdin.write(("SELECT pg_advisory_unlock(hashtextextended('"
+                                   + k + "', 0));\n").encode("utf-8"))
+                except Exception:
+                    break
+            p.stdin.flush()
+    except Exception:
+        pass
+    try:
+        if p.stdin is not None:
+            p.stdin.close()
+    except Exception:
+        pass
+    try:
+        p.wait(timeout=10)
+    except Exception:
+        p.kill()
+        try:
+            p.wait(timeout=5)
+        except Exception:
+            pass
+    for s in (p.stdout, p.stderr):
+        try:
+            if s is not None:
+                s.close()
+        except Exception:
+            pass
+sys.exit(rc)
+'''
+
+
 def _build_restart_cmd(container: str = API_CONTAINER) -> str:
-    """构造同时持有冷、热采集锁的 api 重启命令（固定加锁顺序，防死锁）。"""
-    return (
-        f"flock -x -w 600 {FETCH_LOCK} -c "
-        f"\"flock -x -w 600 {FETCH_HOT_LOCK} -c 'docker restart {container}'\""
-    )
+    """构造同时持有冷、热 PG advisory lock 的 api 重启命令（固定加锁顺序防死锁）。"""
+    if not re.fullmatch(r"[A-Za-z0-9_.\-]+", container):
+        raise ValueError(f"非法容器名: {container!r}")
+    py = (_RESTART_SCRIPT_TMPL
+          .replace("__FETCH_MUTEX__", FETCH_MUTEX_KEY)
+          .replace("__FETCH_HOT_MUTEX__", FETCH_HOT_MUTEX_KEY)
+          .replace("__CONTAINER_REPR__", repr(container)))
+    b64 = base64.b64encode(py.encode("utf-8")).decode("ascii")
+    return f'python3 -c "import base64;exec(base64.b64decode(\'{b64}\'))"'
 
 
 def _cleanup_staging_worktree(host_dir: str) -> None:
@@ -215,33 +306,46 @@ def _run_staging_pytest_gate(full_sha: str) -> None:
         _cleanup_staging_worktree(host_dir)
 
 
-def _drain_minute_pipeline(timeout: int = 420) -> bool:
-    """重启 scheduler 前等分钟管线 advisory 锁空闲（N17 / CL-20261209-03）。
+def _drain_before_restart(timeout: int = 300, skip_drain: bool = False) -> bool:
+    """重启前排空：分钟管线 advisory 锁 + task_runner PG 锁 + critical_exit 流水。
 
-    2026-12-08 22:52 实证：publish 双重启时 22:50 轮 ``minute_and_bars`` 在途
-    被杀 → 合约分钟线缺口 22:48~23:00（12 分钟），直到 23:00 轮才回填。
-    api 侧已有 fetch 锁保护，scheduler 侧此前**完全没有排空**。
+    三重确认同时为空才判 DRAINED（每 2 秒轮询一次，至多 ``timeout`` 秒）：
+      1. ``qhyc_minute_bar_pipeline`` advisory 锁空闲（N17 分钟线不被拦腰截断）；
+      2. ``application_name='qhyc_task_runner'`` 的已授予 advisory 锁会话数 = 0
+         （宿主经 task_runner 跑的冷/热采集、cleanup、备份等在途任务全部收口）；
+      3. ``drain_class='critical_exit'`` 的作业在 ``ops.scheduled_task_run`` 中
+         近 30 分钟无 ``status='running'`` 记录（防 5m 扫描/手动 tick 在重启间隙被打断）。
 
-    复用 ``app.ingest.synthesizer.minute_pipeline_lock`` 的会话级 advisory lock
-    （键 ``qhyc_minute_bar_pipeline``）：采集/合成每轮全程持有，锁空闲即无在途
-    管线。按秒轮询至多 ``timeout`` 秒；超时只告警不阻断（紧急修复优先），
-    但留痕要求人工确认是否有泄漏锁。
+    默认超时**返回 False（中止发布）**——不再像以前那样只告警继续杀任务。
+    紧急通道须显式 ``--skip-drain``（大声告警并留痕）。
     """
+    if skip_drain:
+        print("  ⚠⚠ --skip-drain 紧急通道生效：跳过重启前排空检查（事后须补台账说明）")
+        return True
+    sql = (
+        "SELECT "
+        "(SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted "
+        "AND objid=hashtext('qhyc_minute_bar_pipeline'))::text || '|' || "
+        "(SELECT count(DISTINCT l.pid) FROM pg_locks l JOIN pg_stat_activity a "
+        "ON a.pid=l.pid WHERE l.locktype='advisory' AND l.granted "
+        "AND a.application_name='qhyc_task_runner')::text || '|' || "
+        "(SELECT count(*) FROM ops.scheduled_task_run WHERE status='running' "
+        "AND started_at > now() - interval '30 minutes' AND task_id IN "
+        "('five_min_s2_scan','five_min_exit_scan','s2_manual_tick','v5x_close_scan'))::text"
+    )
+    rounds = max(1, int(timeout) // 2)
     script = (
-        f"for i in $(seq 1 {timeout}); do "
-        f"n=$(docker exec {DB_CONTAINER} psql -U futures -d futures -t -A "
-        "-c \"SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND granted "
-        "AND objid=hashtext('qhyc_minute_bar_pipeline')\"); "
-        "if [ \"$n\" = \"0\" ]; then echo DRAINED; exit 0; fi; "
-        "sleep 1; done; echo 'DRAIN TIMEOUT'; exit 1"
+        f"for i in $(seq 1 {rounds}); do "
+        f"v=$(docker exec {DB_CONTAINER} psql -U futures -d futures -t -A -c \"{sql}\" | tr -d '[:space:]'); "
+        f"if [ \"$v\" = \"0|0|0\" ]; then echo DRAINED; exit 0; fi; "
+        "sleep 2; done; echo \"DRAIN TIMEOUT last=$v\"; exit 1"
     )
     try:
         out = _ssh(script, check=True, timeout=timeout + 60).strip()
-        print(f"  分钟管线排空：{out}")
+        print(f"  重启前排空：{out}（分钟管线/task_runner/critical_exit 全空闲）")
         return True
-    except Exception as exc:  # noqa: BLE001 —— 紧急通道优先，不让排空卡住发布
-        print(f"  ⚠ 分钟管线排空超时/失败（{type(exc).__name__}）：{exc}；"
-              f"继续重启，但须人工确认是否残留泄漏锁")
+    except Exception as exc:  # noqa: BLE001 —— 由调用方决定中止发布（默认）或显式跳过
+        print(f"  ✗ 重启前排空超时/失败（{type(exc).__name__}）：{str(exc)[-400:]}")
         return False
 
 
@@ -289,6 +393,10 @@ def main() -> int:
     ap.add_argument("--allow-dirty", action="store_true",
                     help="允许本地有未提交改动（只推送已有提交；不推荐）")
     ap.add_argument("--no-restart", action="store_true", help="即使改了 app/ 也不重启")
+    ap.add_argument("--skip-drain", action="store_true",
+                    help="紧急故障通道：跳过重启前排空检查（大声告警，事后须补台账）")
+    ap.add_argument("--drain-timeout", type=int, default=300,
+                    help="重启前排空最长等待秒数（默认 300s，超时中止重启与发布收口）")
     ap.add_argument("--emergency-skip-api", action="store_true",
                     help="M5 紧急通道：只重启 scheduler，跳过 api（必须 24h 内补台账登记）")
     ap.add_argument("--branch", default=BRANCH)
@@ -504,9 +612,13 @@ def main() -> int:
     if need_restart and not a.no_restart:
         print(f"{'app/ 有 ' + str(len(touched_app)) + ' 个文件变更' if touched_app else '补完上次未收口的部署'}"
               f" → 双重启 {SCHED_SVC} + {API_CONTAINER}")
-        # N17 / CL-20261209-03：先等在途 minute_and_bars 收口，再重启 scheduler，
-        # 避免把正在写的分钟线拦腰截断（12-08 事故：缺口 12 分钟）。
-        _drain_minute_pipeline()
+        # S4：重启前同时排空分钟管线、task_runner 在途锁与 critical_exit 流水。
+        # 超时默认中止重启（不更新 .deployed_sha），下次重跑会因 mark_pending 补完；
+        # 紧急故障必须显式 --skip-drain。
+        if not _drain_before_restart(timeout=a.drain_timeout, skip_drain=a.skip_drain):
+            print("✗ 排空未通过，已中止服务重启（生产代码已 pull 但服务仍跑旧进程，"
+                  ".deployed_sha 未更新）。请在任务空闲窗口重跑，或紧急时显式 --skip-drain。")
+            return 1
         _ssh(f"sudo systemctl restart {SCHED_SVC} && sleep 6 && "
              f"systemctl is-active {SCHED_SVC}")
         if a.emergency_skip_api:
@@ -516,14 +628,14 @@ def main() -> int:
             print("  必须在 24h 内在 ops.change_log 补登记并安排重启；"
                   "次日 09:00 一致性守卫 C4 会报 DRIFT")
         else:
-            # ★ CL-20261113-02 + CL-20261226-25：重启前先抢冷、热两把 fetch 锁。
-            # 嵌套 flock -x -w 600 阻塞到两把锁均空闲后，持双锁执行 docker restart，
-            # 避免在途冷采集或热采集被误杀成 exit 137（12-26 02:20 热采集实证）。
+            # S4：重启前在同一 psql 会话内按固定顺序阻塞抢冷、热两把 PG advisory lock
+            # （与 task_runner.py 同命名空间），持双锁执行 docker restart，重启窗口内
+            # 新触发的 task_runner 抢不到锁会记 skipped，不会在重启后冷启动撞车。
             out = _ssh(
                 _build_restart_cmd(API_CONTAINER),
                 timeout=1500,
             ).strip()
-            print(f"  {API_CONTAINER} restart（已先等 fetch 锁）-> {out}")
+            print(f"  {API_CONTAINER} restart（已持冷、热 PG 锁）-> {out}")
             st = _ssh(f"docker ps --filter name={API_CONTAINER} --format "
                       "'{{.Status}}'", check=False).strip()
             if "Up" not in st:
