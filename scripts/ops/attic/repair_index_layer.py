@@ -32,9 +32,9 @@
 
 用法
 ----
-    python scripts/ops/repair_index_layer.py                       # 干跑，只报告
-    python scripts/ops/repair_index_layer.py --apply               # 实际修复
-    python scripts/ops/repair_index_layer.py --apply --since 2026-10-29
+    python scripts/ops/attic/repair_index_layer.py                       # 干跑，只报告
+    python scripts/ops/attic/repair_index_layer.py --apply               # 实际修复
+    python scripts/ops/attic/repair_index_layer.py --apply --since 2026-10-29
 """
 from __future__ import annotations
 
@@ -45,10 +45,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, "/app")
-sys.path.insert(0, "./scripts")
+ROOT = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "scripts"))
 
 SRC_BAD = "incr_synth_8888"
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def _connect():

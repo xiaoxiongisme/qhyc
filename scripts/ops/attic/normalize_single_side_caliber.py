@@ -13,11 +13,11 @@
     （2026-10-30 15:00+08 = 2026-10-30 07:00 UTC），用 bucket < 2026-10-30 08:00 UTC 涵盖。
 
 执行方式（容器内，串行 + 逐 chunk 提交 + 可续跑 + 可回滚）：
-    python scripts/ops/normalize_single_side_caliber.py --dry-run
-    python scripts/ops/normalize_single_side_caliber.py --apply --layers l0
-    python scripts/ops/normalize_single_side_caliber.py --apply --layers l1,l2
-    python scripts/ops/normalize_single_side_caliber.py --apply --resume   # 断点续跑
-    python scripts/ops/normalize_single_side_caliber.py --rollback         # 逆变换（volume 奇数 ±1 手）
+    python scripts/ops/attic/normalize_single_side_caliber.py --dry-run
+    python scripts/ops/attic/normalize_single_side_caliber.py --apply --layers l0
+    python scripts/ops/attic/normalize_single_side_caliber.py --apply --layers l1,l2
+    python scripts/ops/attic/normalize_single_side_caliber.py --apply --resume   # 断点续跑
+    python scripts/ops/attic/normalize_single_side_caliber.py --rollback         # 逆变换（volume 奇数 ±1 手）
 
 审计：l3_ref.bak_cl20261224_02_chunk_audit 记录每个 chunk 变换前后
       (rows, sum(volume), sum(open_interest)) 与耗时；已有 forward 记录的 chunk 默认跳过，
