@@ -74,6 +74,37 @@ def _c_ops_schedule_source_aligned(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append(f"scheduled_task_run_status_check 未含 skipped 或未 VALIDATE: {cdef[:120]}")
     except Exception as exc:  # noqa: BLE001
         bad.append(f"CHECK 约束查询失败 {type(exc).__name__}")
+    # G-4（CL-20261226-42）：非 DR 运维脚本统一仓内路径 + tunnel 守护纳入 task_runner；
+    # DR 字典行留待 DR 红后专项收编，此处显式断言 DR 行未被顺手改动。
+    try:
+        g4_rows = {r[0]: (r[1], r[2], r[3]) for r in c.rows(
+            "SELECT task_id, executor, coalesce(target, ''), coalesce(schedule, '') "
+            "FROM ops.scheduled_task WHERE task_id IN ("
+            "'cron_ops_monitor', 'cron_ops_monitor_daily', 'cron_ops_cleanup', "
+            "'cron_weekly_pgdump', 'cron_backup_health_daily', 'cron_manual_tunnel_url_sync', "
+            "'cron_dr_restore_drill')"
+        )}
+        need_g4 = (
+            "cron_ops_monitor", "cron_ops_monitor_daily", "cron_ops_cleanup",
+            "cron_weekly_pgdump", "cron_backup_health_daily", "cron_manual_tunnel_url_sync",
+        )
+        for tid in need_g4:
+            rec = g4_rows.get(tid)
+            if rec is None:
+                bad.append(f"G-4 字典缺行 {tid}")
+                continue
+            ex, tgt, sched = rec
+            if ex != "crontab" or len(sched.split()) != 5:
+                bad.append(f"{tid} executor/schedule 异常: {ex}/{sched!r}")
+            if ("/opt/" in tgt) or ("/home/ubuntu/" in tgt) or ("/Docker/qhyc/" not in tgt and not tgt.startswith("scripts/ops/")):
+                bad.append(f"{tid} target 未收编仓内: {tgt!r}")
+        if g4_rows.get("cron_manual_tunnel_url_sync", ("", "", ""))[2] != "* * * * *":
+            bad.append("cron_manual_tunnel_url_sync schedule 非 * * * * *")
+        dr_rec = g4_rows.get("cron_dr_restore_drill")
+        if dr_rec is None or dr_rec[1] != "/home/ubuntu/qhyc_work/scripts/dr_restore_drill.sh":
+            bad.append("DR 字典 target 今晚不得改动")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"G-4 收编核对失败 {type(exc).__name__}: {str(exc)[:100]}")
     if bad:
         return False, "DB调度与宿主crontab一致", f"不一致 {len(rows)} 项", \
             "；".join(bad[:8])
