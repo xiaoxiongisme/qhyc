@@ -20,7 +20,7 @@ def _c_futures_rule_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     cfg_calendar_seed_meta.seeded_through）。真源若停止播种，extend_index_8888 的坏日门
     会静默失能、换月检测停摆。本断言锁住「真源新鲜度」——这比修那张孤儿表更有价值。
     """
-    cal_max = c.scalar("SELECT max(trade_date) FROM futures_rule")
+    cal_max = c.scalar(SQL_COMMON['K14'])
     if cal_max is None:
         return (False, "futures_rule 已播种且覆盖到近 3 个自然日",
                 "futures_rule 无数据", "先跑 scripts/seed_futures_rule.py")
@@ -1103,8 +1103,8 @@ def _c_calendar_forward_coverage(c: Ctx) -> tuple[bool, str, str, str]:
     obs: list[str] = []
     now = datetime.now(ZoneInfo("Asia/Shanghai"))
     seeded = c.scalar(
-        "SELECT value FROM cfg_calendar_seed_meta WHERE key='seeded_through'")
-    cal_max = c.scalar("SELECT max(trade_date) FROM futures_rule")
+        SQL_COMMON['K08'])
+    cal_max = c.scalar(SQL_COMMON['K14'])
 
     if not seeded or not cal_max:
         bad.append("日历种子或 futures_rule 为空")

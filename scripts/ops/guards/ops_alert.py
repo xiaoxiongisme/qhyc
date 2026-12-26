@@ -306,7 +306,7 @@ def _c_alert_digest_dedup(c: Ctx) -> tuple[bool, str, str, str]:
 
     # 持久化去重：表存在 + 近 24h 实际推送留痕 ≤ 8（旧行为约 48 条/日）
     try:
-        tbl = c.rows("SELECT to_regclass('ops.notify_dedup')")[0][0]
+        tbl = c.rows(SQL_COMMON['K16'])[0][0]
         if not tbl:
             bad.append("ops.notify_dedup 未建")
         else:
@@ -527,7 +527,7 @@ def _c_v5x_brief_wired(c: Ctx) -> tuple[bool, str, str, str]:
     except Exception as e:  # noqa: BLE001
         return False, label, f"源码读取失败 {type(e).__name__}", str(e)[:200]
     try:
-        tbl = c.rows("SELECT to_regclass('ops.notify_dedup')")[0][0]
+        tbl = c.rows(SQL_COMMON['K16'])[0][0]
         if not tbl:
             bad.append("ops.notify_dedup 未建")
         else:
@@ -665,7 +665,7 @@ def _c_kpi_snapshot_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     六层缺一层即视为失效 —— 否则某层被悄悄删掉也不会有人发现。
     """
     label = "六维 KPI 每日快照新鲜且六层齐全"
-    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
+    day = c.scalar(SQL_COMMON['K03'])
     if not day:
         return False, label, "no_snapshot", "快照表存在但无任何行（调度未生效或脚本从未成功）"
     n_layer = c.scalar(
@@ -746,7 +746,7 @@ def _c_kpi_guardrail_pinned(c: Ctx) -> tuple[bool, str, str, str]:
     src = script.read_text(encoding="utf-8") if script.is_file() else ""
     mdd_ok = "MDD_LIMIT_PCT = 20.0" in src
     top5_ok = "TOP5_LIMIT_PCT = 50.0" in src
-    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
+    day = c.scalar(SQL_COMMON['K03'])
     vals: dict[str, float] = {}
     if day:
         for k, v in c.rows(
@@ -781,7 +781,7 @@ def _c_kpi_archive_caliber(c: Ctx) -> tuple[bool, str, str, str]:
     root = Path(__file__).resolve().parents[2]
     src = (root / "scripts" / "ops" / "kpi_daily_snapshot.py").read_text(
         encoding="utf-8") if (root / "scripts" / "ops" / "kpi_daily_snapshot.py").is_file() else ""
-    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
+    day = c.scalar(SQL_COMMON['K03'])
     rows: dict[str, tuple[object, str, str]] = {}
     if day:
         for k, v, cal, st in c.rows(
@@ -891,7 +891,7 @@ def _c_kpi_breach_action(c: Ctx) -> tuple[bool, str, str, str]:
     root = Path(__file__).resolve().parents[2]
     src = (root / "scripts" / "ops" / "kpi_daily_snapshot.py").read_text(
         encoding="utf-8") if (root / "scripts" / "ops" / "kpi_daily_snapshot.py").is_file() else ""
-    day = c.scalar("SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot")
+    day = c.scalar(SQL_COMMON['K03'])
     rows: dict[str, tuple[object, str, str]] = {}
     if day:
         for k, v, txt, st in c.rows(

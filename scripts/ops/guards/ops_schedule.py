@@ -757,13 +757,7 @@ def _c_guard_self_liveness(c: Ctx) -> tuple[bool, str, str, str]:
     try:
         enabled = c.scalar("SELECT enabled::text FROM ops.scheduled_task "
                            "WHERE task_id='cron_invariant_guard'")
-        row = c.rows("""
-            SELECT r.run_id, r.finished_at, r.n_total,
-                   (SELECT count(*) FROM ops.invariant_check i
-                    WHERE i.run_id = r.run_id) AS n_rows
-            FROM ops.invariant_run r
-            ORDER BY r.finished_at DESC LIMIT 1
-        """)
+        row = c.rows(SQL_COMMON['K01'])
         expected = c.scalar("""
             SELECT CASE
               WHEN (now() AT TIME ZONE 'Asia/Shanghai')::time >= time '11:10'
@@ -808,13 +802,7 @@ def _c_guard_run_complete(c: Ctx) -> tuple[bool, str, str, str]:
     except Exception as exc:  # noqa: BLE001
         bad.append(f"源码检查失败 {type(exc).__name__}: {str(exc)[:100]}")
     try:
-        rows = c.rows("""
-            SELECT r.run_id, r.finished_at, r.n_total,
-                   (SELECT count(*) FROM ops.invariant_check i
-                    WHERE i.run_id = r.run_id) AS n_rows
-            FROM ops.invariant_run r
-            ORDER BY r.finished_at DESC LIMIT 1
-        """)
+        rows = c.rows(SQL_COMMON['K01'])
         if not rows:
             bad.append("ops.invariant_run 无任何完成标记")
         else:

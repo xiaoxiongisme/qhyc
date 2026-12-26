@@ -108,8 +108,7 @@ def _c_roll_gap_aware(c: Ctx) -> tuple[bool, str, str, str]:
     label = "L2 换月映射跨休市感知（055 未回退）"
     try:
         d = c.scalar(
-            "SELECT pg_get_functiondef("
-            "'public.sp_build_l2_roll_segment(text,boolean,text)'::regprocedure)") or ""
+            SQL_COMMON['K11']) or ""
     except Exception as exc:                              # noqa: BLE001
         return False, label, f"{type(exc).__name__}: {exc}", (
             "055 三参签名不存在 → SP 已回退到 054，跨休市错归会静默复发")
@@ -190,8 +189,7 @@ def _c_roll_positivity_shortcircuit(c: Ctx) -> tuple[bool, str, str, str]:
     label = "min5 后复权 shift 默认路径短路（056 未回退）"
     try:
         d = c.scalar(
-            "SELECT pg_get_functiondef("
-            "'public.sp_build_l2_roll_segment(text,boolean,text)'::regprocedure)") or ""
+            SQL_COMMON['K11']) or ""
     except Exception as exc:                              # noqa: BLE001
         return False, label, f"{type(exc).__name__}: {exc}", "读取 SP 定义失败"
     must = {

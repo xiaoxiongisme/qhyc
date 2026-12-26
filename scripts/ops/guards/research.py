@@ -68,7 +68,7 @@ def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
     try:
         rows = c.rows("SELECT to_regclass('manual_trading.setting') IS NOT NULL")
         checks["schema_db"] = bool(rows and rows[0][0])
-        st = c.rows("SELECT enabled, public_base_url FROM manual_trading.setting WHERE id=true")
+        st = c.rows(SQL_COMMON['K05'])
         checks["setting_db"] = bool(st)
         if st:
             checks["default_off_without_url"] = bool(st[0][0]) == bool(st[0][1]) or not bool(st[0][0])
@@ -164,7 +164,7 @@ def _c_s2_manual_reply_reachable(c: Ctx) -> tuple[bool, str, str, str]:
     base = ""
     enabled = False
     try:
-        rows = c.rows("SELECT enabled, public_base_url FROM manual_trading.setting WHERE id=true")
+        rows = c.rows(SQL_COMMON['K05'])
         if rows:
             enabled = bool(rows[0][0])
             base = str(rows[0][1] or "")
@@ -223,7 +223,7 @@ def _c_s2_manual_fixed_domain(c: Ctx) -> tuple[bool, str, str, str]:
     base = ""
     enabled = False
     try:
-        rows = c.rows("SELECT enabled, public_base_url FROM manual_trading.setting WHERE id=true")
+        rows = c.rows(SQL_COMMON['K05'])
         if rows:
             enabled = bool(rows[0][0])
             base = str(rows[0][1] or "").rstrip("/")

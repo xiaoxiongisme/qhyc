@@ -64,10 +64,7 @@ def _c_signal_in_whitelist(c: Ctx) -> tuple[bool, str, str, str]:
         scope = f"V3.4 停用后（{since:%m-%d %H:%M}）"
 
     got = {r[0] for r in rows}
-    held = {r[0] for r in c.rows("""
-        SELECT DISTINCT regexp_replace(symbol, '8888?$', '')
-        FROM fusion_position WHERE COALESCE(position, 'FLAT') <> 'FLAT'
-    """)}
+    held = {r[0] for r in c.rows(SQL_COMMON['K02'])}
     label = f"策略信号品种 ⊆ 白名单 ∪ 持仓豁免（{scope} + V5X 近 7 天）"
     if not got:
         return True, label, "窗口内无信号（真空通过）", ""
@@ -113,16 +110,12 @@ def _c_l1_in_whitelist(c: Ctx) -> tuple[bool, str, str, str]:
       不加这一项，断言会在「口径正确」时永远 FAIL。
     """
     eff = c.scalar(
-        "SELECT COALESCE(verified_at, updated_at) FROM ops.change_log "
-        "WHERE change_id = 'CL-20261107-01'")
+        SQL_COMMON['K09'])
     if eff is None:
         # 台账缺失（新环境）→ 退化为保守窗口，宁可晚一点转 PASS 也不误判 PASS
-        eff = c.scalar("SELECT now() - interval '3 days'")
+        eff = c.scalar(SQL_COMMON['K17'])
 
-    held = {r[0] for r in c.rows("""
-        SELECT DISTINCT regexp_replace(symbol, '8888?$', '')
-        FROM fusion_position WHERE COALESCE(position, 'FLAT') <> 'FLAT'
-    """)}
+    held = {r[0] for r in c.rows(SQL_COMMON['K02'])}
     rows = c.rows("""
         SELECT regexp_replace(symbol, '888$', '') AS v, max(bucket) AS mx
         FROM l1_mkt.bar_60m
@@ -155,12 +148,11 @@ def _c_index_in_scope(c: Ctx) -> tuple[bool, str, str, str]:
     判据与口径生效时刻比较，衡量「现在是否还在派生」，不靠历史窗口衰减。
     """
     eff = c.scalar(
-        "SELECT COALESCE(verified_at, updated_at) FROM ops.change_log "
-        "WHERE change_id = 'CL-20261107-01'")
+        SQL_COMMON['K09'])
     if eff is None:
-        eff = c.scalar("SELECT now() - interval '3 days'")
+        eff = c.scalar(SQL_COMMON['K17'])
     n_scope = c.scalar(
-        "SELECT count(*) FROM l3_ref.v_tradable_scope WHERE symbol LIKE '%8888'")
+        SQL_COMMON['K13'])
     if not n_scope:
         return True, "L1 指数层新数据 ⊆ 口径", (
             "口径视图无 8888 符号（fail-open），跳过本断言"), ""
@@ -197,7 +189,7 @@ def _c_scope_wired(c: Ctx) -> tuple[bool, str, str, str]:
         # app/ingest/synthesizer.py（scope= 传参，由 tests/ 覆盖）。故此处只剩 L2 复权。
         # 弃用态本身由 MIG-PROC-BASELINE 的 SESSION_GRID_RETIRED token 兜住。
         ("L2 复权 sp_build_l2_back_adjusted",
-         "SELECT pg_get_functiondef('l2_adj.sp_build_l2_back_adjusted(text,text,boolean)'::regprocedure)",
+         SQL_COMMON['K10'],
          "tradable_scope_array"),
     ]
     bad, seen = [], []

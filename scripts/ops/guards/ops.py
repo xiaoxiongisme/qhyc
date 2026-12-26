@@ -230,7 +230,7 @@ def _c_daily_refresh_wired(c: Ctx) -> tuple[bool, str, str, str]:
     # 白天把「今天」当期望日会每天上午误报：两表本来就该等收盘后才有数。
     # 19:00 之前期望前一交易日；19:00 之后作业该跑完，仍缺就是真断更。
     # （CL-20261110-01 验收时实测 09:54 全天守卫被这条判据误判为 FAIL。）
-    now_sh = c.scalar("SELECT now() AT TIME ZONE 'Asia/Shanghai'")
+    now_sh = c.scalar(SQL_COMMON['K07'])
     if exp is not None and now_sh.hour < 19:
         prev = c.scalar(
             "SELECT max(trade_date) FROM futures_rule WHERE trade_date < :d", d=exp)
@@ -913,7 +913,7 @@ def _c_v5x_two_batch(c: Ctx) -> tuple[bool, str, str, str]:
                 # 取官方日历覆盖内最后一根 bar。未来日历尚未播种时，最新周五夜盘
                 # 的下一交易日本来就必须 fail-closed；不能拿这个真实边界当守卫故障。
                 seeded = s.execute(text(
-                    "SELECT value FROM cfg_calendar_seed_meta WHERE key='seeded_through'"
+                    SQL_COMMON['K08']
                 )).scalar()
                 row = s.execute(text(
                     "SELECT max(bucket) FROM l2_adj.bar_60m_ba "

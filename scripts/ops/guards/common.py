@@ -552,3 +552,25 @@ def ast_str_count(source: str, needle: str, *, scope_func: str | None = None) ->
     return sum(1 for n in ast.walk(node)
                if isinstance(n, ast.Constant) and isinstance(n.value, str)
                and id(n) not in doc_ids and needle in n.value)
+
+
+# CL-20261226-17：守卫重复 SQL 常量集中定义（逐字节等价于原字面量）
+SQL_COMMON: dict[str, str] = {
+    'K01': '\n            SELECT r.run_id, r.finished_at, r.n_total,\n                   (SELECT count(*) FROM ops.invariant_check i\n                    WHERE i.run_id = r.run_id) AS n_rows\n            FROM ops.invariant_run r\n            ORDER BY r.finished_at DESC LIMIT 1\n        ',
+    'K02': "\n        SELECT DISTINCT regexp_replace(symbol, '8888?$', '')\n        FROM fusion_position WHERE COALESCE(position, 'FLAT') <> 'FLAT'\n    ",
+    'K03': 'SELECT max(snapshot_date) FROM ops.optimization_kpi_snapshot',
+    'K04': 'SELECT DISTINCT trade_date FROM futures_rule WHERE trade_date <= CURRENT_DATE ORDER BY trade_date DESC LIMIT 120',
+    'K05': 'SELECT enabled, public_base_url FROM manual_trading.setting WHERE id=true',
+    'K06': "SELECT updated_at >= now() - interval '30 hours' FROM cfg_calendar_seed_meta WHERE key='seeded_through'",
+    'K07': "SELECT now() AT TIME ZONE 'Asia/Shanghai'",
+    'K08': "SELECT value FROM cfg_calendar_seed_meta WHERE key='seeded_through'",
+    'K09': "SELECT COALESCE(verified_at, updated_at) FROM ops.change_log WHERE change_id = 'CL-20261107-01'",
+    'K10': "SELECT pg_get_functiondef('l2_adj.sp_build_l2_back_adjusted(text,text,boolean)'::regprocedure)",
+    'K11': "SELECT pg_get_functiondef('public.sp_build_l2_roll_segment(text,boolean,text)'::regprocedure)",
+    'K12': "SELECT enabled FROM cfg_feature_switch WHERE switch_key='five_min_pool_position_enabled'",
+    'K13': "SELECT count(*) FROM l3_ref.v_tradable_scope WHERE symbol LIKE '%8888'",
+    'K14': 'SELECT max(trade_date) FROM futures_rule',
+    'K15': 'SELECT max(trade_date) FROM l3_ref.main_contract_map',
+    'K16': "SELECT to_regclass('ops.notify_dedup')",
+    'K17': "SELECT now() - interval '3 days'",
+}

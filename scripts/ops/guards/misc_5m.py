@@ -384,8 +384,7 @@ def _c_5m_sim_scan_wired(c: Ctx) -> tuple[bool, str, str, str]:
     try:
         rows = c.rows("SELECT enabled FROM ops.scheduled_task WHERE task_id='five_min_scan'")
         checks["db_job"] = bool(rows)
-        live = c.rows("SELECT enabled FROM cfg_feature_switch "
-                      "WHERE switch_key='five_min_pool_position_enabled'")
+        live = c.rows(SQL_COMMON['K12'])
         checks["live_switch_off"] = bool(live) and not bool(live[0][0])
         sim_sw = c.rows("SELECT enabled FROM cfg_feature_switch "
                         "WHERE switch_key='five_min_sim_scan_enabled'")
@@ -450,8 +449,7 @@ def _c_5m_exit_wired(c: Ctx) -> tuple[bool, str, str, str]:
         # 双开关错位：开关映射后的 task 名不得真实存在（否则 OPS-SWITCH-JOB-CONSIST 冲突）
         checks["switch_not_collide"] = not bool(c.rows(
             "SELECT 1 FROM ops.scheduled_task WHERE task_id='five_min_exit_sim'"))
-        live = c.rows("SELECT enabled FROM cfg_feature_switch "
-                      "WHERE switch_key='five_min_pool_position_enabled'")
+        live = c.rows(SQL_COMMON['K12'])
         checks["live_switch_off"] = bool(live) and not bool(live[0][0])
         checks["plan_table_db"] = bool(c.rows(
             "SELECT to_regclass('five_min_exit_plan') IS NOT NULL"))
@@ -811,7 +809,7 @@ def _c_5m_closed_bar_lag(c: Ctx) -> tuple[bool, str, str, str]:
             FROM p JOIN m USING(symbol) JOIN k USING(symbol)
             ORDER BY 1
         """)
-        now_db = c.scalar("SELECT now() AT TIME ZONE 'Asia/Shanghai'")
+        now_db = c.scalar(SQL_COMMON['K07'])
     except Exception as exc:  # noqa: BLE001
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:160]}"
     if not rows:

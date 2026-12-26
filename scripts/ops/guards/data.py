@@ -32,8 +32,7 @@ def _c_l0_layers_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         return False, "L1 主连有数据", "max(bucket)=NULL", "L1 空表，无法建立新鲜度基准"
 
     days = [r[0] for r in c.rows(
-        "SELECT DISTINCT trade_date FROM futures_rule "
-        "WHERE trade_date <= CURRENT_DATE ORDER BY trade_date DESC LIMIT 120")]
+        SQL_COMMON['K04'])]
 
     def _trade_day(ts):
         d = ts.date() if hasattr(ts, "date") else ts
@@ -53,7 +52,7 @@ def _c_l0_layers_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     # 不能要求它与 L1 主连当日同步。用「最近一个已收盘交易日」作 index 的基准：
     # 白盘且基准就是今天时取上一交易日，其余取最新交易日。真断供（历史曾停 6 天）
     # 仍会因 own_day < 该基准被抓到；白盘 02:30（归前一自然日）落在基准上则放行。
-    now_sh = c.scalar("SELECT now() AT TIME ZONE 'Asia/Shanghai'")
+    now_sh = c.scalar(SQL_COMMON['K07'])
     today = now_sh.date() if now_sh is not None and hasattr(now_sh, "date") else date.today()
     intraday = hasattr(now_sh, "hour") and (now_sh.hour, now_sh.minute) < (15, 30)
     if days:
@@ -128,7 +127,7 @@ def _c_l0_index_coverage(c: Ctx) -> tuple[bool, str, str, str]:
     tdays = [r[0] for r in c.rows(
         "SELECT DISTINCT trade_date FROM futures_rule "
         "WHERE trade_date <= CURRENT_DATE ORDER BY trade_date DESC LIMIT 20")]
-    now_sh = c.scalar("SELECT now() AT TIME ZONE 'Asia/Shanghai'")
+    now_sh = c.scalar(SQL_COMMON['K07'])
     today = now_sh.date() if hasattr(now_sh, "date") else date.today()
     intraday = (now_sh.hour, now_sh.minute) < (15, 30)
     if tdays and tdays[0] == today and intraday and len(tdays) > 1:
@@ -213,8 +212,7 @@ def _c_l0_index_hist_coverage(c: Ctx) -> tuple[bool, str, str, str]:
     """)
     have = {r[0]: int(r[1]) for r in rows}
     scope_n = int(c.scalar(
-        "SELECT count(*) FROM l3_ref.v_tradable_scope "
-        "WHERE symbol LIKE '%8888'") or 0)
+        SQL_COMMON['K13']) or 0)
     bad: list[str] = []
     seen: list[str] = []
     for d in days:
@@ -291,8 +289,7 @@ def _c_ba_orphan_guard_wired(c: Ctx) -> tuple[bool, str, str, str]:
     label = "BA 孤儿清理真接在 sp_build_l2_back_adjusted（现网过程体）"
     try:
         ddl = c.scalar(
-            "SELECT pg_get_functiondef("
-            "'l2_adj.sp_build_l2_back_adjusted(text,text,boolean)'::regprocedure)"
+            SQL_COMMON['K10']
         ) or ""
     except Exception as e:  # noqa: BLE001
         return False, label, f"过程定义读取失败 {type(e).__name__}", str(e)[:200]
@@ -424,8 +421,8 @@ def _c_calendar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
          无论 lag 多少都 FAIL。既消假红，也不掩盖真断更。
     """
     seeded = c.scalar(
-        "SELECT value FROM cfg_calendar_seed_meta WHERE key='seeded_through'")
-    cal_max = c.scalar("SELECT max(trade_date) FROM futures_rule")
+        SQL_COMMON['K08'])
+    cal_max = c.scalar(SQL_COMMON['K14'])
     data_day = c.scalar("SELECT max(trade_date) FROM daily_bar")
     degraded = False
     if data_day is None:
@@ -448,8 +445,7 @@ def _c_calendar_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         seed_at = c.scalar(
             "SELECT updated_at FROM cfg_calendar_seed_meta WHERE key='seeded_through'")
         seed_fresh = bool(c.scalar(
-            "SELECT updated_at >= now() - interval '30 hours' "
-            "FROM cfg_calendar_seed_meta WHERE key='seeded_through'"))
+            SQL_COMMON['K06']))
     except Exception:  # noqa: BLE001 —— 表结构旧/不可读必须显式降级
         seed_at, seed_fresh = None, None
     if st is None or cal_max is None or data_day is None:
@@ -818,8 +814,7 @@ def _c_l2_fresh(c: Ctx) -> tuple[bool, str, str, str]:
             "BA 完全空 → V5X 读不到任何复权价（CL-20261107 收口后不应发生）")
     base = max(m for _, m in l1_rows)
     days = [r[0] for r in c.rows(
-        "SELECT DISTINCT trade_date FROM futures_rule "
-        "WHERE trade_date <= CURRENT_DATE ORDER BY trade_date DESC LIMIT 120")]
+        SQL_COMMON['K04'])]
 
     def _td(ts):
         d = ts.date()
@@ -1076,8 +1071,7 @@ def _c_daily_derived_fresh(c: Ctx) -> tuple[bool, str, str, str]:
 
         # 绝对闸门：真源本身停更时，相对比较会与三表一起落后
         seed_fresh = bool(c.scalar(
-            "SELECT updated_at >= now() - interval '30 hours' "
-            "FROM cfg_calendar_seed_meta WHERE key='seeded_through'"))
+            SQL_COMMON['K06']))
         obs.append(f"seed_fresh={seed_fresh}")
         if not seed_fresh:
             bad.append("日历播种超 30h 未更新 → 绝对基准可能与数据同步落后"
@@ -1168,7 +1162,7 @@ def _c_main_contract_infer_fresh(c: Ctx) -> tuple[bool, str, str, str]:
     obs: list[str] = []
     root = Path(__file__).resolve().parents[2]
     try:
-        d_map = c.scalar("SELECT max(trade_date) FROM l3_ref.main_contract_map")
+        d_map = c.scalar(SQL_COMMON['K15'])
         d_inf = c.scalar("SELECT max(trade_date) FROM l3_ref.dim_main_contract_inferred")
         obs.append(f"map={d_map} inferred={d_inf}")
         if d_map is None:
@@ -1230,7 +1224,7 @@ def _c_main_contract_follow(c: Ctx) -> tuple[bool, str, str, str]:
     bad: list[str] = []
     obs: list[str] = []
     try:
-        d = c.scalar("SELECT max(trade_date) FROM l3_ref.main_contract_map")
+        d = c.scalar(SQL_COMMON['K15'])
         if d is None:
             return False, label, "无交易日", "main_contract_map 为空"
         mod = _load_main_contract_infer()
@@ -1416,7 +1410,7 @@ def _c_data_smooth_ext_fresh(c: Ctx) -> tuple[bool, str, str, str]:
         if missing:
             bad.append(f"{len(missing)}/{len(products)} 配置品种无延伸行: "
                        f"{','.join(missing[:8])}")
-        now_sh = c.scalar("SELECT now() AT TIME ZONE 'Asia/Shanghai'")
+        now_sh = c.scalar(SQL_COMMON['K07'])
         today = now_sh.date() if hasattr(now_sh, "date") else date.today()
         stale = []
         for p in products:
