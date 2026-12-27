@@ -43,6 +43,8 @@ def test_reported_open_stop_and_fee_recomputed_end_to_end(session):
     """), {"k": f"TEST-P0-{now.isoformat()}", "d": now.date(),
            "bar": now - timedelta(minutes=6), "exp": now + timedelta(minutes=4),
            "plan": json.dumps({"exit_mode": "evx", "mult": 10, "atr": 2})}).scalar()
+    # 上报开仓记录须先处于 FILLED/PLACED（回执态）
+    session.execute(text("UPDATE manual_trading.signal SET status='FILLED' WHERE id=:i"), {"i": sid})
 
     open_px = 4002.0   # 偏离信号价 2 < 0.5*35，放行；旧止损 3967.0，正确止损 3998.5
     close_px = 4010.0
