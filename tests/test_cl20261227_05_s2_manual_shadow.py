@@ -2,9 +2,10 @@
 """CL-20261227-05：S2 人工闭环影子验证对照组/实验组与隔离性单测。"""
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 
-from scripts.ops.s2_manual_shadow_verify import build_cases, evaluate_case
+from scripts.ops.s2_manual_shadow_verify import _coerce_date, build_cases, evaluate_case
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -53,6 +54,11 @@ def test_experiment_fixes_stop_unit_and_fee_recalc_without_relaxing_reject_line(
         assert abs(exp["stop_px_reported"] - (px - sig["side"] * dist)) < 1e-9
         assert exp["stop_bound_ok"] == (exp["decision"] != "REJECT")  # 放行样本止损位移 <=0.5R
         assert abs(exp["fee_delta_yuan"] - (1.35 - sig["fee_open"]) * sig["lots"]) < 1e-6
+
+
+def test_coerce_date_accepts_db_date_and_iso_string():
+    assert _coerce_date("2026-12-23") == _coerce_date(date(2026, 12, 23))
+    assert hasattr(_coerce_date("2026-12-23"), "isoformat")
 
 
 def test_shadow_script_isolation_static_contract():

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import argparse
 import json
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from typing import Any
 
 from sqlalchemy import text
@@ -136,13 +136,22 @@ def evaluate_case(
     }
 
 
-def _reported_open_fee(real_symbol: str, reported_px: float, trade_date: str) -> float:
+def _coerce_date(value: object) -> date:
+    """把 DB date 或 ISO 字符串统一成 datetime.date（cost.py 需 .isoformat()）。"""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def _reported_open_fee(real_symbol: str, reported_px: float, trade_date: object) -> float:
     """只读查费率字典，按上报价折算元/手（与 create_from_intents 同口径）。"""
     from app.data.cost import fee_yuan_per_lot
     with session_scope() as s:
         s.execute(text("SET TRANSACTION READ ONLY"))
         return float(fee_yuan_per_lot(real_symbol, "OPEN", reported_px,
-                                      contract=real_symbol, on_date=trade_date))
+                                      contract=real_symbol, on_date=_coerce_date(trade_date)))
 
 
 def run_verify(*, apply: bool = False, run_id: str | None = None) -> dict[str, Any]:
