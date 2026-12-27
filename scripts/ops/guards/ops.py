@@ -2370,6 +2370,76 @@ def _c_ops_shadow_l2_boundary(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, obs, "; ".join(bad)
 
 
+def _c_s2_manual_shadow_verify(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261227-05：S2 人工闭环影子对拍的物理隔离与对照/实验非空证据。
+
+    此刻可判定，不靠历史窗口凑数：
+      ① 脚本读取阶段 SET TRANSACTION READ ONLY，且禁止任何 manual_trading.* 写语句；
+      ② 影子表所有行 channel='SHADOW' 且 live_effect='NONE'；
+      ③ 最新 run_id 同时含 CONTROL/EXPERIMENT 两组，分母信号 >=1，
+         放行样本中存在开仓费非零差异（主动证伪「全 REJECT 空集假等价」）。
+    """
+    label = "S2人工闭环影子验证隔离性与对照/实验非空（CL-20261227-05）"
+    root = Path(__file__).resolve().parents[2]
+    script = root / "scripts/ops/s2_manual_shadow_verify.py"
+    bad: list[str] = []
+    if not script.is_file():
+        bad.append("s2_manual_shadow_verify.py 缺失")
+    else:
+        src = script.read_text(encoding="utf-8", errors="replace")
+        if "SET TRANSACTION READ ONLY" not in src:
+            bad.append("读取阶段未设只读事务")
+        if "ops.s2_manual_shadow_verify" not in src:
+            bad.append("影子表写入目标缺失")
+        if "evaluate_case" not in src or "_reported_open_fee" not in src:
+            bad.append("对照/实验或实验组重算函数未接线")
+        for forbidden in ("INSERT INTO manual_trading", "UPDATE manual_trading",
+                          "DELETE FROM manual_trading", "TRUNCATE manual_trading"):
+            if forbidden in src.upper():
+                bad.append(f"影子脚本含生产写操作 {forbidden}")
+    exists = bool(c.scalar("SELECT to_regclass('ops.s2_manual_shadow_verify') IS NOT NULL"))
+    if not exists:
+        bad.append("ops.s2_manual_shadow_verify 不存在")
+        return False, label, "table=MISSING", "; ".join(bad)
+    illegal = int(c.scalar(
+        "SELECT count(*) FROM ops.s2_manual_shadow_verify "
+        "WHERE channel <> 'SHADOW' OR live_effect <> 'NONE'") or 0)
+    if illegal:
+        bad.append(f"影子表含 {illegal} 行非 SHADOW/LIVE 声明")
+    trig = int(c.scalar(
+        "SELECT count(*) FROM pg_trigger t JOIN pg_class cl ON cl.oid=t.tgrelid "
+        "JOIN pg_namespace ns ON ns.oid=cl.relnamespace "
+        "WHERE ns.nspname='manual_trading' AND t.tgname ILIKE '%shadow%'") or 0)
+    if trig:
+        bad.append(f"manual_trading 存在影子相关触发器 {trig} 条")
+    last = c.rows("""
+        SELECT run_id,
+               count(DISTINCT signal_id) n_sig,
+               count(*) FILTER (WHERE group_name='CONTROL') n_ctl,
+               count(*) FILTER (WHERE group_name='EXPERIMENT') n_exp,
+               count(*) FILTER (WHERE group_name='CONTROL' AND decision <> 'REJECT') n_acc,
+               count(*) FILTER (WHERE group_name='EXPERIMENT' AND decision <> 'REJECT'
+                                  AND abs(fee_delta_yuan) > 0.000001) n_fee_diff,
+               count(*) FILTER (WHERE group_name='CONTROL' AND NOT stop_bound_ok) ctl_stop_bad,
+               count(*) FILTER (WHERE group_name='EXPERIMENT' AND NOT stop_bound_ok) exp_stop_bad
+        FROM ops.s2_manual_shadow_verify
+        WHERE run_id = (SELECT max(run_id) FROM ops.s2_manual_shadow_verify)
+        GROUP BY run_id
+    """)
+    if not last:
+        bad.append("影子表无验证记录（分母为空）")
+        return False, label, "rows=0", "; ".join(bad)
+    rid, n_sig, n_ctl, n_exp, n_acc, n_fee_diff, ctl_stop_bad, exp_stop_bad = [
+        int(x) if i else str(x) for i, x in enumerate(last[0])]
+    if min(n_sig, n_ctl, n_exp, n_acc, n_fee_diff) <= 0:
+        bad.append(f"最新 {rid} 证据不全 n_sig={n_sig} ctl={n_ctl} exp={n_exp} "
+                   f"accepted={n_acc} fee_diff={n_fee_diff}")
+    obs = (f"isolation=Y illegal={illegal} trigger={trig} run={rid} "
+           f"signals={n_sig} ctl={n_ctl} exp={n_exp} accepted={n_acc} fee_diff={n_fee_diff} "
+           f"ctl_stop_bad={ctl_stop_bad} exp_stop_bad={exp_stop_bad}")
+    return (not bad), label, obs, "; ".join(bad)
+
+
 def _browser_health_problems(st: dict, age_hours: float | None,
                              last_wr_days: float | None) -> list[str]:
     """浏览器健康 JSON 与仓单成功流水的纯判据（供守卫与单测共用）。"""

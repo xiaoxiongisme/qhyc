@@ -1162,6 +1162,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("DATA-CHUNK-BASELINE-PINNED", "守卫 chunk 生命周期分层与压缩块基线钉住（CL-20261226-13）", "block", _c_data_chunk_baseline_pinned),
     # CL-20261226-31 · 细项 4B 浏览器运行时真实可用（非路径字符串检查）
     ("DATA-WR-BROWSER-READY", "仓单浏览器运行时健康（自检冒烟新鲜 + 仓单近期成功）", "block", _c_browser_runtime_health),
+    # CL-20261227-05 · S2 人工闭环影子对拍隔离性与对照/实验非空证据
+    ("S2-MANUAL-SHADOW-VERIFIED", "S2人工闭环影子验证物理隔离与对照/实验非空（不启用实盘）", "block", _c_s2_manual_shadow_verify),
 ]
 
 
