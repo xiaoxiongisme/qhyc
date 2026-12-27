@@ -179,8 +179,11 @@ def run_verify(*, apply: bool = False, run_id: str | None = None) -> dict[str, A
     accepted = [r for r in rows if r["group_name"] == "CONTROL" and r["decision"] != "REJECT"]
     fee_diffs = [abs(r["fee_delta_yuan"]) for r in rows
                  if r["group_name"] == "EXPERIMENT" and r["decision"] != "REJECT"]
-    ctl_bound_bad = sum(not r["stop_bound_ok"] for r in rows if r["group_name"] == "CONTROL")
-    exp_bound_bad = sum(not r["stop_bound_ok"] for r in rows if r["group_name"] == "EXPERIMENT")
+    # 只对放行样本核对止损覆盖边界（REJECT 样本本就不建仓）
+    ctl_bound_bad = sum(not r["stop_bound_ok"] for r in rows
+                        if r["group_name"] == "CONTROL" and r["decision"] != "REJECT")
+    exp_bound_bad = sum(not r["stop_bound_ok"] for r in rows
+                        if r["group_name"] == "EXPERIMENT" and r["decision"] != "REJECT")
     if not accepted or not ctl_bound_bad or exp_bound_bad or not any(d > 1e-6 for d in fee_diffs):
         raise RuntimeError("反证失败：分母为空、止损差异消失或开仓费零差异，拒绝宣布对照/实验等价")
 

@@ -2420,8 +2420,10 @@ def _c_s2_manual_shadow_verify(c: Ctx) -> tuple[bool, str, str, str]:
                count(*) FILTER (WHERE group_name='CONTROL' AND decision <> 'REJECT') n_acc,
                count(*) FILTER (WHERE group_name='EXPERIMENT' AND decision <> 'REJECT'
                                   AND abs(fee_delta_yuan) > 0.000001) n_fee_diff,
-               count(*) FILTER (WHERE group_name='CONTROL' AND NOT stop_bound_ok) ctl_stop_bad,
-               count(*) FILTER (WHERE group_name='EXPERIMENT' AND NOT stop_bound_ok) exp_stop_bad
+               count(*) FILTER (WHERE group_name='CONTROL' AND decision <> 'REJECT'
+                                  AND NOT stop_bound_ok) ctl_stop_bad,
+               count(*) FILTER (WHERE group_name='EXPERIMENT' AND decision <> 'REJECT'
+                                  AND NOT stop_bound_ok) exp_stop_bad
         FROM ops.s2_manual_shadow_verify
         WHERE run_id = (SELECT max(run_id) FROM ops.s2_manual_shadow_verify)
         GROUP BY run_id
