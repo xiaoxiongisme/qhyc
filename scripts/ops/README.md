@@ -61,6 +61,7 @@
 | `reconcile_daily_derived.py` | Q1 | crontab 调度；DB target: daily_derived_reconcile；守卫钉住(data.py) |
 | `repair_dce_rank_sina.py` | Q1 | 测试钉住(test_dce_rank_continuity.py) |
 | `s2_dual_track_recon.py` | Q1 | crontab 调度；DB target: cron_s2_dual_track_recon；运行代码引用(app/ops/s2_dual_attribution.py) |
+| `s2_manual_shadow_verify.py` | Q1 | 守卫钉住(ops.py)；CL-20261227-05 S2 人工闭环影子对拍（只读+旁路写影子表） |
 | `shadow_l2_recon.py` | Q1 | 守卫钉住(ops.py) |
 | `shadow_l2_recon_host.sh` | Q1 | crontab 调度；DB target: cron_shadow_l2_recon |
 | `task_runner.py` | Q1 | crontab 调度；守卫钉住(ops_schedule.py) |
