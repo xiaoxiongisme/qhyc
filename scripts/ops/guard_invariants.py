@@ -222,6 +222,7 @@ from scripts.ops.guards.ops import (  # noqa: F401
     _c_ops_collect_concurrency_bounded,
     _c_ops_guard_split_ast_complete,
     _c_ops_shadow_l2_boundary,
+    _c_s2_manual_shadow_verify,
 )
 from scripts.ops.guards.research import (  # noqa: F401
     _c_s2_manual_isolated,
