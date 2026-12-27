@@ -154,6 +154,7 @@ GUARD_META: dict[str, GuardMeta] = {
     'MIG-PROC-BASELINE': GuardMeta("INVARIANT"),
     'MINUTE-COLLECT-WINDOW-GATED': GuardMeta("WIRING", dual_run_pytest=True),
     'MINUTE-CONTINUOUS-CONTINUITY': GuardMeta("INVARIANT"),
+    'MKT-TEMP-SIGNAL-WIRED': GuardMeta("INVARIANT"),
     'ML-GATE-DRIFT-DAILY-SOURCE': GuardMeta("WIRING", dual_run_pytest=True),
     'ML-WEIGHT-DB-NO-OVERRIDE-ZERO': GuardMeta("INVARIANT"),
     'ML-XGB-GATE-MONITOR-PARAMS': GuardMeta("OBSERVABILITY"),

@@ -391,6 +391,9 @@ from scripts.ops.guards.misc import (  # noqa: F401
     _c_flow_margin_caliber,
     _c_flow_plf_baseline,
 )
+from scripts.ops.guards.mkt_temp import (  # noqa: F401
+    _c_mkt_temp_signal_wired,
+)
 
 
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
@@ -1168,6 +1171,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("S2-MANUAL-SHADOW-VERIFIED", "S2人工闭环影子验证物理隔离与对照/实验非空（不启用实盘）", "block", _c_s2_manual_shadow_verify),
     # CL-20261227-06 · P0 上报价止损价格单位与开仓费按上报价重算防回归
     ("S2-MANUAL-REPORTED-STOP-FEE", "S2上报价止损价格单位与开仓费按上报价重算接线（防P0回归）", "block", _c_s2_manual_reported_stop_fee),
+    # CL-20261227-07 · 市场温度计开火信号（观察期，只推信号不接交易）
+    ("MKT-TEMP-SIGNAL-WIRED", "市场温度计开火信号台账在跟行情、cron在跑、脚本不引用任何下单/执行模块",
+     "block", _c_mkt_temp_signal_wired),
 ]
 
 

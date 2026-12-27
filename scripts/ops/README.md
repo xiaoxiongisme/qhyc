@@ -51,6 +51,7 @@
 | `kpi_daily_snapshot.py` | Q1 | DB target: kpi_daily_snapshot；运行代码引用(app/jobs/risk_ops.py)；守卫钉住(ops_alert.py) |
 | `manual_tunnel_url_sync.sh` | Q1 | crontab 调度；DB target: cron_manual_tunnel_url_sync；守卫钉住(research.py) |
 | `milestone_archive.py` | Q1 | 被 guard_invariants.py 直接 import 的 MILESTONE 自动归档模块 |
+| `mkt_temp_signal.py` | Q1 | crontab 调度；DB target: cron_mkt_temp_signal；守卫钉住(mkt_temp.py) |
 | `ops_cleanup.sh` | Q1 | crontab 调度；DB target: cron_ops_cleanup |
 | `ops_monitor.py` | Q1 | crontab 调度；DB target: cron_ops_monitor,cron_ops_monitor_daily；运行代码引用(app/ops/alerting.py) |
 | `publish.py` | Q1 | 运行代码引用(app/ops/alerting.py)；守卫钉住(ops_alert.py) |
