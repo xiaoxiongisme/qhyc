@@ -58,7 +58,8 @@ BEGIN
     WHERE conrelid = 'ops.s2_manual_shadow_verify'::regclass
       AND convalidated
       AND contype IN ('p', 'c');
-    IF n_chk < 25 THEN
+    -- 18 个列级 CHECK + 1 个主键 = 19（实测 PG16）
+    IF n_chk < 19 THEN
         RAISE EXCEPTION 's2_manual_shadow_verify p/c constraints incomplete: %', n_chk;
     END IF;
     SELECT count(*) INTO n_nn
