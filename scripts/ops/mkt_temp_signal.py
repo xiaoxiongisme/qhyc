@@ -100,7 +100,7 @@ WHERE b.bucket >= (SELECT max(bucket) FROM l1_mkt.bar_60m) - make_interval(days 
 LEDGER_SQL = """
 SELECT bucket, trade_day, n_sym, mkt_abs5, mkt_breadth, mkt_disp, pctile, state,
        prev_state, flipped, pushed, summary_pushed, obs_day
-FROM ops.mkt_temp_signal ORDER BY bucket DESC LIMIT 400
+FROM ops.mkt_temp_signal ORDER BY bucket DESC LIMIT 2000
 """
 
 INS_SQL = text("""
@@ -247,7 +247,28 @@ def fmt_summary_content(trade_day: date, today_rows: list[dict], obs_day: int) -
                 for r in flips))
     else:
         lines.append(f"全天 {len(today_rows)} 根均为稀薄桶（未评级）")
+    if obs_day >= OBS_TARGET_DAYS:
+        lines.append(f"观察期已满 {OBS_TARGET_DAYS} 个交易日 → 可以回测了（台账 ops.mkt_temp_signal）")
     lines.append("—— 只推信号、不接交易")
+    return "\n".join(lines)
+
+
+def fmt_due_title(trade_day: date) -> str:
+    return f"🔔 温度计观察满 {OBS_TARGET_DAYS} 个交易日 ｜ 可以回测了"
+
+
+def fmt_due_content(trade_day: date, obs_day: int, rows: list[dict]) -> str:
+    """观察满 30 个交易日的一次性回测提醒正文。rows: 台账行（含 state/mkt_abs5）。"""
+    rated = [r for r in rows if r.get("state") in RATED]
+    n_fire = sum(1 for r in rated if r["state"] in ("fire", "hot"))
+    n_thin = sum(1 for r in rows if r.get("state") == "thin")
+    lines = [
+        f"观察期自 {START_TS:%Y-%m-%d} 起，到 **{trade_day:%Y-%m-%d}** 已满 **{obs_day}** 个交易日（目标 {OBS_TARGET_DAYS}）。",
+        f"台账 `ops.mkt_temp_signal` 共 {len(rows)} 个桶：评级 {len(rated)}（开火+强开火 {n_fire}）｜ 未评级 {n_thin}。",
+        "建议回测：开火档 / 分位档 与 60m L1 流畅段起点命中率、种子 A1（99% 分位）信号重叠度；"
+        "再把「开火才允许开仓」当过滤条件，看净期望相对无过滤是否提升。",
+        "口径仍是只推信号、不接交易；是否实盘由你拍板（后续信号继续推，随时可改）。",
+    ]
     return "\n".join(lines)
 
 
@@ -377,6 +398,8 @@ def run(dry_run: bool = False, selftest: bool = False) -> int:
 
         exp_map = _expected_n(cnt, cands)
         obs_days = sorted({r["trade_day"] for r in ledger if r["trade_day"]})
+        # 观察天数以台账全量 DISTINCT 交易日为准（ledger 只取最近 2000 行，不能拿它数天数）
+        obs_prev = int(s.execute(_t("SELECT count(DISTINCT trade_day) FROM ops.mkt_temp_signal")).scalar() or 0)
         prev_rated = next((r["state"] for r in ledger if r["state"] in RATED), None)
 
         print(f"[mkt_temp] {now:%F %T} cands={[b.strftime('%m-%d %H:%M') for b in cands]} "
@@ -409,7 +432,10 @@ def run(dry_run: bool = False, selftest: bool = False) -> int:
                 prev_rated = state
             else:
                 streak = 0
-            obs_day = len(set(obs_days) | {td}) if td not in obs_days else len(set(obs_days))
+            new_day = td not in obs_days
+            obs_day = (obs_prev + 1) if new_day else obs_prev
+            # 观察期首次跨过 OBS_TARGET_DAYS 个交易日 → 发一次性回测提醒（即使中间有跳过日也只触发一次）
+            due_now = bool(new_day and (obs_prev < OBS_TARGET_DAYS <= obs_day))
 
             row_rec = dict(bucket=bt, trade_day=td, n_sym=n, mkt_abs5=round(v, 6),
                            mkt_breadth=(round(breadth, 4) if math.isfinite(breadth) else None),
@@ -448,6 +474,11 @@ def run(dry_run: bool = False, selftest: bool = False) -> int:
                                        fmt_summary_content(td, same_day, obs_day))
                     sum_pushed = bool(ok3)
                     pushed = pushed or bool(ok3)
+                if due_now:
+                    ok4, ch4 = notify(fmt_due_title(td), fmt_due_content(td, obs_day, [row_rec] + ledger))
+                    pushed = pushed or bool(ok4)
+                    if not chan:
+                        chan = ch4
                 s.execute(UPD_SQL, {"bucket": bt, "flipped": bool(flipped), "pushed": pushed,
                                     "push_channel": chan, "summary_pushed": sum_pushed})
             else:
@@ -458,8 +489,9 @@ def run(dry_run: bool = False, selftest: bool = False) -> int:
 
             ledger.insert(0, row_rec)
 
-            if td not in obs_days:
+            if new_day:
                 obs_days.append(td)
+                obs_prev += 1
 
         if selftest:
             s.rollback()

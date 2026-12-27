@@ -100,6 +100,24 @@ def test_messages_render():
     assert "12-28" in st and "开火" in st
     assert "强开火 0" in sc and "开火 1" in sc and "熄火 1" in sc
     assert "15:00 熄火→开火" in sc
+    assert "观察期已满" not in sc
+    # 满 30 个交易日后日结多一行「可以回测了」
+    sd = M.fmt_summary_content(date(2026, 12, 28), rows, M.OBS_TARGET_DAYS)
+    assert "观察期已满 30 个交易日" in sd and "可以回测" in sd
+
+
+def test_due_reminder_render():
+    rows = [
+        dict(bucket=datetime(2026, 12, 28, 10, 0, tzinfo=SH), state="calm", mkt_abs5=0.009),
+        dict(bucket=datetime(2026, 12, 28, 15, 0, tzinfo=SH), state="fire", mkt_abs5=0.016),
+        dict(bucket=datetime(2026, 12, 28, 23, 0, tzinfo=SH), state="thin", mkt_abs5=0.004),
+    ]
+    t = M.fmt_due_title(date(2027, 2, 20))
+    c = M.fmt_due_content(date(2027, 2, 20), M.OBS_TARGET_DAYS, rows)
+    assert "30 个交易日" in t and "回测" in t
+    assert "2027-02-20" in c and "共 3 个桶" in c
+    assert "评级 2" in c and "开火+强开火 1" in c and "未评级 1" in c
+    assert "只推信号、不接交易" in c
 
 
 class _Res:
