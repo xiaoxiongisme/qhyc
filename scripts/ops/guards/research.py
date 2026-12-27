@@ -91,6 +91,45 @@ def _c_s2_manual_push_wired(c: Ctx) -> tuple[bool, str, str, str]:
         ("缺失/漂移：" + ",".join(bad) if bad else "")
 
 
+def _ast_fee_open_times_lots(src: str) -> bool:
+    """CL-20261227-06：AST 断言 CLOSE 分支开仓费按真实开仓价重算且乘手数。
+
+    拒绝旧口径 ``float(sig['fee_open']) * lots``（沿用信号价），
+    也拒绝把平仓价 ``price`` 误传为 OPEN 费率查询价。
+    """
+    import ast
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return False
+    fn = next((n for n in tree.body
+               if isinstance(n, ast.FunctionDef) and n.name == "record_execution"), None)
+    if fn is None:
+        return False
+    fee_vars: set[str] = set()
+    for n in ast.walk(fn):
+        if (isinstance(n, ast.Assign) and isinstance(n.value, ast.Call)
+                and isinstance(n.value.func, ast.Name) and n.value.func.id == "_fee"
+                and len(n.value.args) >= 4
+                and isinstance(n.value.args[2], ast.Constant)
+                and n.value.args[2].value == "OPEN"):
+            px_arg = n.value.args[3]
+            if isinstance(px_arg, ast.Name) and px_arg.id == "price":
+                return False  # price 是平仓上报价，不得用于开仓费率
+            fee_vars.update(t.id for t in n.targets if isinstance(t, ast.Name))
+    if not fee_vars:
+        return False
+    for n in ast.walk(fn):
+        if (isinstance(n, ast.Assign)
+                and any(isinstance(t, ast.Name) and t.id == "total_fee" for t in n.targets)):
+            for sub in ast.walk(n.value):
+                if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Mult):
+                    names = {x.id for x in ast.walk(sub) if isinstance(x, ast.Name)}
+                    if "lots" in names and (names & fee_vars):
+                        return True
+    return False
+
+
 def _c_s2_manual_reply_safe(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261206-07：一次性回执不可枚举/重放，设置与记录上传必须鉴权。"""
     src = _5m_src("app", "strategies", "five_min", "manual.py")
@@ -116,8 +155,9 @@ def _c_s2_manual_reply_safe(c: Ctx) -> tuple[bool, str, str, str]:
         "html_escaped": "html.escape(row['symbol'])" in src and "html.escape(token)" in src,
         "no_get_write": "@public_router.post(\"/manual/reply/{token}\"" in api,
         "upload_bounded": "5 * 1024 * 1024" in api and "uuid.uuid4().hex" in api,
-        # CL-20261206-13：三项审查修复——费用手数、孤儿附件、锁内推送不重试。
-        "close_fee_times_lots": 'float(sig["fee_open"]) * lots' in src,
+        # CL-20261206-13 + CL-20261227-06：开仓费必须「按真实开仓上报价重算」并乘手数；
+        # 由旧脆弱字符串判据升级为 AST 判据，禁止退回信号价 fee_open 或误用平仓价 price。
+        "close_fee_times_lots": _ast_fee_open_times_lots(src),
         "orphan_upload_cleaned": 'recorded_path = result.get("attachment_path")' in api
                                  and "target.unlink(missing_ok=True)" in api,
         "push_no_lock_retry": "send_pushplus(title, body, retries=0)" in src,

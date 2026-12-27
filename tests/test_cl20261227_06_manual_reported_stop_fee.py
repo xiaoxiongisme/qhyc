@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from app.strategies.five_min.manual import _coerce_trade_date, reported_stop_px
-from scripts.ops.guards.research import check_manual_reported_stop_fee_source
+from scripts.ops.guards.research import _ast_fee_open_times_lots, check_manual_reported_stop_fee_source
 from scripts.ops.guard_invariants import INVARIANTS
 from scripts.ops.guard_meta import GUARD_META
 from scripts.ops.s2_manual_shadow_verify import evaluate_case
@@ -112,6 +112,25 @@ def test_coerce_trade_date_types_consistent():
     assert _coerce_trade_date(d) == d
     assert _coerce_trade_date(datetime(2026, 12, 25, 1, 2, tzinfo=timezone(timedelta(hours=8)))) == d
     assert _coerce_trade_date("2026-12-25") == d
+
+
+def test_reply_safe_fee_ast_upgrade_falsifies_legacy():
+    """S2-MANUAL-REPLY-SAFE 的 close_fee_times_lots 升级为 AST 判据后须更严而非放宽。"""
+    src = (REPO / "app" / "strategies" / "five_min" / "manual.py").read_text(encoding="utf-8")
+    assert _ast_fee_open_times_lots(src) is True
+    # 旧口径：乘信号价 fee_open，不按上报价重算 → 必 FAIL
+    legacy = "def record_execution(session, price, lots, fee):\n    total_fee = float(fee or 0) + float(sig['fee_open']) * lots\n"
+    assert _ast_fee_open_times_lots(legacy) is False
+    # 误用平仓价 price 查 OPEN 费率 → 必 FAIL
+    wrong_px = ("def record_execution(session, price, lots, fee):\n"
+                "    fee_open_reported = _fee(session, 'RB2701', 'OPEN', price, day)\n"
+                "    total_fee = float(fee or 0) + fee_open_reported * lots\n")
+    assert _ast_fee_open_times_lots(wrong_px) is False
+    # 按真实开仓价重算且乘手数 → PASS
+    good = ("def record_execution(session, price, lots, fee):\n"
+            "    fee_open_reported = _fee(session, 'RB2701', 'OPEN', open_px, day)\n"
+            "    total_fee = float(fee or 0) + fee_open_reported * lots\n")
+    assert _ast_fee_open_times_lots(good) is True
 
 
 def test_guard_registered_block_and_meta():
