@@ -20,9 +20,11 @@
 #     异地超期/缺失/未校验 → remote_configured=false，告警与守卫立即转 FAIL。
 #   这样「删空云端」不再是盲区，而是有对账条件的合法状态。
 #
-# 生产 crontab（周日 04:30，由 task_runner 包装）指向宿主副本：
-#   /home/ubuntu/qhyc_work/scripts/weekly_pgdump.sh
-# 本文件是入库的可复现版本，改动后须同步到上述宿主路径。
+# 生产 crontab 由 task_runner 包装、显式用解释器调用本仓内脚本（CL-20261227-01）：
+#   30 4 * * 0  cron_weekly_pgdump       → /bin/bash /Docker/qhyc/scripts/ops/weekly_pgdump.sh
+#   15 8 * * *  cron_backup_health_daily → /bin/bash /Docker/qhyc/scripts/ops/weekly_pgdump.sh --report-only
+# 仓内脚本 git mode 为 100644（无 +x），因此**禁止**裸路径直调；旧的宿主副本
+# /home/ubuntu/qhyc_work/scripts/weekly_pgdump.sh 已退役，不再是生产执行源。
 #
 # 用法：
 #   ./weekly_pgdump.sh                 # 正式 dump

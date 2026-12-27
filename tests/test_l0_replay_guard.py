@@ -46,12 +46,16 @@ class _FakeResult:
 
 
 class _FakeSession:
-    """只实现 filter_cross_src_occupied 用到的 execute()。"""
+    """只实现 filter_cross_src_occupied / 采集器用到的 execute() 与 rollback()。"""
 
     def __init__(self, occupied=(), fail=False):
         self.occupied = list(occupied)
         self.fail = fail
         self.calls: list[dict] = []
+        self.rollback_calls = 0
+
+    def rollback(self):
+        self.rollback_calls += 1
 
     def execute(self, stmt, params=None):
         self.calls.append(params or {})
@@ -110,12 +114,14 @@ def test_same_src_keys_are_not_reported_as_cross_src():
 
 def test_guard_query_failure_is_fail_open_and_visible():
     rows = _rows("RB888", [9, 10])
+    s = _FakeSession(fail=True)
     kept, n_skipped, failed = filter_cross_src_occupied(
-        _FakeSession(fail=True), rows, "akshare_1min"
+        s, rows, "akshare_1min"
     )
     assert failed is True           # 必须可见，不许静默降级
     assert n_skipped == 0
     assert len(kept) == 2          # 退回 DO NOTHING 旧行为，不阻断采集
+    assert s.rollback_calls == 1   # CL-20261227-03：fail-open 前必须清坏事务
 
 
 def test_empty_rows_short_circuit():

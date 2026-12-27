@@ -227,7 +227,9 @@ main() {
     STATUS=$(compute_status "$DUMP_RC" "$PRE_OK" "$POST_OK" "$RESTORE_RC" "$QUERY_ERR" "$HT_SRC" "$HT_DST" "$MIN_COV" "$MIN_COVERAGE")
 
     local FULL_DETAIL INS_RC
-    FULL_DETAIL="rc(dump/pre/post/restore)=${DUMP_RC}/${PRE_OK}/${POST_OK}/${RESTORE_RC}; min_cov=${MIN_COV} total_cov=${TOTAL_COV} min_req=${MIN_COVERAGE}; ${DETAIL} restore_err_tail=$(clean_err_tail "$LOG_DIR/restore.log")"
+    # CL-20261227-04：PRE_OK/POST_OK 是布尔成功标志（1=t），不是退出码；
+    # 旧文案 rc(dump/pre/post/restore)=0/1/1/0 把 1 误读成「返回码 1 失败」。
+    FULL_DETAIL="rc(dump/restore)=${DUMP_RC}/${RESTORE_RC}; pre_ok=${PRE_OK} post_ok=${POST_OK}; min_cov=${MIN_COV} total_cov=${TOTAL_COV} min_req=${MIN_COVERAGE}; ${DETAIL} restore_err_tail=$(clean_err_tail "$LOG_DIR/restore.log")"
 
     # psql :'var' 安全转义单引号，禁止注入或引号截断 SQL；必须走 stdin（-c 不插值）；写入失败必须非零退出
     local INS_SQL

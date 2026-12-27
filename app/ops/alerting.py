@@ -174,8 +174,11 @@ class AlertConfig:
     db_restart_alert_min: int = 10     # DB uptime < 该分钟数 → 疑似崩溃重启
     cooldown_sec: int = 1800
     #: 2026-11-10（CL-20261110-20）：状态未变化时，CRIT 最长静默多久重推一次。
-    #: 去重不能把「严重告警长期存在」也静默掉；WARN 类完全按状态变化推。
+    #: 去重不能把「严重告警长期存在」也静默掉。
     digest_crit_repush_hours: int = 6
+    #: CL-20261227-02：纯 WARN 状态长期存在也不能永久静默；
+    #: 24h 兜底重推一次（约 2 条/日，远低于 max_per_day=80，不刷屏）。
+    digest_warn_repush_hours: int = 24
     # ★ 2026-11-08（CL-20261108-23）：单日推送上限。
     #   pushplus 免费额度约 200 条/日，一旦击穿返回 code=900「用户账号使用受限」，
     #   **与告警共用同一 token 的交易信号会一并静默**（11-06 实测 60 小时）。
@@ -304,6 +307,7 @@ def alert_config_from_env() -> AlertConfig:
         db_restart_alert_min=_i("ALERT_DB_RESTART_MIN", 10),
         cooldown_sec=_i("ALERT_COOLDOWN_SEC", 1800),
         digest_crit_repush_hours=_i("ALERT_DIGEST_CRIT_REPUSH_HOURS", 6),
+        digest_warn_repush_hours=_i("ALERT_DIGEST_WARN_REPUSH_HOURS", 24),
         max_per_day=_i("ALERT_MAX_PER_DAY", 80),
         max_total_per_day=_i("ALERT_MAX_TOTAL_PER_DAY", 180),
         backup_max_total_gb=_f("ALERT_BACKUP_MAX_TOTAL_GB", 25.0),
@@ -902,6 +906,7 @@ def _check_job_failures(session, cfg: AlertConfig) -> list[dict]:
         out.append({
             "key": "jobfail",
             "level": "CRIT" if total >= int(cfg.job_failure_crit_count) else "WARN",
+            "task_ids": sorted({str(r[0]) for r in rows}),  # CL-20261227-02 状态指纹
             "msg": ("近 {0}h 有 {1} 条 cron 作业失败/异常终止：{2}；"
                     "已排除 reaped 自愈、守卫设计内 exit=1 与部署窗口内预期失败").format(
                         win, total, top),
@@ -1175,15 +1180,29 @@ def send_alert(title: str, content: str, cfg: AlertConfig | None = None,
 # ---------------------------------------------------------------------------
 
 def _digest_fingerprint(findings: list[dict]) -> str:
-    """状态指纹 = 排序后的 ``(key, level)`` 集合。
+    """状态指纹 = 排序后的 ``(key, level[, task_ids])`` 集合。
 
-    **刻意不含 msg 里的 lag/时刻数值**：周频作业从「9.4 天」变「9.5 天」不是
-    状态变化；把 msg 纳入指纹会让每轮都算出新值，去重彻底失效（这正是旧版
-    ``send_alert(key="digest")`` + 1800s 冷却每 30 分钟重推一条的根因）。
+    **刻意不含 msg 里的 lag/时刻/次数数值**：周频作业从「9.4 天」变「9.5 天」、
+    或同一作业失败从 1 次涨到 3 次都不是状态变化；把 msg 纳入指纹会让每轮都
+    算出新值，去重彻底失效（这正是旧版 ``send_alert(key="digest")`` + 1800s
+    冷却每 30 分钟重推一条的根因）。
+
+    ★ CL-20261227-02：``jobfail`` 的**失败任务 ID 集合**属于状态本身，必须纳入
+    指纹。旧版只取 (key, level)，于是 04:40 推送 ``cron_weekly_pgdump`` 失败后，
+    08:15 新增 ``cron_backup_health_daily`` / ``cron_fetch_1min`` 失败仍算出同一
+    指纹而被静默吞掉。只取结构化 ``task_ids`` 而非 msg 文本，兼顾灵敏度与降噪。
     """
-    pairs = sorted((str(f.get("key", "?")), str(f.get("level", "WARN")))
-                   for f in findings)
-    raw = "|".join(f"{k}:{lv}" for k, lv in pairs) or "OK"
+    pairs: list[str] = []
+    for f in findings:
+        k = str(f.get("key", "?"))
+        lv = str(f.get("level", "WARN"))
+        if k == "jobfail":
+            ids = sorted({str(x) for x in (f.get("task_ids") or [])})
+            if ids:
+                pairs.append(f"{k}:{lv}:{','.join(ids)}")
+                continue
+        pairs.append(f"{k}:{lv}")
+    raw = "|".join(sorted(pairs)) or "OK"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -1276,7 +1295,9 @@ def _digest_pending_clear() -> None:
 def _should_send_digest(findings: list[dict], cfg: AlertConfig) -> tuple[bool, str, str]:
     """返回 (是否推送, 指纹, 判据说明)。
 
-    状态变化才推；CRIT 长期存在按 ``digest_crit_repush_hours`` 兜底重推；
+    状态变化才推；CRIT 长期存在按 ``digest_crit_repush_hours`` 兜底重推，
+    纯 WARN 长期存在按 ``digest_warn_repush_hours`` 兜底重推（CL-20261227-02，
+    防同一批 WARN 永久静默，约 24h 一次不刷屏）；
     CL-20261226-20 反乒乓消抖：纯 WARN 状态变化须经连续 2 轮一致确认才推，
     瞬时 1 轮闪烁不推（A→B→A 的 B 从未被宣布，也就无需再推 A，根治指纹乒乓刷屏）；
     含 CRIT 的状态变化零延迟直通，绝不因消抖漏掉严重告警。
@@ -1291,6 +1312,8 @@ def _should_send_digest(findings: list[dict], cfg: AlertConfig) -> tuple[bool, s
         has_crit = any(f.get("level") == "CRIT" for f in findings)
         if has_crit and hours >= max(1, int(cfg.digest_crit_repush_hours)):
             return True, fp, f"CRIT 已静默 {hours:.1f}h → 超时重推"
+        if findings and hours >= max(6, int(cfg.digest_warn_repush_hours)):
+            return True, fp, f"WARN 已静默 {hours:.1f}h → 超时重推"
         return False, fp, f"状态未变化（{fp}），距上次 {hours:.1f}h → 跳过"
     if last_fp is None:
         return bool(findings), fp, "首次巡检"

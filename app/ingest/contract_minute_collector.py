@@ -178,6 +178,10 @@ class ContractMinuteCollector:
         errors: list[tuple[str, str]] = []
         rows_fetched = 0
         t0 = time.time()
+        # CL-20261227-03：HTTP 并发拉取可能持续 >10min（idle_in_transaction_session_timeout），
+        # 绝不能夹在打开的事务里；先显式清空任何残留事务，拉取结束后再用短事务做
+        # 跨源占位过滤与批量 INSERT。
+        self.session.rollback()
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             futs = {pool.submit(_fetch_one, s): s["symbol"] for s in specs}
             for fu in as_completed(futs):

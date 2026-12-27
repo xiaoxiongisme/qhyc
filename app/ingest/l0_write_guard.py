@@ -147,6 +147,16 @@ def filter_cross_src_occupied(
                 },
             ).all()
         except Exception as e:  # noqa: BLE001
+            # CL-20261227-03：fail-open 之前必须清掉已作废/中断的事务。
+            # 2026-12-27 08:15 idle-in-transaction 断连后旧版直接 return，
+            # 后续 INSERT 在同一坏 session 上必抛 PendingRollbackError 致整批失败。
+            try:
+                session.rollback()
+            except Exception as rb_exc:  # noqa: BLE001
+                logger.warning(
+                    f"[l0_guard] fail-open 回滚失败（不掩盖原异常）: "
+                    f"{type(rb_exc).__name__}: {rb_exc}"
+                )
             logger.error(
                 f"[l0_guard] 跨源占位查询失败，本轮退回 DO NOTHING 旧行为: "
                 f"{type(e).__name__}: {e}"

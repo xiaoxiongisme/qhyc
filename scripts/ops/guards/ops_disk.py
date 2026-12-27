@@ -433,8 +433,10 @@ def _c_backup_capacity_safe(c: Ctx) -> tuple[bool, str, str, str]:
     时 remote_configured=false，本断言立即 FAIL，杜绝「两边都没有备份」的静默。
     """
     import json  # noqa: PLC0415
+    import os  # noqa: PLC0415
+    from datetime import datetime as _dt, timezone as _tz  # noqa: PLC0415
 
-    label = "周全量备份容量受控、可校验、状态可见（云端中转 + 异地副本对账）"
+    label = "周全量备份容量受控、可校验、状态可见（云端中转 + 异地副本对账 + 新鲜度）"
     bad, obs = [], []
     try:
         src = (Path(__file__).resolve().parents[2] / "scripts" / "ops"
@@ -479,8 +481,61 @@ def _c_backup_capacity_safe(c: Ctx) -> tuple[bool, str, str, str]:
                 bad.append("云端 0 份且无有效异地副本（本机链路超期/未校验/未回写）→ 备份链断裂")
             elif not remote:
                 bad.append("无有效异地副本（backup_offsite.json 缺失/超期/未校验）")
+            # CL-20261227-02：静态 JSON 数值达标但状态陈旧时仍须判 FAIL。
+            # 08:15 日报本应刷新，给 26h 缓冲（日频 + 2h 调度余量）。
+            upd_raw = st.get("updated_at")
+            age_h = 999.0
+            if not upd_raw:
+                bad.append("备份健康状态缺 updated_at（新鲜度不可验证）")
+            else:
+                try:
+                    upd_dt = _dt.fromisoformat(str(upd_raw))
+                    if upd_dt.tzinfo is None:
+                        upd_dt = upd_dt.replace(tzinfo=_tz.utc)
+                    age_h = (_dt.now(_tz.utc) - upd_dt).total_seconds() / 3600.0
+                    if age_h > 26:
+                        bad.append(f"备份健康状态已陈旧 {age_h:.1f}h > 26h（周备/日报未按时刷新）")
+                except Exception:  # noqa: BLE001
+                    bad.append("备份健康状态 updated_at 不可解析")
+            obs.append(f"状态龄={age_h:.1f}h")
         except Exception as exc:  # noqa: BLE001
             bad.append(f"备份状态不可解析 {type(exc).__name__}: {str(exc)[:120]}")
+
+    # CL-20261227-02：状态源与入口可执行性——此刻可判定，不靠历史窗口凑数。
+    # c=None 仅出现在纯内存单测；生产 Ctx 下查询失败一律 FAIL（不静默降级）。
+    if c is not None:
+        interp = ("/bin/bash", "bash", "sh")
+        try:
+            tg = {str(r[0]): str(r[1] or "") for r in c.rows(
+                "SELECT task_id, target FROM ops.scheduled_task "
+                "WHERE task_id IN ('cron_weekly_pgdump','cron_backup_health_daily')")}
+            for tid in ("cron_weekly_pgdump", "cron_backup_health_daily"):
+                tgt = tg.get(tid, "").strip()
+                head = tgt.split()[0] if tgt else ""
+                if not tgt:
+                    bad.append(f"{tid} 字典 target 缺失")
+                elif head not in interp:
+                    # 无解释器前缀时，必须脚本自身具备 +x（否则 crontab 直调必 exit 126）
+                    script = (Path(__file__).resolve().parents[2] / "scripts" / "ops"
+                              / "weekly_pgdump.sh")
+                    if not os.access(script, os.X_OK):
+                        bad.append(f"{tid} 入口无解释器前缀且脚本无 +x（G-4 回归风险）")
+            obs.append("入口=解释器前缀" if all(
+                tg.get(t, "").strip().split()[:1] and
+                tg.get(t, "").strip().split()[0] in interp
+                for t in ("cron_weekly_pgdump", "cron_backup_health_daily")) else "入口=裸路径")
+        except Exception as exc:  # noqa: BLE001
+            bad.append(f"备份入口字典查询失败 {type(exc).__name__}: {str(exc)[:100]}")
+        try:
+            last = c.rows(
+                "SELECT status FROM ops.scheduled_task_run "
+                "WHERE task_id='cron_weekly_pgdump' ORDER BY started_at DESC LIMIT 1")
+            last_status = str(last[0][0]) if last else "MISSING"
+            if last_status != "success":
+                bad.append(f"最近周备实例 status={last_status}（非 success）")
+            obs.append(f"最近周备={last_status}")
+        except Exception as exc:  # noqa: BLE001
+            bad.append(f"最近周备实例查询失败 {type(exc).__name__}: {str(exc)[:100]}")
     return not bad, label, " / ".join(obs), "；".join(bad)
 
 
