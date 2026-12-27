@@ -274,6 +274,99 @@ def _c_s2_report_price_guard(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "读取失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
 
+def check_manual_reported_stop_fee_source(
+    src: str, *, runtime_probe_fn=None,
+) -> tuple[bool, str, str, str]:
+    """CL-20261227-06 纯 AST 契约检查（供守卫与单测共用，可注入坏源码反向证伪）。
+
+    断言（拒绝脆弱字符串切割）：
+      A. record_execution 必须调用 reported_stop_px；禁止 Sub(price, ...r_unit...) 旧写法；
+      B. reported_stop_px 函数体变量名须含 stop_px/entry_px 且不含 r_unit；
+      C. record_execution 必须调用 _fee(..., 'OPEN', <非平仓 price>, ...)；
+      D. 纯函数对拍：entry=4000, stop=3996.5, r_unit=35, reported=4002 → 3998.5。
+    """
+    import ast
+    label = "S2上报价止损价格单位与开仓费按上报价重算接线（防P0回归）"
+    tree = ast.parse(src)
+    fn = next((n for n in tree.body
+               if isinstance(n, ast.FunctionDef) and n.name == "record_execution"), None)
+    stop_fn = next((n for n in tree.body
+                    if isinstance(n, ast.FunctionDef) and n.name == "reported_stop_px"), None)
+    if fn is None or stop_fn is None:
+        return False, label, "AST_MISSING", "record_execution 或 reported_stop_px 不存在"
+    nodes = list(ast.walk(fn))
+    calls = [n for n in nodes if isinstance(n, ast.Call)]
+
+    def _call_name(n: ast.Call) -> str:
+        if isinstance(n.func, ast.Name):
+            return n.func.id
+        if isinstance(n.func, ast.Attribute):
+            return n.func.attr
+        return ""
+
+    call_names = {_call_name(n) for n in calls}
+    has_stop_call = "reported_stop_px" in call_names
+
+    # 禁止在任何减法里以 price 为被减数、r_unit 为减数（旧口径的特征形态）
+    bad_r_unit_sub = False
+    for n in nodes:
+        if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Sub):
+            left_names = {x.id for x in ast.walk(n.left) if isinstance(x, ast.Name)}
+            right_names = {x.id for x in ast.walk(n.right) if isinstance(x, ast.Name)}
+            right_src = ast.unparse(n.right)
+            if ("price" in left_names) and ("r_unit" in right_names or "r_unit" in right_src):
+                bad_r_unit_sub = True
+                break
+
+    # sig["entry_px"] / sig["stop_px"] 在 AST 里是 Subscript 的常量键，不是 ast.Name
+    stop_keys = {x.value for stmt in stop_fn.body[1:] for x in ast.walk(stmt)
+                 if isinstance(x, ast.Constant) and isinstance(x.value, str)}
+    stop_unit_ok = ("stop_px" in stop_keys and "entry_px" in stop_keys
+                    and "r_unit" not in stop_keys)
+
+    # _fee(session, real_symbol, action, px, day) → action=args[2], px=args[3]
+    # 要求至少一处按真实开仓价重算，且不存在任何「以平仓价 price 查 OPEN 费率」的误用
+    fee_px_args = [n.args[3] for n in calls
+                   if _call_name(n) == "_fee" and len(n.args) >= 4
+                   and isinstance(n.args[2], ast.Constant) and n.args[2].value == "OPEN"]
+    fee_arg_desc = ",".join(ast.unparse(a) for a in fee_px_args) or "none"
+    fee_open_ok = bool(fee_px_args) and all(
+        not (isinstance(a, ast.Name) and a.id == "price") for a in fee_px_args)
+
+    rt_ok = False
+    if runtime_probe_fn is not None:
+        probe = {"side": 1, "entry_px": 4000.0, "stop_px": 3996.5, "r_unit": 35.0}
+        rt_ok = abs(float(runtime_probe_fn(probe, 4002.0)) - 3998.5) < 1e-9  # 旧口径会给 3967.0
+
+    checks = {
+        "stop_fn_called": has_stop_call,
+        "no_r_unit_price_sub": not bad_r_unit_sub,
+        "stop_uses_price_dist": stop_unit_ok,
+        "fee_recomputed_by_open_px": fee_open_ok,
+        "runtime_probe": rt_ok,
+    }
+    bad = [k for k, v in checks.items() if not v]
+    obs = "/".join(f"{k}={'Y' if v else 'N'}" for k, v in checks.items()) + f" fee_px={fee_arg_desc}"
+    return (not bad), label, obs, ("P0口径回归：" + ",".join(bad) if bad else "价格单位止损+上报价重算开仓费已接线")
+
+
+def _c_s2_manual_reported_stop_fee(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261227-06：S2 上报价止损价格单位 + 开仓费重算防回归（AST 契约 + 纯函数对拍）。
+
+    P0 根因（CL-20261227-05 影子实验组实证）：
+      ① manual.py 旧口径用元/手 r_unit 直接作价格偏移建止损，12/12 信号初损偏 0.80~0.99R；
+      ② CLOSE 分支沿用信号价 fee_open，未按真实开仓上报价重算开仓费。
+    """
+    try:
+        src = (_REPO_ROOT / "app" / "strategies" / "five_min" / "manual.py").read_text(
+            encoding="utf-8", errors="replace")
+        from app.strategies.five_min.manual import reported_stop_px
+        return check_manual_reported_stop_fee_source(src, runtime_probe_fn=reported_stop_px)
+    except Exception as exc:  # noqa: BLE001
+        return False, "S2上报价止损价格单位与开仓费按上报价重算接线（防P0回归）", \
+            "检查异常", f"{type(exc).__name__}: {str(exc)[:150]}"
+
+
 # CL-20261226-27：一次性空仓验收断言 S2-FLAT-START（原 _c_s2_flat_start）已退役，
 # 不再作为常驻 block 守卫（正常 S2 持仓期会误报）。历史源码与验收记录见
 # git 092045e:scripts/ops/guards/research.py 及 ops.change_log CL-20261214-03。

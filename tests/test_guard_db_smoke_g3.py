@@ -108,8 +108,8 @@ def test_summarize_report_all_gates():
 
 
 def test_invariants_registration_untouched():
-    # G-3 不新增/删除守卫 key；CL-20261227-05 新增 1 条影子隔离断言 → 280 条注册契约
-    assert len(INVARIANTS) == 280
+    # G-3 不新增/删除守卫 key；CL-20261227-06 新增 1 条 P0 防回归断言 → 281 条注册契约
+    assert len(INVARIANTS) == 281
 
 
 @pytest.mark.parametrize("ok,expected_rc", [(True, 0), (False, 1)])

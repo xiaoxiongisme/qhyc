@@ -210,6 +210,28 @@ def _fee(session, real_symbol: str, action: str, px: float, day: date) -> float:
     return float(fee_yuan_per_lot(real_symbol, action, px, contract=real_symbol, on_date=day))
 
 
+def _coerce_trade_date(value: object) -> date:
+    """把 signal.trade_date（date/datetime/ISO 字符串）统一为 date，供费率字典查询。"""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value)[:10])
+
+
+def reported_stop_px(sig: Any, reported_px: float) -> float:
+    """CL-20261227-06：按信号的价格单位初损距离重建上报价止损。
+
+    ``r_unit = 1.75 * atr * multiplier`` 是「元/手」风险距离，不是价格单位；
+    ``signal.stop_px = entry_px - side * r_unit / multiplier`` 才是价格。
+    上报价成交后应平移同一价格初损距离，否则把元/手直接当价格偏移会令
+    初损错配 ``(1 - 1/multiplier) * r_unit``（实测 0.80~0.99R）。
+    """
+    side = int(sig["side"])
+    stop_dist_price = abs(float(sig["entry_px"]) - float(sig["stop_px"]))
+    return float(reported_px) - side * stop_dist_price
+
+
 def _contract(session, symbol: str, day: date) -> tuple[str, str]:
     from app.execution.roll_policy import select_real_contract
     real, exchange, _, _ = select_real_contract(session, symbol, day)
@@ -561,6 +583,12 @@ def record_execution(session, *, signal_id: int, request_id: str, kind: str,
                         f"已按上报价建仓，请复核成交回报。")
                 except Exception:  # noqa: BLE001 —— 告警推送失败不影响落库
                     logger.warning("[manual] 上报价偏离告警推送失败")
+            # CL-20261227-06：用信号的价格单位初损距离重建止损，替代把元/手 r_unit
+            # 直接当价格偏移的旧口径；显式复核重建止损仍在 CL-20261213-09 拍板的
+            # 0.5R 覆盖边界内，防未来字段错配静默穿透。
+            stop_reported = reported_stop_px(sig, price)
+            if abs(stop_reported - float(sig["stop_px"])) > reject_limit + 1e-9:
+                raise ValueError("上报价重建止损偏离信号初损超过 0.5R，拒绝上报")
             pos = session.execute(text("SELECT * FROM manual_trading.position WHERE signal_id=:i"),
                                   {"i": signal_id}).mappings().first()
             if not pos:
@@ -572,14 +600,14 @@ def record_execution(session, *, signal_id: int, request_id: str, kind: str,
                     ON CONFLICT (signal_id) DO NOTHING
                 """), {"s": signal_id, "sym": sig["symbol"], "real": sig["real_symbol"],
                        "side": sig["side"], "lots": lots, "px": price, "src": "reported",
-                       "stop": price - int(sig["side"]) * float(sig["r_unit"]),
+                       "stop": stop_reported,
                        "r": sig["r_unit"], "atr": sig["atr"],
                        "bar": floor_5m(cst_now(occurred_at)) + timedelta(minutes=5)})
             else:
                 session.execute(text("UPDATE manual_trading.position SET entry_px=:px,"
                                      "entry_px_source='reported',init_stop=:stop,cur_stop=:stop,"
                                      "peak_px=:px,be_done=false WHERE signal_id=:s"),
-                                {"px": price, "stop": price - int(sig["side"]) * float(sig["r_unit"]),
+                                {"px": price, "stop": stop_reported,
                                  "s": signal_id})
             session.execute(text("UPDATE manual_trading.signal SET status='FILLED',updated_at=now() WHERE id=:i"),
                             {"i": signal_id})
@@ -595,12 +623,24 @@ def record_execution(session, *, signal_id: int, request_id: str, kind: str,
                                  "exit_reference_px=:px,closed_at=:n WHERE id=:i"),
                             {"px": price, "n": occurred_at, "i": pos["id"]})
             gross = (price - float(pos["entry_px"])) * int(pos["side"]) * lots * float(sig["plan"]["mult"])
-            # fee 是用户上报的平仓总费用；sig["fee_open"] 来自 fee_yuan_per_lot，是
-            # 「元/手」的开仓预估，必须乘手数，否则多手时净利被系统性高估（CL-20261206-13）。
-            total_fee = float(fee or 0) + float(sig["fee_open"]) * lots
+            # fee 是用户上报的平仓总费用；开仓费是「元/手」，必须乘手数（CL-20261206-13）。
+            # CL-20261227-06：开仓费须按真实开仓上报价重算，而非沿用信号价预估；
+            # 优先取 OPEN 上报记录价（FILLED 代理建仓无上报时回退持仓 entry_px）。
+            # 注意此处 price 是平仓上报价，绝不可用于开仓费率查询。
+            open_report_px = session.execute(text("""
+                SELECT price FROM manual_trading.execution_report
+                 WHERE signal_id=:i AND kind='OPEN' ORDER BY id DESC LIMIT 1
+            """), {"i": signal_id}).scalar()
+            open_px = float(open_report_px if open_report_px is not None else pos["entry_px"])
+            fee_open_reported = _fee(session, str(sig["real_symbol"]), "OPEN",
+                                     open_px, _coerce_trade_date(sig["trade_date"]))
+            total_fee = float(fee or 0) + fee_open_reported * lots
             session.execute(text("UPDATE manual_trading.signal SET status='CLOSED' WHERE id=:i"), {"i": signal_id})
             _event(session, signal_id, "CLOSED", {"gross": gross, "fee": total_fee,
-                                                  "net": gross - total_fee})
+                                                  "net": gross - total_fee,
+                                                  "fee_open_signal": float(sig["fee_open"]),
+                                                  "fee_open_reported": fee_open_reported,
+                                                  "open_px_for_fee": open_px})
         rid = session.execute(text("""
             INSERT INTO manual_trading.execution_report
               (request_id,signal_id,kind,occurred_at,lots,price,fee,source,attachment_path,note)

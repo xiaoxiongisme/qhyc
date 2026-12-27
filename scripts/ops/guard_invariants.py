@@ -231,6 +231,7 @@ from scripts.ops.guards.research import (  # noqa: F401
     _c_s2_manual_reply_reachable,
     _c_s2_manual_fixed_domain,
     _c_s2_report_price_guard,
+    _c_s2_manual_reported_stop_fee,
     _c_s2_boundary_bar_window,
     _c_s2_placed_no_deadlock,
     _c_s2_manual_validity_caliber,
@@ -1165,6 +1166,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("DATA-WR-BROWSER-READY", "仓单浏览器运行时健康（自检冒烟新鲜 + 仓单近期成功）", "block", _c_browser_runtime_health),
     # CL-20261227-05 · S2 人工闭环影子对拍隔离性与对照/实验非空证据
     ("S2-MANUAL-SHADOW-VERIFIED", "S2人工闭环影子验证物理隔离与对照/实验非空（不启用实盘）", "block", _c_s2_manual_shadow_verify),
+    # CL-20261227-06 · P0 上报价止损价格单位与开仓费按上报价重算防回归
+    ("S2-MANUAL-REPORTED-STOP-FEE", "S2上报价止损价格单位与开仓费按上报价重算接线（防P0回归）", "block", _c_s2_manual_reported_stop_fee),
 ]
 
 

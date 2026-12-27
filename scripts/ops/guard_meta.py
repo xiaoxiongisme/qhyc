@@ -278,6 +278,7 @@ GUARD_META: dict[str, GuardMeta] = {
     'S2-MANUAL-ISOLATED': GuardMeta("WIRING", dual_run_pytest=True),
     'S2-MANUAL-PUSH-WIRED': GuardMeta("INVARIANT"),
     'S2-MANUAL-SHADOW-VERIFIED': GuardMeta("INVARIANT"),
+    'S2-MANUAL-REPORTED-STOP-FEE': GuardMeta("INVARIANT"),
     'S2-MANUAL-REPLY-REACHABLE': GuardMeta("INVARIANT"),
     'S2-MANUAL-REPLY-SAFE': GuardMeta("INVARIANT"),
     'S2-MANUAL-TUNNEL-SINGLE': GuardMeta("INVARIANT"),
