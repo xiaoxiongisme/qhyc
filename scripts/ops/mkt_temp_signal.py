@@ -141,16 +141,27 @@ def pctile_of(v: float | None) -> float | None:
 
 
 def compute_series(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.Series]:
-    """由 (bucket, symbol, close) 长表算每桶 mkt_abs5 / n / breadth / disp，并返回每桶有收盘的品种数。"""
-    piv = df.pivot_table(index="bucket", columns="symbol", values="close", aggfunc="last")
-    piv = piv.sort_index()
-    ret = piv / piv.shift(LOOKBACK) - 1.0
-    out = pd.DataFrame(index=piv.index)
-    out["mkt_abs5"] = ret.abs().mean(axis=1, skipna=True)
-    out["n"] = ret.notna().sum(axis=1).astype(int)
-    out["breadth"] = np.sign(ret).mean(axis=1)
-    out["disp"] = ret.std(axis=1)
-    cnt = piv.notna().sum(axis=1).astype(int)
+    """由 (bucket, symbol, close) 长表算每桶 mkt_abs5 / n / breadth / disp，并返回每桶有收盘的品种数。
+
+    口径与阈值标定 SQL 一致：**逐品种**按自身桶序列取 5 根前收盘
+    （lag(close,5) OVER (PARTITION BY symbol ORDER BY bucket)）。
+    不能用 pivot 全表按行 shift(5)：00:00/01:00 这类只有少数品种的稀疏桶会让对齐行
+    落到稀疏桶上，参与品种数塌缩到 2。
+    """
+    d = df[["bucket", "symbol", "close"]].copy()
+    d["close"] = pd.to_numeric(d["close"], errors="coerce")
+    d = d.sort_values(["symbol", "bucket"])
+    d["c5"] = d.groupby("symbol", sort=False)["close"].shift(LOOKBACK)
+    d.loc[~(d["c5"] > 0), "c5"] = float("nan")
+    d["ret"] = d["close"] / d["c5"] - 1.0
+    d.loc[~np.isfinite(d["ret"]), "ret"] = float("nan")
+    cnt = d.groupby("bucket")["close"].count().astype(int)
+    r = d[d["ret"].notna()]
+    out = pd.DataFrame(index=pd.Index(sorted(cnt.index), name="bucket"))
+    out["mkt_abs5"] = r["ret"].abs().groupby(r["bucket"]).mean().reindex(out.index)
+    out["n"] = r.groupby("bucket")["ret"].count().reindex(out.index).fillna(0).astype(int)
+    out["breadth"] = np.sign(r["ret"]).groupby(r["bucket"]).mean().reindex(out.index)
+    out["disp"] = r.groupby("bucket")["ret"].std().reindex(out.index)
     out = out[out["n"] > 0]
     return out, cnt
 
