@@ -390,7 +390,9 @@ def run(dry_run: bool = False, selftest: bool = False) -> int:
             exp_n = exp_map.get(bt)
             age = (now - bt).total_seconds()
             thin = n < MIN_N
-            complete = (not thin) and (exp_n is None or n >= int(0.8 * exp_n))
+            # 到点即评：参与品种数达到同类时点历史中位数 8 成，就不必再等补数
+            # （稀疏桶 00:00/01:00 的 exp_n 只有 2，n=2 即 complete → 立即记「未评级」并推送）
+            complete = (exp_n is None) or (n >= int(0.8 * exp_n))
             if (not complete) and age < LATE_ACCEPT_S and bt == cands[-1]:
                 print(f"[mkt_temp] wait {bt:%m-%d %H:%M}: n={n} exp={exp_n} age={age:.0f}s", flush=True)
                 break
