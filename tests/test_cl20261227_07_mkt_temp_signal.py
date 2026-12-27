@@ -75,7 +75,7 @@ def test_compute_series_values_and_counts():
     thin_ts = pd.Timestamp("2026-12-28 17:00", tz="Asia/Shanghai")
     r7 = out.loc[thin_ts]
     assert int(r7["n"]) == 3                                  # < MIN_N → 会被判 thin
-    assert abs(float(r7["mkt_abs5"]) - (1.06 / 1.02 - 1)) < 1e-9
+    assert abs(float(r7["mkt_abs5"]) - (1.20 / 1.02 - 1)) < 1e-9  # 17:00 价 1.20 / 5 根前(12:00) 1.02
     assert len(out) == 3                                      # 前 5 桶无 5 根前值被剔除
     assert int(cnt.max()) == 25
 
