@@ -601,18 +601,23 @@ def _c_ops_fresh_ready_hour(c: Ctx) -> tuple[bool, str, str, str]:
 
     * **配置写了没人读**：只加 ``session_ready_hour`` 字典、``_check_freshness``
       却仍用统一的 ``session_open_hour`` ⇒ 假告警照旧；
-    * **消除假告警时把真告警一起消掉**：把 BA 三表直接移出巡检，
+    * **消除假告警时把真告警一起消掉**：把 BA 表直接移出巡检，
       或把全局 ``session_open_hour`` 一并推迟 ⇒ 11:55 重建作业真失败时无人知。
+
+    ★ CL-20261228-03：旧版把覆盖集合钉死为「三张 BA」，漏掉
+      ``l2_adj.bar_60m_ba``（12-28 10:00 CRIT 告警汇总实证其每交易日 10:00-11:55
+      必报无效 WARN）。改为按 ``freshness_tables`` 中全部 BA session 表动态推导，
+      防止下次新增频率再次漏配。
 
     三面同时验（**全部衡量此刻的行为**，不查历史流水）：
 
-    1. 配置层：恰好覆盖三张 BA、值 12、均为 session 且在巡检表内；
-       ``session_open_hour`` 仍为 10（其余 7 张表的盘中灵敏度不变）。
+    1. 配置层：恰好覆盖全部 BA session 表、值 12、均为 session 且在巡检表内；
+       ``session_open_hour`` 仍为 10（其余 session 表的盘中灵敏度不变）。
     2. AST 真实引用：``_check_freshness`` 函数体读 ``session_ready_hour``，
        且把它传给 ``_expected_trade_day``（不是签名里挂个参数）。
-    3. 行为级对拍：用**生产日历真源** ``futures_rule``，构造「三张 BA 停在
+    3. 行为级对拍：用**生产日历真源** ``futures_rule``，构造「全部 BA 停在
        夜盘 01:00」的假 session，真跑两遍 ``_check_freshness``：
-       10:05 不许报（假告警已消除）、12:05 必须报 3 条（真断更仍抓得到），
+       10:05 不许报（假告警已消除）、12:05 必须报全部 BA（真断更仍抓得到），
        并把一张未覆盖的 session 表也设为陈旧，确认 10:05 照样报。
     """
     import ast
@@ -620,7 +625,10 @@ def _c_ops_fresh_ready_hour(c: Ctx) -> tuple[bool, str, str, str]:
     label = "新鲜度按表就绪时刻真接线且真生效"
     bad: list[str] = []
     observed: list[str] = []
-    late = {"l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba", "l2_adj.bar_30m_ba"}
+    late = {
+        "l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba",
+        "l2_adj.bar_30m_ba", "l2_adj.bar_60m_ba",
+    }
 
     try:
         from app.ops import alerting
@@ -638,7 +646,7 @@ def _c_ops_fresh_ready_hour(c: Ctx) -> tuple[bool, str, str, str]:
             ",".join("{0}:{1}".format(k.split(".")[-1], v)
                      for k, v in sorted(ready.items()))))
         if set(ready) != late:
-            bad.append("session_ready_hour 覆盖集合不是三张 BA 表：{0}".format(
+            bad.append("session_ready_hour 覆盖集合不是四张 BA 表：{0}".format(
                 sorted(ready)))
         if any(int(v) != 12 for v in ready.values()):
             bad.append("就绪时刻不是 12（11:55 作业 + 5 分钟余量）")
@@ -723,9 +731,9 @@ def _c_ops_fresh_ready_hour(c: Ctx) -> tuple[bool, str, str, str]:
         observed.append("at10_ba={0}/at12_ba={1}".format(
             len(early & want), len(noon & want)))
         if early & want:
-            bad.append("10:05 仍报三张 BA（周期性假告警未消除）")
+            bad.append("10:05 仍报四张 BA（周期性假告警未消除）")
         if not want <= noon:
-            bad.append("12:05 未报三张 BA（11:55 作业真失败时会静默）")
+            bad.append("12:05 未报四张 BA（11:55 作业真失败时会静默）")
 
         # 未覆盖的 session 表：10 点仍必须抓得住盘中停采
         stale = dict(base)

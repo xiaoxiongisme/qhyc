@@ -98,6 +98,41 @@ def _c_db_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
 
+def _c_pg_mem_caliber(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261228-01：DB 会话级内存放大参数钉住（防 5GiB cgroup 再次 OOM）。
+
+    实证 2026-12-28 09:11:01 / 09:21:11：postgres 两次被 CONSTRAINT_MEMCG 杀掉
+    （单后端 anon-rss≈2.4G、并行 worker 各≈600MB），容器上限 5GiB、宿主仅 7.5GiB，
+    CL-20261208-03 把上限 4g→5g 仍复发。故在库级关闭并行查询 worker 放大
+    （``max_parallel_workers_per_gather=0``），并钉住 ``work_mem<=16MB`` /
+    ``shared_buffers<=1GB``，禁止以放宽内存参数掩盖重 SQL 问题。
+    判据衡量此刻生效的数据库级参数（非历史流水），防止参数漂移后 OOM 重演。
+    """
+    label = "PG会话级内存放大参数受控(并行=0/work_mem<=16MB/shared_buffers<=1GB)"
+    try:
+        rows = c.rows("SELECT name, setting, unit FROM pg_settings "
+                      "WHERE name IN ('max_parallel_workers_per_gather',"
+                      "'work_mem','shared_buffers') ORDER BY name")
+        vals = {str(r[0]): (str(r[1]), str(r[2] or "")) for r in rows}
+        par = vals.get("max_parallel_workers_per_gather", ("?", ""))[0]
+        wm_s, wm_u = vals.get("work_mem", ("?", ""))
+        sb_s, sb_u = vals.get("shared_buffers", ("?", ""))
+        wm_kb = int(wm_s) * (1024 if wm_u.lower() == "mb" else 1) if wm_s.isdigit() else -1
+        sb_kb = int(sb_s) * (1024 if sb_u.lower() == "gb" else 1) if sb_s.isdigit() else -1
+        obs = "parallel={0},work_mem={1}{2},shared_buffers={3}{4}".format(
+            par, wm_s, wm_u, sb_s, sb_u)
+        bad = []
+        if par != "0":
+            bad.append(f"并行查询未关闭({par})")
+        if wm_kb < 0 or wm_kb > 16 * 1024:
+            bad.append("work_mem 超过 16MB")
+        if sb_kb < 0 or sb_kb > 1024 * 1024:
+            bad.append("shared_buffers 超过 1GB")
+        return (not bad), label, obs, ("；".join(bad) if bad else "")
+    except Exception as exc:  # noqa: BLE001
+        return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+
+
 def _c_tsdb_compression_healthy(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261216-07：TimescaleDB 压缩策略健康（作业启动失败可见 + 压缩真推进）。
 

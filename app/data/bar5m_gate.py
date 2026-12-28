@@ -294,12 +294,29 @@ GROUP BY symbol
 """
 
 
+def _active_synth_round(session, target_bucket: datetime) -> bool:
+    """目标桶对应的 ``minute_and_bars`` 本轮合成是否仍在运行（CL-20261228-02）。
+
+    只认「启动时刻落在目标桶附近（±90s）」的 running 流水：OOM 崩溃遗留的
+    ``started_at`` 远早于目标桶的僵尸 running 不算活跃轮次，仍按真故障 fail-loud，
+    避免把僵尸流水当活轮次而把等待无限拉长。
+    """
+    return session.execute(text(
+        "SELECT 1 FROM ops.scheduled_task_run "
+        "WHERE task_id = 'minute_and_bars' AND status = 'running' "
+        "  AND started_at >= :tb - interval '90 seconds' "
+        "  AND started_at <= :tb + interval '90 seconds' "
+        "LIMIT 1"
+    ), {"tb": target_bucket}).first() is not None
+
+
 def wait_closed_bucket_ready(target_bucket,
                              timeout_sec: float = 75.0,
                              poll_sec: float = 0.5,
                              *, session_close_skip: bool = False,
-                             grace_sec: float = 10.0) -> tuple[str, datetime | None]:
-    """等待本轮目标闭合桶的合成水位就绪（CL-20261215-10）。
+                             grace_sec: float = 10.0,
+                             active_round_timeout_sec: float = 180.0) -> tuple[str, datetime | None]:
+    """等待本轮目标闭合桶的合成水位就绪（CL-20261215-10 / CL-20261228-02）。
 
     扫描作业与 ``minute_and_bars`` 同在 */5 触发；扫描必须先等这一轮合成完成，
     否则只能读到上一桶（LAGGING）或合成器的在途桶。就绪判据全部取自
@@ -311,6 +328,13 @@ def wait_closed_bucket_ready(target_bucket,
         ``"round_done"``：说明源数据在目标桶上确实缺分钟（如 akshare 13:41-13:46
         类系统缺口），调用方应干净跳过本轮而不是超时告警/重复评估旧桶；
       * 超时 → ``"timeout"``：合成作业未在本轮完成（故障），由调用方 fail-loud。
+
+    ★ CL-20261228-02 窗口错配根治：生产实测 ``minute_and_bars`` 一轮约 76-90s，
+      而旧 ``timeout_sec=75`` 使扫描在合成完成前 4-8s 就 fail-loud（12-28
+      09:16:15 / 10:06:15 两次水位分别在 +8s / +4s 推进到位）。到达 75s 时先查
+      ``_active_synth_round``：若目标桶对应的合成轮次确实仍在运行，则一次性延长
+      等到 ``active_round_timeout_sec``（180s）；若合成进程已死/仅剩僵尸 running，
+      仍立刻 ``timeout`` 由调用方 fail-loud，绝不弱化真停摆检测。
 
     以「目标桶边界时刻」而不是调用线程启动时刻作本轮判据：扫描线程可能晚于
     合成完成才被调度启动，用启动时刻会把已经结束的本轮误判成还没开始。
@@ -340,6 +364,8 @@ def wait_closed_bucket_ready(target_bucket,
     at_close = bool(session_close_skip and is_session_close_boundary(datetime.now(sh)))
     grace_until = started + max(0.0, float(grace_sec))
     deadline = started + max(0.1, float(timeout_sec))
+    hard_deadline = started + max(float(timeout_sec), float(active_round_timeout_sec))
+    extended = False
     last = None
     while True:
         try:
@@ -371,5 +397,22 @@ def wait_closed_bucket_ready(target_bucket,
                     tb.strftime("%m-%d %H:%M"), cov)
                 return "session_close_boundary", last
         if _time.monotonic() >= deadline:
+            if not extended and deadline < hard_deadline:
+                try:
+                    with session_scope() as s:
+                        active = _active_synth_round(s, tb)
+                except Exception as exc:  # noqa: BLE001 —— 查不到活跃轮次按旧语义 fail-loud
+                    logger.warning(
+                        f"[5M-P0A] 活跃合成轮次查询失败：{type(exc).__name__}: {exc}")
+                    active = False
+                if active:
+                    extended = True
+                    deadline = hard_deadline
+                    logger.info(
+                        "[5M-P0A] 目标桶 {} 合成轮次仍在运行，等待窗口 {}s→{}s"
+                        "（CL-20261228-02，避免与约80s合成周期错配假失败）",
+                        tb.strftime("%m-%d %H:%M"), timeout_sec,
+                        active_round_timeout_sec)
+                    continue
             return "timeout", last
         _time.sleep(max(0.05, float(poll_sec)))

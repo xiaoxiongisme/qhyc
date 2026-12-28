@@ -1106,6 +1106,11 @@ def _c_5m_scan_timing_wired(c: Ctx) -> tuple[bool, str, str, str]:
             "resolve_hot_contracts")),
         "gate_in_progress_pass": ("session is not None" in gate
                                   and "IN_PROGRESS" in gate),
+        # CL-20261228-02：活跃合成轮次自适应延长等待，收掉 75s vs 约80s 周期错配
+        # 的 fail-loud 假失败；僵尸 running 不算活跃，真停摆仍 fail-loud。
+        "active_round_wait": ("def _active_synth_round(" in gate
+                              and "active_round_timeout_sec" in gate
+                              and "ops.scheduled_task_run" in gate),
         "db_hot_task": False,
         "db_cold_task": False,
     }

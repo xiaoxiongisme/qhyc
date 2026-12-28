@@ -43,11 +43,13 @@ SESSION_TABLES = [
     "l2_adj.bar_30m_ba", "l2_adj.bar_60m_ba",
 ]
 
-#: CL-20261112-10：这三张 BA 是收盘后批量重建的物化层，
+#: CL-20261112-10 / CL-20261228-03：这四张 BA 是收盘后批量重建的物化层，
 #: 唯一生产者 back_adjusted_rebuild 的 cron 是 ``55 2,11,15``，
 #: 当日日盘首次产出在 11:55 ⇒ 12 点前不要求「当日必须有数据」。
+#: 旧版漏掉 bar_60m_ba，导致每交易日 10:00-11:55 必报无效 WARN。
 BA_LATE_TABLES = [
-    "l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba", "l2_adj.bar_30m_ba",
+    "l2_adj.bar_5m_ba", "l2_adj.bar_15m_ba",
+    "l2_adj.bar_30m_ba", "l2_adj.bar_60m_ba",
 ]
 
 
@@ -224,7 +226,7 @@ def test_ready_hour_boundary_exact():
     """11:59 不报、12:00 报 —— 就绪时刻是硬边界，不留模糊带。"""
     stale = {t: dt.datetime(2026, 11, 6, 1, 0, tzinfo=CST) for t in BA_LATE_TABLES}
     assert _keys(_run(dt.datetime(2026, 11, 6, 11, 59, tzinfo=CST), stale)) == []
-    assert len(_run(dt.datetime(2026, 11, 6, 12, 0, tzinfo=CST), stale)) == 3
+    assert len(_run(dt.datetime(2026, 11, 6, 12, 0, tzinfo=CST), stale)) == len(BA_LATE_TABLES)
 
 
 # --------------------------------------------------------------------------

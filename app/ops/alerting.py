@@ -146,11 +146,15 @@ class AlertConfig:
     #: 只是把「BA 真断更」的最早发现时刻从 10:00（本就是无效信息）推到 12:00。
     #:
     #: 未列出的表沿用 ``session_open_hour``，10 点灵敏度不变。
+    #: ★ CL-20261228-03：bar_60m_ba 与其余三频 BA 同由 ``back_adjusted_rebuild``
+    #:   在 11:55 产出，旧版遗漏该表导致每个交易日 10:00-11:55 必报一条无效 WARN
+    #:   （12-28 10:00 CRIT 告警汇总实证），补齐四频覆盖。
     #: 本配置只影响运维告警判定，不改变任何数据产出或交易信号。
     session_ready_hour: dict = field(default_factory=lambda: {
         "l2_adj.bar_5m_ba": 12,
         "l2_adj.bar_15m_ba": 12,
         "l2_adj.bar_30m_ba": 12,
+        "l2_adj.bar_60m_ba": 12,
     })
     job_heartbeat_days: int = 4        # 作业心跳阈值：近30天内有过成功的作业，若距上次成功超此天数→告警（覆盖"作业停跑但数据未滞后"盲区）
     # ★ CL-20261112-04 B-1：cron 作业失败的中央汇总（此前完全无人扫）。
