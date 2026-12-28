@@ -1111,6 +1111,11 @@ def _c_5m_scan_timing_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "active_round_wait": ("def _active_synth_round(" in gate
                               and "active_round_timeout_sec" in gate
                               and "ops.scheduled_task_run" in gate),
+        # CL-20261228-05：barstore.load(limit) 必带时间下界触发 chunk 剪枝，
+        # 防 5m 热路径逐品种解压 11 年历史把 PG 打到 cgroup OOM。
+        "limit_chunk_prune": ("make_interval(days => :lookback_days)" in _5m_src(
+            "app", "data", "barstore.py")
+            and "def _limit_lookback_days(" in _5m_src("app", "data", "barstore.py")),
         "db_hot_task": False,
         "db_cold_task": False,
     }

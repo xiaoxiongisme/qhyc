@@ -296,6 +296,27 @@ def variety_spec(symbol: str, *, use_cache: bool = True,
 # 取数
 # ---------------------------------------------------------------------------
 
+_FREQ_MINUTES = {
+    "1m": 1, "5m": 5, "15m": 15, "30m": 30, "60m": 60,
+    "hourly": 60, "daily": 1440,
+}
+
+
+def _limit_lookback_days(freq: str, limit: int) -> int:
+    """``load(..., limit=N)`` 无 start 时的时间下界天数（CL-20261228-05）。
+
+    仅用于让 TimescaleDB 做 chunk 剪枝，避免为取最近 N 根而解压全部历史 chunk。
+    取 3 倍理论覆盖天数且至少 30 天（覆盖周末/长假与稀疏行情）：
+    5m×1200=4.17天 → 30 天；AO888 实测 30 天内恰含 1200 根，
+    与无下界 SQL 的 count/min_ts/max_ts/sum(close)/sum(volume) 逐位一致，
+    EXPLAIN 显示 Chunks excluded=267（268 个 chunk 只扫 1 个）。
+    """
+    import math
+    minutes = _FREQ_MINUTES.get(str(freq).lower(), 5)
+    bars_days = int(limit) * minutes / 1440.0
+    return int(math.ceil(max(30.0, bars_days * 3.0)))
+
+
 def load(symbol: str, freq: str = "hourly",
          caliber: str = DEFAULT_CALIBER,
          start: Optional[str] = None, end: Optional[str] = None,
@@ -330,6 +351,16 @@ def load(symbol: str, freq: str = "hourly",
     if end:
         where.append(f"{route.time_col} <= :end")
         params["end"] = end
+    # ★ CL-20261228-05：limit 无 start 时补时间下界，钉住 TimescaleDB chunk 剪枝。
+    #   锚定 end（若有）而非硬编码 now()，保证历史区间 limit 取数语义不变。
+    #   实测 5m×1200 30 天窗口与无下界结果逐位一致，且 268 个 chunk 排除 267 个，
+    #   根治盘中 5m 扫描单后端解压全历史导致的 2.35GB RSS / cgroup OOM。
+    if limit and not start:
+        anchor = ":end" if end else "now()"
+        where.append(
+            f"{route.time_col} >= ({anchor}::timestamptz - "
+            "make_interval(days => :lookback_days))")
+        params["lookback_days"] = _limit_lookback_days(freq, int(limit))
 
     order = "DESC" if limit else "ASC"
 

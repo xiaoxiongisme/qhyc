@@ -183,3 +183,50 @@ def test_cl20261228_04_seam_window_mathematically_equivalent():
 
     ok, _label, obs, detail = _c_index_8888_seam(_C())
     assert ok is True and "CL-20261228-04" in obs and detail == ""
+
+
+def test_cl20261228_05_barstore_limit_has_chunk_prune_bound(monkeypatch):
+    from app.data import barstore
+
+    assert barstore._limit_lookback_days("5m", 1200) == 30
+    assert barstore._limit_lookback_days("5m", 400) == 30
+
+    captured = {}
+
+    class _Conn:
+        def connect(self):
+            return self
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(barstore, "_engine", lambda: _Conn())
+    monkeypatch.setattr(barstore.pd, "read_sql", lambda sql, conn, params=None: (
+        captured.update(sql=str(sql), params=params),
+        __import__("pandas").DataFrame(
+            {"ts": [], "open": [], "high": [], "low": [], "close": [],
+             "volume": [], "oi": []}),
+    )[1])
+
+    barstore.load("AO888", freq="5m", caliber="continuous", limit=1200, resolve=False)
+    assert "make_interval(days => :lookback_days)" in captured["sql"]
+    assert captured["params"]["lookback_days"] == 30
+    assert "bucket >= (now()::timestamptz - make_interval(days => :lookback_days))" \
+        in captured["sql"]
+
+    # 显式 start 时不叠加下界，避免改写历史回测区间
+    captured.clear()
+    barstore.load("AO888", freq="5m", caliber="continuous",
+                  start="2024-01-01", end="2024-02-01", limit=1200, resolve=False)
+    assert "lookback_days" not in captured["params"]
+    assert "bucket >= :start" in captured["sql"]
+
+    # end 为历史时刻时下界锚定 end，而不是 now()
+    captured.clear()
+    barstore.load("AO888", freq="5m", caliber="continuous",
+                  end="2024-02-01", limit=1200, resolve=False)
+    assert ":end::timestamptz - make_interval(days => :lookback_days)" \
+        in captured["sql"]
