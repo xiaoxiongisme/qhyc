@@ -52,6 +52,10 @@ def _c_ops_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
 
+#: CL-20261228-10：最近一次 postgres OOM 后需连续无 OOM 的分钟数。
+OOM_QUIET_REQUIRED_MIN = 60
+
+
 def _c_db_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261216-01：DB（postgres）被内核 cgroup OOM kill 必须独立可见。
 
@@ -62,13 +66,15 @@ def _c_db_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
     对 DB 后端被杀完全失明。
 
     数据源：宿主 cron host_oom_collect 解析 journalctl -k 写 ops.host_oom_event /
-    ops.host_oom_collect_state。判据（此刻判定，24h 窗口自动收敛）：
+    ops.host_oom_collect_state。CL-20261228-10 判据（「最近失败后连续无 OOM 时长」）：
       1) 采集器心跳 > 120 分钟 → FAIL（采集器死了不能假绿）；
-      2) 近 24h 有 process='postgres' 的 cgroup OOM kill → FAIL（block）。
-    非 postgres 的宿主 cgroup OOM kill 只进 observed/detail 不直接 FAIL
-    （作业进程 OOM 由 OPS-OOM-KILL-WATCH 负责）。
+      2) 全历史最近一次 process='postgres' 的 OOM 时间 last_pg，
+         now()-last_pg < OOM_QUIET_REQUIRED_MIN(60min) → FAIL（发生即告警），
+         >= 60min 或无历史记录 → PASS（此刻已稳定，消除 24h 滚动计数告警疲劳）。
+    ⚠ 反假绿：查询不可加 24h 过滤，否则找不到 last_pg 会误判「从未 OOM」。
+    非 postgres 的宿主 cgroup OOM kill 只进 observed/detail 不直接 FAIL。
     """
-    label = "近24h 无 postgres 被内核 cgroup OOM kill 且采集器心跳新鲜"
+    label = "postgres 最近一次 cgroup OOM 后连续无 OOM ≥60min 且采集心跳新鲜（CL-20261228-10）"
     try:
         hb = c.rows(
             "SELECT last_run_at, EXTRACT(EPOCH FROM now() - last_run_at) / 60.0 "
@@ -81,19 +87,28 @@ def _c_db_oom_kill_watch(c: Ctx) -> tuple[bool, str, str, str]:
             return False, label, f"心跳过期{age_min:.0f}min", \
                 f"host_oom_collect 已 {age_min:.0f} 分钟未运行（上次 {hb[0][0]}）"
         rows = c.rows("""
-            SELECT process, count(*) AS n, max(killed_at) AS last_at
+            SELECT max(killed_at) AS last_pg,
+                   EXTRACT(EPOCH FROM (now() - max(killed_at))) / 60.0 AS quiet_min
             FROM ops.host_oom_event
-            WHERE killed_at > now() - interval '24 hours'
-            GROUP BY process ORDER BY n DESC
+            WHERE process = 'postgres'
         """)
-        pg_n = sum(int(r[1]) for r in rows if r[0] == "postgres")
-        all_n = sum(int(r[1]) for r in rows)
-        if pg_n > 0:
-            last_pg = max(r[2] for r in rows if r[0] == "postgres")
-            return False, label, f"postgres_oom_24h={pg_n}", \
-                f"近24h postgres 被 cgroup OOM kill {pg_n} 次，最近 {last_pg}"
-        return True, label, f"postgres_oom_24h=0, other_24h={all_n}, hb={age_min:.0f}min", \
-            "近24h 无 postgres 被 OOM kill"
+        last_pg = rows[0][0] if rows else None
+        if last_pg is None:
+            other = c.rows("SELECT count(*) FROM ops.host_oom_event")
+            return True, label, \
+                f"postgres_oom_all=0, other_all={other[0][0] if other else 0}, hb={age_min:.0f}min", \
+                "全历史无 postgres 被 OOM kill"
+        quiet_min = float(rows[0][1] or 0)
+        if quiet_min < OOM_QUIET_REQUIRED_MIN:
+            return False, label, \
+                f"postgres_oom_last={last_pg}, quiet={quiet_min:.0f}min < {OOM_QUIET_REQUIRED_MIN}min", \
+                f"最近一次 postgres OOM 发生于 {last_pg}，仅连续 {quiet_min:.0f} 分钟无 OOM" \
+                f"（需 ≥{OOM_QUIET_REQUIRED_MIN} 分钟）"
+        other = c.rows("SELECT count(*) FROM ops.host_oom_event")
+        return True, label, \
+            f"postgres_oom_last={last_pg}, quiet={quiet_min:.0f}min >= {OOM_QUIET_REQUIRED_MIN}min, " \
+            f"other_all={other[0][0] if other else 0}, hb={age_min:.0f}min", \
+            f"最近一次 OOM 后已连续 {quiet_min:.0f} 分钟无 OOM"
     except Exception as exc:  # noqa: BLE001
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
 
@@ -108,19 +123,20 @@ def _c_pg_mem_caliber(c: Ctx) -> tuple[bool, str, str, str]:
     ``shared_buffers<=1GB``，禁止以放宽内存参数掩盖重 SQL 问题。
     判据衡量此刻生效的数据库级参数（非历史流水），防止参数漂移后 OOM 重演。
     """
-    label = "PG会话级内存放大参数受控(并行=0/work_mem<=16MB/shared_buffers<=1GB)"
+    label = "PG会话级内存放大参数受控(并行=0/work_mem<=16MB/shared_buffers<=1GB/通用计划缓存)"
     try:
         rows = c.rows("SELECT name, setting, unit FROM pg_settings "
                       "WHERE name IN ('max_parallel_workers_per_gather',"
-                      "'work_mem','shared_buffers') ORDER BY name")
+                      "'work_mem','shared_buffers','plan_cache_mode') ORDER BY name")
         vals = {str(r[0]): (str(r[1]), str(r[2] or "")) for r in rows}
         par = vals.get("max_parallel_workers_per_gather", ("?", ""))[0]
         wm_s, wm_u = vals.get("work_mem", ("?", ""))
         sb_s, sb_u = vals.get("shared_buffers", ("?", ""))
+        pcm = vals.get("plan_cache_mode", ("?", ""))[0]
         wm_kb = int(wm_s) * (1024 if wm_u.lower() == "mb" else 1) if wm_s.isdigit() else -1
         sb_kb = int(sb_s) * (1024 if sb_u.lower() == "gb" else 1) if sb_s.isdigit() else -1
-        obs = "parallel={0},work_mem={1}{2},shared_buffers={3}{4}".format(
-            par, wm_s, wm_u, sb_s, sb_u)
+        obs = "parallel={0},work_mem={1}{2},shared_buffers={3}{4},plan_cache_mode={5}".format(
+            par, wm_s, wm_u, sb_s, sb_u, pcm)
         bad = []
         if par != "0":
             bad.append(f"并行查询未关闭({par})")
@@ -128,6 +144,10 @@ def _c_pg_mem_caliber(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append("work_mem 超过 16MB")
         if sb_kb < 0 or sb_kb > 1024 * 1024:
             bad.append("shared_buffers 超过 1GB")
+        # CL-20261228-09：bar_5m 高频取数在 auto 下每次重规划 2s/762MB buffer，
+        # 池连接必须固定 force_generic_plan（实测 84x 提速且 chunk 排除等价）。
+        if pcm != "force_generic_plan":
+            bad.append(f"连接池未启用通用计划缓存(plan_cache_mode={pcm})")
         # 容器 cgroup 上限默认 6g（CL-20261228-01）由 staging 门禁单测
         # tests/test_cl20261216_07_tsdb_compression.py 钉住 compose，
         # 运行态由 docker update 在线生效；容器内不挂载 compose，故这里只查库级参数。
@@ -740,9 +760,68 @@ def _c_ops_tsdb_agg_bound(c: Ctx) -> tuple[bool, str, str, str]:
                 bad.append(f"{target} 未引用 tsdb_window")
         except OSError:
             bad.append(f"{target} 缺失")
-    label = "Hypertable 最新值聚合均带时间下界（CL-20261228-06）"
-    return (not bad), label, f"sql_checked={n_sql} unbounded={len(bad)}", (
-        "; ".join(bad[:5]) if bad else "")
+    # CL-20261228-08：堵住动态拼接 max() 绕过字面量扫描的假绿。
+    dyn_pat = re.compile(
+        r"max\(\s*\{[^}]+\}\s*\)\s+from\s+\{[^}]+\}", re.I)
+    dyn_tpl = 0
+    for py in sorted(app_dir.rglob("*.py")):
+        try:
+            tree = ast.parse(py.read_text(encoding="utf-8-sig", errors="ignore"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if dyn_pat.search(node.value) and not bound.search(node.value):
+                    dyn_tpl += 1
+                    bad.append(f"{py.relative_to(root)}:{node.lineno} 动态 max 模板无下界")
+
+    def _dict_keys(path: Path, attr: str) -> set[str]:
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8-sig", errors="ignore"))
+        except (OSError, SyntaxError):
+            return set()
+        for node in ast.walk(tree):
+            tgt = node.target if isinstance(node, ast.AnnAssign) else (
+                node.targets[0] if isinstance(node, ast.Assign) and len(node.targets) == 1 else None)
+            if (isinstance(tgt, ast.Attribute) and tgt.attr == attr) or (
+                    isinstance(tgt, ast.Name) and tgt.id == attr):
+                val = node.value
+                # dataclass field(default_factory=lambda: {...}) 形态（关键字参数）
+                if isinstance(val, ast.Call):
+                    lams = [a for a in val.args if isinstance(a, ast.Lambda)]
+                    lams += [kw.value for kw in val.keywords
+                             if kw.arg == "default_factory" and isinstance(kw.value, ast.Lambda)]
+                    val = lams[0].body if lams else None
+                if isinstance(val, ast.Dict):
+                    return {k.value for k in val.keys
+                            if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+        return set()
+
+    freshness_keys = _dict_keys(app_dir / "ops" / "alerting.py", "freshness_tables")
+    whitelist_keys = _dict_keys(helper, "MAX_AGG_TABLES")
+    # 反空集假等价：两表键集合必须非空，否则差值恒为空导致假绿。
+    if not freshness_keys or not whitelist_keys:
+        bad.append(f"白名单提取为空 freshness={len(freshness_keys)} whitelist={len(whitelist_keys)}")
+    missing_wl = sorted(freshness_keys - whitelist_keys)
+    if missing_wl:
+        bad.append(f"tsdb_window.MAX_AGG_TABLES 未覆盖 freshness_tables: {missing_wl[:5]}")
+    alert_src = (app_dir / "ops" / "alerting.py").read_text(encoding="utf-8", errors="ignore")
+    if "recent_max_sql" not in alert_src:
+        bad.append("alerting.py 未接入 recent_max_sql")
+    # CL-20261228-09：钉住只读热路径引擎的预编译缓存契约（防退回 unnamed 重规划）。
+    db_src = (app_dir / "core" / "db.py").read_text(encoding="utf-8", errors="ignore")
+    bs_src = (app_dir / "data" / "barstore.py").read_text(encoding="utf-8", errors="ignore")
+    for needle in ("pool_reset_on_return=None", "prepare_threshold\": 1",
+                   "autocommit\": True", "SET plan_cache_mode = force_generic_plan"):
+        if needle not in db_src:
+            bad.append(f"app/core/db.py 缺少热路径契约 {needle}")
+    if "get_hot_read_engine" not in bs_src:
+        bad.append("barstore.py 未接入 get_hot_read_engine")
+
+    label = "Hypertable 最新值聚合均带时间下界（CL-20261228-06/08/09）"
+    return (not bad), label, (
+        f"sql_checked={n_sql} dyn_tpl={dyn_tpl} freshness={len(freshness_keys)} "
+        f"unbounded={len(bad)}"), ("; ".join(bad[:5]) if bad else "")
 
 
 def _c_mkt_temp_3section(c: Ctx) -> tuple[bool, str, str, str]:

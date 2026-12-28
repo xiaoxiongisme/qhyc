@@ -34,7 +34,7 @@ from typing import Optional
 import pandas as pd
 from sqlalchemy import text
 
-from app.core.db import get_engine
+from app.core.db import get_hot_read_engine
 from app.data.caliber import DEFAULT_CALIBER, get_route
 
 logger = logging.getLogger(__name__)
@@ -74,7 +74,9 @@ class SymbolNotFoundError(LookupError):
 
 
 def _engine():
-    return get_engine()
+    # CL-20261228-09：barstore 全为只读查询，走专用热路径引擎以保留 psycopg3
+    # 命名预编译 + force_generic_plan（全局引擎归还 ROLLBACK 会清空预编译缓存）。
+    return get_hot_read_engine()
 
 
 # ---------------------------------------------------------------------------

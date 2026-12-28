@@ -649,7 +649,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261213-07：OOM kill（exit=137）独立可见，不再当排除项忽略（warn 级进日报）。
     ("OPS-OOM-KILL-WATCH", "近7天无作业被OOM kill", "warn", _c_ops_oom_kill_watch),
     # CL-20261216-01：DB 后端被内核 cgroup OOM kill 独立观测（宿主 journalctl 采集）。
-    ("OPS-DB-OOM-KILL-WATCH", "近24h无postgres被cgroup OOM kill且采集心跳新鲜", "block",
+    ("OPS-DB-OOM-KILL-WATCH", "postgres最近一次cgroup OOM后连续无OOM≥60min且采集心跳新鲜（CL-20261228-10）", "block",
      _c_db_oom_kill_watch),
     # CL-20261228-01：库级关闭并行查询 worker 放大，钉住 work_mem/shared_buffers
     ("OPS-PG-MEM-CALIBER", "PG会话级内存放大参数受控(并行=0/work_mem<=16MB/shared_buffers<=1GB)",

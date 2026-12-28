@@ -9,7 +9,7 @@ import threading
 from contextlib import contextmanager
 from typing import Generator
 
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -20,6 +20,67 @@ setup_logging()
 
 _engine: Engine | None = None
 _SessionLocal: sessionmaker[Session] | None = None
+#: CL-20261228-09：只读高频取数专用引擎（与全局写入引擎隔离，P0-2 同步 rebind）。
+_hot_read_engine: Engine | None = None
+
+
+def _enable_generic_plan_cache(engine: Engine) -> Engine:
+    """CL-20261228-09：池内每个连接固定 ``plan_cache_mode=force_generic_plan``。
+
+    2026-12-28 L1 实证：``bar_5m ... ORDER BY bucket DESC LIMIT 1200`` 在
+    ``plan_cache_mode=auto`` 下每次重新规划 1.95-2.75s（ChunkAppend 排除 267
+    chunk 时规划期即扫描 ~762MB shared buffer），而 Execution 仅 25.29ms；
+    1.5h 内 1295 条慢查询、并发 4-6 路，是 PG cgroup OOM 的主要内存放大器。
+    通用计划下首次规划 2025ms，随后 psycopg3 named statement 命中缓存降至
+    24ms（约 84x），且 chunk 排除与结果逐位不变。
+
+    只在引擎 ``connect`` 事件设置会话级 GUC，不修改数据库/角色级配置，
+    也不影响其他引擎；失败即 fail-loud，不静默退化回 auto。
+    """
+    @event.listens_for(engine, "connect")
+    def _set_generic_plan(dbapi_conn, _record):
+        with dbapi_conn.cursor() as cur:
+            cur.execute("SET plan_cache_mode = force_generic_plan")
+        dbapi_conn.commit()
+    return engine
+
+
+def _make_hot_read_engine(url: str) -> Engine:
+    """CL-20261228-09：只读高频取数专用引擎（barstore.load 热路径）。
+
+    根因链（L1 实验组逐层定位）：
+      1) ``plan_cache_mode=auto`` 下参数化查询每次 custom plan 重规划 1.95-2.75s，
+         而 Execution 仅 25ms；``force_generic_plan`` 是必要不充分条件；
+      2) 全局引擎默认 ``pool_reset_on_return='rollback'``，连接归还时 psycopg3
+         收到 ROLLBACK 会清空整个 prepared statement 缓存（``_should_discard``），
+         使高频 SQL 永远停在 ``bind <unnamed>``；
+      3) 专用只读引擎设 ``pool_reset_on_return=None`` + ``autocommit=True``
+         + ``prepare_threshold=1`` + ``force_generic_plan``：既保留命名预编译
+         缓存，又不产生 idle-in-transaction，且**不改变全局写入引擎的 reset
+         语义**（避免 ``pool_reset_on_return='commit'`` 静默提交脏事务的风险）。
+
+    实验组（AO888 5m×1200）：首次 2531ms、第 2 次 2096ms、第 3-6 次
+    24.6-27.6ms（约 85x），结果逐位一致。
+    """
+    return _enable_generic_plan_cache(create_engine(
+        url,
+        pool_size=4,
+        max_overflow=2,
+        pool_pre_ping=False,
+        pool_reset_on_return=None,
+        pool_recycle=1800,
+        connect_args={"prepare_threshold": 1, "autocommit": True},
+        future=True,
+    ))
+
+
+def get_hot_read_engine() -> Engine:
+    global _hot_read_engine
+    if _hot_read_engine is None:
+        with _rebind_lock:
+            if _hot_read_engine is None:
+                _hot_read_engine = _make_hot_read_engine(get_settings().db_url)
+    return _hot_read_engine
 
 #: 保护 ``_engine`` / ``_SessionLocal`` 这一对**必须同步替换**的全局量。
 #: 见 :func:`rebind_engine` 的 P0-2 说明：只换其一即为静默失效。
@@ -33,7 +94,7 @@ def get_engine() -> Engine:
             if _engine is None:  # 双检：避免并发重复建引擎
                 settings = get_settings()
                 url = settings.db_url
-                _engine = create_engine(
+                _engine = _enable_generic_plan_cache(create_engine(
                     url,
                     pool_size=settings.yaml.database.pool_size,
                     max_overflow=settings.yaml.database.max_overflow,
@@ -46,7 +107,7 @@ def get_engine() -> Engine:
                     # idle_session_timeout 会强杀长作业空档中的连接）。
                     pool_recycle=1800,
                     future=True,
-                )
+                ))
     return _engine
 
 
@@ -112,14 +173,14 @@ def rebind_engine(
     ----
     新建的 :class:`~sqlalchemy.engine.Engine` 实例。
     """
-    global _engine, _SessionLocal
+    global _engine, _SessionLocal, _hot_read_engine
 
     with _rebind_lock:
         settings = get_settings()
         target_url = url or settings.db_url
         eff_pool = pool_size if pool_size is not None else settings.yaml.database.pool_size
         eff_over = max_overflow if max_overflow is not None else settings.yaml.database.max_overflow
-        new_engine = create_engine(
+        new_engine = _enable_generic_plan_cache(create_engine(
             target_url,
             pool_size=eff_pool,
             max_overflow=eff_over,
@@ -127,19 +188,22 @@ def rebind_engine(
             pool_pre_ping=True,
             pool_recycle=1800,  # CL-20261209-01：与 get_engine 同一回收策略
             future=True,
-        )
+        ))
 
         old_engine = _engine
-        # ---- 原子替换：两个全局量必须一起换（P0-2）----
+        old_hot = _hot_read_engine
+        # ---- 原子替换：引擎、SessionLocal 与只读热路径引擎必须一起换（P0-2）----
         _engine = new_engine
         _SessionLocal = _make_session_factory(new_engine)
+        _hot_read_engine = _make_hot_read_engine(target_url)
 
-        if old_engine is not None and dispose_old:
-            try:
-                old_engine.dispose()
-            except Exception as exc:  # noqa: BLE001
-                # 归还旧池失败不应阻断重绑定，但要留痕（否则句柄悬挂无从排查）
-                print(f"[db] rebind_engine: dispose 旧引擎失败（已忽略）: {exc}")
+        for tag, old in (("主引擎", old_engine), ("只读热路径引擎", old_hot)):
+            if old is not None and dispose_old:
+                try:
+                    old.dispose()
+                except Exception as exc:  # noqa: BLE001
+                    # 归还旧池失败不应阻断重绑定，但要留痕（否则句柄悬挂无从排查）
+                    print(f"[db] rebind_engine: dispose 旧{tag}失败（已忽略）: {exc}")
 
     # 锁外清缓存：cost 依赖 db，放锁内会引入反向依赖死锁风险
     if clear_fee_cache:
@@ -199,5 +263,5 @@ def fastapi_db_dep() -> Generator[Session, None, None]:
         session.close()
 
 
-__all__ = ["get_engine", "get_session_factory", "session_scope", "fastapi_db_dep",
-           "rebind_engine"]
+__all__ = ["get_engine", "get_hot_read_engine", "get_session_factory", "session_scope",
+           "fastapi_db_dep", "rebind_engine"]

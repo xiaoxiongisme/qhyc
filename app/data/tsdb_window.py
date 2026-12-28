@@ -19,6 +19,8 @@ RECENT_MAX_DAYS = 7
 BASELINE_MAX_DAYS = 365
 
 #: 允许的表 → 时间列白名单（同时作为 SQL 拼接的注入防护）。
+#: CL-20261228-08：覆盖 AlertConfig.freshness_tables 全表，消除 alerting.py
+#: 动态拼接 `SELECT max({0}) FROM {1}` 绕过守卫的假绿。
 MAX_AGG_TABLES: dict[str, str] = {
     "hourly_bar": "trade_datetime",
     "minute_bar": "ts",
@@ -27,6 +29,19 @@ MAX_AGG_TABLES: dict[str, str] = {
     "l1_mkt.bar_60m": "bucket",
     "l1_mkt.bar_5m": "bucket",
     "l2_adj.bar_60m_ba": "bucket",
+    # freshness_tables 其余白名单表
+    "daily_bar": "trade_date",
+    "contract_daily": "trade_date",
+    "member_position_rank": "trade_date",
+    "warehouse_receipt": "report_date",
+    "spot_basis": "report_date",
+    "inventory": "report_date",
+    "bar_60m": "bucket",
+    "l2_adj.bar_5m_ba": "bucket",
+    "l2_adj.bar_15m_ba": "bucket",
+    "l2_adj.bar_30m_ba": "bucket",
+    "factor_value": "trade_date",
+    "main_contract_map": "trade_date",
 }
 
 
