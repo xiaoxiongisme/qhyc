@@ -83,7 +83,11 @@ services:
     # 内核 OOM killer 杀 postgres 后端 13 次（memory.events oom=110/oom_kill=16，
     # memory.peak 顶格 4GiB；被杀后端 anon-rss 1.6GB + shmem 0.6GB + shared_buffers 1GB）。
     # work_mem 已降至 16MB，再抬上限 1G 留出余量；宿主 7.5G 仍余 ~2.3G 给 OS/API/隧道。
-    mem_limit: ${DB_MEM_LIMIT:-5g}
+    # 5g → 6g（CL-20261228-01/04 实证）：12-28 09:11/09:21/10:35/10:42 四次
+    # postgres cgroup OOM kill（单后端 anon-rss 2.18~3.02G）；已根治 8888 接缝
+    # 400天冗余窗口 + 库级 max_parallel_workers_per_gather=0，另留 1G 并发余量
+    # 给盘中 minute_and_bars/5m 扫描/守卫并发；宿主 7.5G 当时 available 5.8G。
+    mem_limit: ${DB_MEM_LIMIT:-6g}
 
   api:
     # 云端默认用已推送好的镜像；本地调试想现编可加 `--build`

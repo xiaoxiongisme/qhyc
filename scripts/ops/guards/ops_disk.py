@@ -128,6 +128,12 @@ def _c_pg_mem_caliber(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append("work_mem 超过 16MB")
         if sb_kb < 0 or sb_kb > 1024 * 1024:
             bad.append("shared_buffers 超过 1GB")
+        # 配置层钉住容器 cgroup 上限默认 6g（CL-20261228-01：5g 曾 4 次 OOM）。
+        # 运行态上限由 docker update 在线生效，不重启 DB；此处防 compose 回退。
+        compose = (_REPO_ROOT / "docker-compose.cloud.yml").read_text(encoding="utf-8")
+        if "${DB_MEM_LIMIT:-6g}" not in compose:
+            bad.append("docker-compose.cloud.yml DB_MEM_LIMIT 默认非 6g")
+        obs += ",compose_limit=6g"
         return (not bad), label, obs, ("；".join(bad) if bad else "")
     except Exception as exc:  # noqa: BLE001
         return False, label, "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
