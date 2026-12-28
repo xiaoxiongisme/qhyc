@@ -90,6 +90,8 @@ import pandas as pd
 sys.path.insert(0, "/app")
 sys.path.insert(0, "./scripts")
 
+from app.ingest.trading_window import is_collection_window  # noqa: E402
+
 logger = logging.getLogger("extend_index_8888")
 
 SRC = "incr_synth_8888"
@@ -701,6 +703,16 @@ def extend_one(cur, variety: str, dry_run: bool) -> dict:
 
     # ---- 3) 只取新增行（坏日已在 stage 层剔除，不会出现在 out 里）----
     new = out[out.index > last_ts].copy()
+    # CL-20261228-12：写入侧按 **bar 自身时间戳** 过交易时段门，与
+    # minute_collector / contract_minute_collector 同一判据，堵住 12-28 00:00
+    # 幽灵 bar 从 contract 层传播进 index 层（COPY 前最后一道防线）。
+    _keep = [is_collection_window(ts.to_pydatetime()) for ts in new.index]
+    n_offhour = len(_keep) - sum(_keep)
+    if n_offhour:
+        new = new[_keep]
+        logger.warning(
+            f"[8888] {variety} 丢弃 {n_offhour} 根非交易时段 bar"
+            f"（幽灵 bar 写入侧防线，CL-20261228-12）")
     if new.empty:
         return {"variety": variety, "status": "up_to_date", "rows": 0,
                 "skipped_days": bad_days}

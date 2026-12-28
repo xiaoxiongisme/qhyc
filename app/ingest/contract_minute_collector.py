@@ -51,6 +51,7 @@ from sqlalchemy.orm import Session
 from app.core.logging import logger
 from app.ingest.l0_write_guard import filter_cross_src_occupied
 from app.ingest.minute_collector import _parse_ak_minute_dt, _valid_minute_row
+from app.ingest.trading_window import is_collection_window
 
 SRC = "akshare_1min_contract"
 
@@ -124,10 +125,19 @@ def _fetch_one(spec: dict[str, Any]) -> tuple[str, list[dict], str | None]:
     if df is None or df.empty:
         return sym, [], "empty"
     rows: list[dict] = []
+    n_offhour = 0
     for _, r in df.iterrows():
         dt = _parse_ak_minute_dt(r.get("datetime"))
         o, h, l, c = r.get("open"), r.get("high"), r.get("low"), r.get("close")
         if not _valid_minute_row(dt, o, h, l, c):
+            continue
+        # CL-20261228-12：写入侧按 **bar 自身时间戳** 过交易时段门，与
+        # minute_collector._fetch_akshare 同一判据。12-28（周一）00:00 的 67 根
+        # 幽灵 bar 即从本链路（akshare_1min_contract）进入 contract 层并传播到
+        # index 层；入口的 is_collection_window() 只判「当前时刻」，拦不住历史
+        # 窗口里的非交易时段 bar。
+        if not is_collection_window(dt):
+            n_offhour += 1
             continue
         vol = r.get("volume")
         oi = r.get("hold")
@@ -149,6 +159,10 @@ def _fetch_one(spec: dict[str, Any]) -> tuple[str, list[dict], str | None]:
             "exchange": spec.get("exchange"),
             "variety_code": spec.get("variety_code"),
         })
+    if n_offhour:
+        logger.warning(
+            f"[contract_minute] {sym} 丢弃 {n_offhour} 根非交易时段 bar"
+            f"（幽灵 bar 写入侧防线，CL-20261228-12）")
     return sym, rows, None
 
 

@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 
 from app.core.config import MainContractSpec
+from app.ingest import contract_minute_collector as cc_mod
 from app.ingest import minute_collector as mc_mod
 from app.ingest.contract_minute_collector import _fetch_one as cc_fetch_one
 from app.ingest.minute_collector import MinuteCollector, _valid_minute_row
@@ -79,6 +80,8 @@ def test_contract_fetch_drops_inprogress_minute(monkeypatch):
     mod = types.ModuleType("akshare")
     mod.futures_zh_minute_sina = lambda **kw: df
     monkeypatch.setitem(sys.modules, "akshare", mod)
+    # CL-20261228-12：本测试在任意墙钟运行，隔离写入侧时段门以专测在途行过滤。
+    monkeypatch.setattr(cc_mod, "is_collection_window", lambda _dt: True)
 
     sym, rows, err = cc_fetch_one({
         "symbol": "RB2705", "exchange": "SHFE", "variety_code": "RB",

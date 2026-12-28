@@ -652,6 +652,28 @@ def _c_gap_backfill_ts_window(c: Ctx) -> tuple[bool, str, str, str]:
         obs.append(f"offhours_all_layers={n}")
         if n:
             bad.append(f"近7天 l0 全层仍有 {n} 根非交易时段 bar（幽灵 bar 未清）")
+
+        # ④ CL-20261228-12：写入侧防线必须按 bar 自身时间戳过门，防 12-21/12-28
+        # 同形态复发（入口 is_collection_window() 只判当前时刻，拦不住历史窗口）。
+        # 用 AST 识别实际函数调用，而非脆弱字符串匹配。
+        writer_gate = []
+        for rel in ("app/ingest/contract_minute_collector.py",
+                    "scripts/ops/extend_index_8888.py"):
+            p = root / rel
+            try:
+                wt = ast.parse(p.read_text(encoding="utf-8"))
+                wired = any(
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Name)
+                    and node.func.id == "is_collection_window"
+                    for node in ast.walk(wt)
+                )
+            except Exception:                                   # noqa: BLE001
+                wired = False
+            writer_gate.append(f"{p.name}:{'yes' if wired else 'NO'}")
+            if not wired:
+                bad.append(f"{rel} 缺按 bar 时间戳的 is_collection_window 写入侧防线")
+        obs.append("writer_gate=" + ",".join(writer_gate))
     except Exception as exc:                                    # noqa: BLE001
         bad.append(f"扫描异常 {type(exc).__name__}: {exc}")
     return (not bad), label, " ".join(obs), (
