@@ -193,12 +193,16 @@ def test_replay_supersedes_same_title_alert_snapshots(replay_env):
                  first_seen="2026-12-28T21:05:00+08:00")
     mod = _load_replay_module()
     stat = mod.replay()
-    assert stat["superseded"] == 2 and stat["sent"] == 2 and stat["failed"] == 0
+    # CL-20261229-04：同标题旧快照归档 + 剩余过期告警折叠为一条历史补发汇总
+    assert stat["superseded"] == 2 and stat["folded"] == 1
+    assert stat["sent"] == 2 and stat["failed"] == 0
     titles = sorted(t for t, _ in state["sends"])
-    assert titles == ["[qhyc] CRIT 告警汇总 3 项", "融合策略 10:00 信号1"]
-    assert not newest.exists()           # 最新快照已送达并删除
+    assert titles == ["[qhyc] 历史告警补发 1 条（通道已恢复）", "融合策略 10:00 信号1"]
+    assert not newest.exists()           # 已折叠归档而非逐条补发
     archived = list((spool / "dead" / "superseded").glob("*.json"))
     assert len(archived) == 2            # 旧快照留证而非删除
+    folded = list((spool / "dead" / "folded").glob("*.json"))
+    assert len(folded) == 1              # 过期告警折叠留证
 
 
 def test_replay_fail_fast_stops_after_first_failure(replay_env, monkeypatch):

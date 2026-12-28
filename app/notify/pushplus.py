@@ -209,8 +209,14 @@ def _spool_id(title: str, content: str) -> str:
 
 
 def spool_write(title: str, content: str, source: str = "",
-                reason: str = "") -> Path | None:
+                reason: str = "", category: str = "",
+                priority: str = "") -> Path | None:
     """投递失败落盘（CL-20261129-11）。返回 spool 路径；已存在同指纹也返回同一路径。
+
+    CL-20261229-04：spool 记录同时持久化 ``category`` 与**已解析的优先级**
+    （critical / normal）。旧版不落盘导致重放时丢失 category（v5x live 的
+    交易信号 source 为空、只靠 category=CAT_SIGNAL 判紧急）→ 交易信号被
+    降级进收盘汇总；本次落盘后重放按原始优先级裁决，不再重算丢语义。
 
     CL-20261216-04：同指纹已存在时旧实现返回 None，被 ``send_notify`` 当成
     「落盘失败」记为 channel=none——消息其实仍在 spool 里等重放（12-15 重放
@@ -228,6 +234,10 @@ def spool_write(title: str, content: str, source: str = "",
                 cur = json.loads(path.read_text(encoding="utf-8"))
                 cur["last_seen"] = now
                 cur["attempts"] = int(cur.get("attempts", 0)) + 1
+                if category:
+                    cur["category"] = category
+                if priority:
+                    cur["priority"] = priority
                 path.write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
             except Exception:  # noqa: BLE001 —— 文件损坏则直接覆盖
                 pass
@@ -238,6 +248,8 @@ def spool_write(title: str, content: str, source: str = "",
                     "title": title,
                     "content": content,
                     "source": source,
+                    "category": category,
+                    "priority": priority,
                     "reason": reason[:300],
                     "first_seen": now,
                     "last_seen": now,
@@ -683,6 +695,17 @@ def _channel_record_result(ok: bool, code: str = "", detail: str = "") -> None:
             f"[pushplus] 通道状态写入失败({type(exc).__name__})，继续: {str(exc)[:100]}")
 
 
+def _base_source(source: str) -> str:
+    """去掉重放前缀 ``spool_replay:`` 得到原始来源（CL-20261229-04）。
+
+    旧版重放把 source 改成 ``spool_replay:s2_manual_plan``，该字符串不在
+    ``_TRADE_SIGNAL_SOURCES`` 白名单里 → 交易信号被误判为 normal 入收盘汇总
+    （12-28 21:12 实证：重放的 S2 人工盘前计划进了 deferred）。
+    """
+    s = source or ""
+    return s[len("spool_replay:"):] if s.startswith("spool_replay:") else s
+
+
 def _resolve_priority(category: str = "", source: str = "", title: str = "",
                       priority: str = "") -> str:
     """优先级判定：显式 priority > CRIT 标题 > 交易信号来源/category > 其余。"""
@@ -691,9 +714,10 @@ def _resolve_priority(category: str = "", source: str = "", title: str = "",
     t = title or ""
     if "CRIT" in t:
         return PRIORITY_CRITICAL
-    if source in _TRADE_SIGNAL_SOURCES:
+    base = _base_source(source)
+    if base in _TRADE_SIGNAL_SOURCES:
         return PRIORITY_CRITICAL
-    if category == CAT_SIGNAL and source not in _NON_URGENT_SIGNAL_SOURCES:
+    if category == CAT_SIGNAL and base not in _NON_URGENT_SIGNAL_SOURCES:
         return PRIORITY_CRITICAL
     return PRIORITY_NORMAL
 
@@ -834,20 +858,38 @@ def _flush_release(key: str) -> None:
         pass
 
 
+#: 状态快照类来源：同一来源只需保留最新一条（CL-20261229-04）。
+#: 12-28 实证：mkt_temp 每 5 分钟入队一条，收盘时积压 42+ 条，若全列进汇总
+#: 会把一条收盘汇总撑成几十行同源温度读数。
+_SNAPSHOT_SOURCES = frozenset({"mkt_temp"})
+
+
 def _render_deferred_digest(rows: list[dict]) -> tuple[str, str, list[int]]:
     """把积压的非紧急消息合并成一条（标题, 正文, ids）。"""
     ids = [int(r["id"]) for r in rows]
     n = len(rows)
+    display: list[tuple[dict, str]] = []
+    snapshots: dict[str, list[dict]] = {}
+    for r in rows:
+        src = r.get("source") or "-"
+        if src in _SNAPSHOT_SOURCES:
+            snapshots.setdefault(src, []).append(r)
+        else:
+            display.append((r, ""))
+    for _src, rs in snapshots.items():
+        latest = max(rs, key=lambda x: int(x["id"]))
+        display.append((latest, f"（同源共 {len(rs)} 条快照，仅列最新）"))
+    display.sort(key=lambda pair: int(pair[0]["id"]))
     title = f"[qhyc] 收盘汇总 {n} 条"
     lines = [f"## 📥 收盘汇总（{n} 条）", ""]
-    shown = rows[:40]
-    for r in shown:
+    shown = display[:40]
+    for r, suffix in shown:
         t = (r.get("title") or "").strip().replace("\n", " ")[:80]
         c = " ".join((r.get("content") or "").split())[:120]
         src = r.get("source") or "-"
-        lines.append(f"- `{src}` {t}" + (f"：{c}" if c else ""))
-    if n > len(shown):
-        lines.append(f"- …另有 {n - len(shown)} 条未列出（见 ops.push_deferred）")
+        lines.append(f"- `{src}` {t}{suffix}" + (f"：{c}" if c else ""))
+    if len(display) > len(shown):
+        lines.append(f"- …另有 {len(display) - len(shown)} 项未列出（见 ops.push_deferred）")
     lines += [
         "",
         "> 交易信号与 CRIT 紧急告警已实时推送；本条只汇总其余消息，收盘后一条。",
@@ -929,14 +971,17 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
         logger.info(f"[notify] state 交易时段抑制（盘前/盘后汇总）: {title}")
         return True, "suppressed:state-in-session"
 
+    eff_prio = priority
     if _policy_applies(source, category, title, priority):
         prio = _resolve_priority(category, source, title, priority)
+        eff_prio = prio
         if prio == PRIORITY_CRITICAL:
             # 紧急类只在客户端总上限处拦下（给平台 200 次留余量），落 spool 待重放
             limit = daily_request_limit()
             if limit > 0 and _budget_used() >= limit:
                 saved = spool_write(title, content, source=source,
-                                    reason="daily_request_budget_hard_cap")
+                                    reason="daily_request_budget_hard_cap",
+                                    category=category, priority=eff_prio)
                 _ledger(source, "spool" if saved else "none", False, title)
                 logger.warning(
                     f"[notify] 今日 pushplus 请求已达客户端上限 {limit}，"
@@ -962,7 +1007,9 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
             _ledger(source, "webhook", True, title)
             return True, "webhook"
     # CL-20261129-11：两条通道都失败 → 落盘待重放，而非直接丢弃
-    saved = spool_write(title, content, source=source, reason="all_channels_failed")
+    saved = spool_write(title, content, source=source,
+                        reason="all_channels_failed",
+                        category=category, priority=eff_prio)
     _ledger(source, "spool" if saved else "none", False, title)
     if saved:
         logger.warning(f"[notify] 全部通道失败，已落 spool 待重放: {title}")

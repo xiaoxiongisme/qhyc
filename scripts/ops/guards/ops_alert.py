@@ -742,11 +742,27 @@ def _c_push_guard_r3(c: Ctx) -> tuple[bool, str, str, str]:
         # CL-20261229-02：通道状态机接线（暂停/滑窗门控/返回码分类）
         missing = [n for n in ("ops.push_channel_state", "_channel_try_reserve",
                                "minute_request_limit", "code=900",
-                               "_channel_record_result") if n not in pp]
+                               "_channel_record_result",
+                               # CL-20261229-04：重放保留交易信号优先级 + 收盘汇总去重
+                               "_base_source", "_SNAPSHOT_SOURCES") if n not in pp]
         if missing:
             bad.append(f"pushplus.py 缺通道治理接线 {','.join(missing)}")
         else:
             obs.append("通道状态机真接线")
+        # CL-20261229-04：告警紧急级分层（仅交易链路作业失败即时 CRIT）
+        if "URGENT_JOB_IDS" not in al or "is_urgent_job" not in al:
+            bad.append("alerting.py 缺交易链路作业紧急级分层（URGENT_JOB_IDS/is_urgent_job）")
+        else:
+            obs.append("告警紧急级分层真接线")
+        rp = (root / "scripts" / "ops" / "push_spool_replay.py").read_text(
+            encoding="utf-8", errors="ignore")
+        rp_missing = [n for n in ("SPOOL_ALERT_STALE_MINUTES",
+                                  "_fold_stale_alert_messages", '"folded"')
+                      if n not in rp]
+        if rp_missing:
+            bad.append(f"spool 重放缺过期告警折叠接线 {','.join(rp_missing)}")
+        else:
+            obs.append("过期告警折叠真接线")
     except Exception as exc:  # noqa: BLE001
         bad.append(f"静态接线检查失败 {type(exc).__name__}: {str(exc)[:120]}")
     try:

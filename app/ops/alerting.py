@@ -33,6 +33,25 @@ from app.data.tsdb_window import BASELINE_MAX_DAYS, recent_max_sql
 
 CST = timezone(timedelta(hours=8))
 
+#: CL-20261229-04：交易链路作业——失败会直接影响交易信号生成/持仓离场监控/
+#: 盘前计划，属于用户定义的「紧急告警」，即时按 CRIT 推送；其余运维、数据、
+#: 备份、自监控作业失败降级 WARN（交易时段入收盘汇总，一条呈现）。
+#: 12-29 00:02/00:12 实证：push_spool_replay 失败被计成 CRIT jobfail，与
+#: 通道受限互为因果，用户在额度重置后连收 10 条「CRIT 告警汇总/调度作业失败」。
+URGENT_JOB_IDS = frozenset({
+    "minute_and_bars",
+    "five_min_scan", "five_min_s2_scan", "five_min_exit_scan",
+    "five_min_s2_brief", "five_min_s2_eod",
+    "s2_manual_tick", "s2_manual_plan", "s2_manual_review",
+    "v5x_scan", "v5x_close_scan", "v5x_hourly_brief",
+    "v5x_live", "v5x_push",
+})
+
+
+def is_urgent_job(job_id: str) -> bool:
+    """该调度作业是否属于交易链路（失败即紧急告警）。"""
+    return str(job_id or "") in URGENT_JOB_IDS
+
 #: CL-20261129-08：池化门控模型方向准确率漂移监控参数。
 #: 只做告警、不自动切换交易行为（作为交易开关未过成本闸门，见 CL-20261129-05）。
 GATE_DRIFT_MODEL = "xgb_pool"
@@ -815,6 +834,17 @@ def _deploy_ts_list(cfg: AlertConfig) -> "list[datetime]":
     return sorted(out)
 
 
+def _jobfail_level(rows, crit_count: int) -> str:
+    """作业失败汇总的严重级别（CL-20261229-04）。
+
+    只有**交易链路作业**（``is_urgent_job``）累计失败达到 ``crit_count`` 才升
+    CRIT；运维/数据/自监控作业（如 push_spool_replay、cron_manual_tunnel_url_sync）
+    再多失败也只记 WARN，由收盘汇总呈现，避免通道故障的自指告警风暴。
+    """
+    urgent_total = sum(int(r[2]) for r in rows if is_urgent_job(str(r[0])))
+    return "CRIT" if urgent_total >= int(crit_count) else "WARN"
+
+
 def _check_job_failures(session, cfg: AlertConfig) -> list[dict]:
     """近窗口内 cron 作业真实失败的**中央汇总**（CL-20261112-04 B-1）。
 
@@ -908,16 +938,23 @@ def _check_job_failures(session, cfg: AlertConfig) -> list[dict]:
     out: list[dict] = []
     if rows:
         total = sum(int(r[2]) for r in rows)
+        # CL-20261229-04：只有交易链路作业达到 CRIT 阈值才升 CRIT；运维/数据/
+        # 自监控作业（如实测 push_spool_replay×17、cron_manual_tunnel_url_sync
+        # ×26）连续失败只记 WARN → 非紧急，交易时段进收盘汇总，不再即时轰炸。
+        level = _jobfail_level(rows, int(cfg.job_failure_crit_count))
+        crit = level == "CRIT"
         top = "、".join("{0}({1}×{2})".format(r[0], r[1], r[2]) for r in rows[:6])
         if len(rows) > 6:
             top += " 等 {0} 个作业".format(len(rows))
         out.append({
             "key": "jobfail",
-            "level": "CRIT" if total >= int(cfg.job_failure_crit_count) else "WARN",
+            "level": level,
             "task_ids": sorted({str(r[0]) for r in rows}),  # CL-20261227-02 状态指纹
             "msg": ("近 {0}h 有 {1} 条 cron 作业失败/异常终止：{2}；"
-                    "已排除 reaped 自愈、守卫设计内 exit=1 与部署窗口内预期失败").format(
-                        win, total, top),
+                    "已排除 reaped 自愈、守卫设计内 exit=1 与部署窗口内预期失败"
+                    "{3}").format(
+                        win, total, top,
+                        "" if crit else "；非交易链路作业按非紧急处理"),
         })
     if deploy_caused > 0:
         latest = deploy_ts_list[-1]
@@ -1759,18 +1796,24 @@ def install_scheduler_listener(scheduler, cfg: AlertConfig | None = None) -> boo
         return False
 
     def _on_error(ev):
+        job = str(getattr(ev, "job_id", "?"))
+        # CL-20261229-04：交易链路作业失败=紧急（CRIT）；运维/数据/自监控作业
+        # 失败降级 WARN（不匹配 CRIT 标题 → 交易时段入收盘汇总，一条呈现）。
+        lvl = "CRIT" if is_urgent_job(job) else "WARN"
         tb = getattr(ev, "traceback", "") or ""
         send_alert(
-            "[qhyc] CRIT 调度作业失败: {0}".format(getattr(ev, "job_id", "?")),
+            "[qhyc] {0} 调度作业失败: {1}".format(lvl, job),
             "异常：{0}\n{1}".format(getattr(ev, "exception", ""), tb[-800:]),
-            cfg, key="job_error_" + str(getattr(ev, "job_id", "?")),
+            cfg, key="job_error_" + job,
         )
 
     def _on_missed(ev):
+        job = str(getattr(ev, "job_id", "?"))
+        lvl = "CRIT" if is_urgent_job(job) else "WARN"
         send_alert(
-            "[qhyc] WARN 调度作业错过执行: {0}".format(getattr(ev, "job_id", "?")),
+            "[qhyc] {0} 调度作业错过执行: {1}".format(lvl, job),
             "计划时间：{0}".format(getattr(ev, "scheduled_run_time", "")),
-            cfg, key="job_missed_" + str(getattr(ev, "job_id", "?")),
+            cfg, key="job_missed_" + job,
         )
 
     try:
