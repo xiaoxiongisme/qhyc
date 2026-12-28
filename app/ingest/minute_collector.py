@@ -69,8 +69,44 @@ _MINUTE_BAR = table(
     column("high_limit"), column("low_limit"), column("pre_close"),
     column("settle_price"), column("contract"), column("src"),
     column("caliber_amt"),  # CL-20261226-09: align with update_cols / DB
+    column("caliber_vol"),  # CL-20261228-11: 首根累计量剔除标记
     schema="l0_raw",  # CL-20261226-09: 直写主表，避免 public.minute_bar 兼容视图缺新列
 )
+
+
+def _mask_first_cumulative(rows: list[dict]) -> int:
+    """CL-20261228-11：剔除新浪 1min 休市后首根 volume 中的跨休市累计量。
+
+    根因：futures_zh_minute_sina（主连 cf0 与其跟踪的具体合约）在休市后首根
+    09:01 返回跨休市累计成交量（实测 CF888 2026-12-21 首根 175,475，盘立方
+    锚点反推真实首分钟仅 8,283），同源具体合约同样受污染，无法从同源恢复真实值。
+    判据经盘立方 8 品种 × 10 日共 70 格锚点校准：
+        first > 10 * median(当日其余分钟量) 且 first > 0.25 * 当日总量
+    11/11 命中、0 误报。保守置 volume=0 并标 caliber_vol='first_cumulative_excluded'，
+    保留 OHLC/OI 不臆造，避免下游 bar_60m 首小时虚增 2–3 倍。
+    """
+    by_day: dict = {}
+    for r in rows:
+        ts = r.get("ts")
+        if ts is None:
+            continue
+        d = ts.astimezone(_SH_TZ).date() if hasattr(ts, "astimezone") else ts
+        by_day.setdefault(d, []).append(r)
+    n_mask = 0
+    for grp in by_day.values():
+        if len(grp) < 30:
+            continue
+        grp.sort(key=lambda r: r["ts"])
+        first = grp[0]
+        vols = sorted(float(r.get("volume") or 0) for r in grp[1:])
+        med = vols[len(vols) // 2]
+        tot = sum(float(r.get("volume") or 0) for r in grp)
+        fv = float(first.get("volume") or 0)
+        if fv > 10 * max(med, 1) and fv > 0.25 * max(tot, 1):
+            first["volume"] = 0
+            first["caliber_vol"] = "first_cumulative_excluded"
+            n_mask += 1
+    return n_mask
 
 
 def _parse_ak_minute_dt(s) -> datetime | None:
@@ -384,8 +420,14 @@ class MinuteCollector:
                     "settle_price": None,
                     "contract": None,  # 主连无单一合约
                     "src": "akshare_1min",
+                    "caliber_vol": "single_side",
                 }
             )
+        n_first_cum = _mask_first_cumulative(rows)
+        if n_first_cum:
+            logger.warning(
+                f"[minute] {spec.symbol} 剔除 {n_first_cum} 根跨休市累计量首根 volume"
+                f"（CL-20261228-11）")
         if n_offhour:
             logger.warning(
                 f"[minute] {spec.symbol} 丢弃 {n_offhour} 根非交易时段 bar"
@@ -421,7 +463,7 @@ class MinuteCollector:
         update_cols = (
             "open", "high", "low", "close", "volume", "amount", "open_interest",
             "high_limit", "low_limit", "pre_close", "settle_price", "contract",
-            "caliber_amt",
+            "caliber_amt", "caliber_vol",
         )
         n = 0
         for i in range(0, len(kept), 4000):

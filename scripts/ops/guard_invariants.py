@@ -129,6 +129,7 @@ from scripts.ops.guards.data import (  # noqa: F401
     _c_data_collect_range_metadata,
     _c_data_l0_upsert_schema_pinned,
     _c_data_chunk_baseline_pinned,
+    _c_data_l0_first_bar_cumulative,
 )
 from scripts.ops.guards.ops_schedule import (  # noqa: F401
     _c_ops_schedule_source_aligned,
@@ -1173,6 +1174,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-SHADOW-L2-BOUNDARY", "L2 后复权影子对拍隔离性与 5 交易日样本进度（CL-20261226-18）", "block", _c_ops_shadow_l2_boundary),
     # CL-20261226-13 · 守卫同族全表扫一次清零
     ("DATA-CHUNK-BASELINE-PINNED", "守卫 chunk 生命周期分层与压缩块基线钉住（CL-20261226-13）", "block", _c_data_chunk_baseline_pinned),
+    ("DATA-L0-FIRST-BAR-CUMULATIVE", "新浪1min首根跨休市累计量防线与剔除（CL-20261228-11）", "block", _c_data_l0_first_bar_cumulative),
     # CL-20261226-31 · 细项 4B 浏览器运行时真实可用（非路径字符串检查）
     ("DATA-WR-BROWSER-READY", "仓单浏览器运行时健康（自检冒烟新鲜 + 仓单近期成功）", "block", _c_browser_runtime_health),
     # CL-20261227-05 · S2 人工闭环影子对拍隔离性与对照/实验非空证据

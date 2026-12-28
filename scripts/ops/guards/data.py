@@ -1942,3 +1942,49 @@ def _c_data_chunk_baseline_pinned(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, (
         f"漏审=0 / 分层调用={n_call}(文本{n_call_text}) / 旧全表扫={n_old - 1}(文本{n_old_text - 1})"
     ), "; ".join(bad)
+
+
+def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261228-11：新浪 1min 休市后首根跨休市累计量已剔除且源头防线接线。
+
+    判据（盘立方 8 品种 70 格锚点 11/11 命中、0 误报）：
+        first > 10 * median(当日其余分钟量) 且 first > 0.25 * 当日总量
+    命中行须 volume=0 且 caliber_vol='first_cumulative_excluded'。
+    窗口化近 7 天，此刻可判定，不依赖历史流水凑数。
+    """
+    label = "新浪1min首根跨休市累计量防线与剔除（CL-20261228-11）"
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[2] / "app/ingest/minute_collector.py").read_text(
+        encoding="utf-8")
+    bad: list[str] = []
+    for needle in ("_mask_first_cumulative(", "first_cumulative_excluded",
+                   'column("caliber_vol")', '"caliber_vol"'):
+        if needle not in src:
+            bad.append(f"采集侧缺 {needle}")
+    static_ok = not bad
+    n_bad = c.scalar("""
+        WITH b AS (
+          SELECT symbol, (ts AT TIME ZONE 'Asia/Shanghai')::date AS d, volume,
+                 caliber_vol,
+                 row_number() OVER (
+                   PARTITION BY symbol, (ts AT TIME ZONE 'Asia/Shanghai')::date
+                   ORDER BY ts) AS rn
+          FROM l0_raw.minute_bar
+          WHERE src='akshare_1min' AND layer='continuous'
+            AND ts >= now() - interval '7 days' AND ts < now()
+        ), f AS (
+          SELECT symbol, d,
+            max(volume) FILTER (WHERE rn=1) AS first,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY volume) FILTER (WHERE rn>1) AS med,
+            sum(volume) AS tot, count(*) AS n,
+            max(caliber_vol) FILTER (WHERE rn=1) AS cvol
+          FROM b GROUP BY 1,2
+        )
+        SELECT count(*) FROM f
+        WHERE n>=30
+          AND first > 10*greatest(med,1) AND first > 0.25*greatest(tot,1)
+          AND (first > 0 OR cvol IS DISTINCT FROM 'first_cumulative_excluded')
+    """)
+    if n_bad:
+        bad.append(f"近7天仍有 {n_bad} 个未剔除的累计量首根")
+    return (not bad), label, f"未剔除首根={n_bad} / 源头防线={static_ok}", "; ".join(bad)
