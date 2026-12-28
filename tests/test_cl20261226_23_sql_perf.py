@@ -50,7 +50,10 @@ def test_seam_sql_keeps_windows_and_lateral():
     ok, _exp, _obs, _detail = _c_index_8888_seam(c)
     assert ok is True
     assert "CROSS JOIN LATERAL" in c.sql
-    assert "interval '400 days'" in c.sql
+    # CL-20261228-04：h 分支 400天→62天 等价收紧（i.its>=now()-60d 且接缝<=2d
+    # ⇒ h.hts>=now()-62d），实测 14.3s/3GB RSS → 1.474s，消除 PG cgroup OOM
+    assert "interval '62 days'" in c.sql
+    assert "interval '400 days'" not in c.sql
     assert "interval '60 days'" in c.sql
     assert "extract(epoch from (i.its - h.hts)) <= 2 * 86400" in c.sql
     assert "ORDER BY ts DESC LIMIT 1" in c.sql and "ORDER BY ts ASC LIMIT 1" in c.sql
