@@ -523,7 +523,12 @@ def _c_index_8888_seam(c: Ctx) -> tuple[bool, str, str, str]:
     # CL-20261226-23：先取增量侧非空 symbol 集合（syms），再用 LATERAL ORDER BY ts LIMIT 1
     # 逐 symbol 点取首尾点，替代两个 CTE 全量解压 400 天 minute_bar 后 DISTINCT ON 排序
     # （旧 SQL 实测单次 13142.2ms、磁盘溢写 23.8MB；本写法 2922.8ms，80 对非空分母逐行相等）。
-    # 窗口仍严格保持 400 天 / 60 天，未缩小时间范围改变口径。
+    # ★ CL-20261228-04 窗口等价收紧：syms/i 的增量段限定 ts >= now()-60d，
+    #   而最终接缝判据要求 extract(epoch from i.its - h.hts) <= 2*86400，
+    #   故任何可能通过判据的 h.hts 必 >= now()-62d；原 h 分支扫描 400 天属严格冗余，
+    #   实测在盘中并发下该查询 14.3-15.3s、单后端 anon-rss 2.4-3.0GB，直接触发
+    #   2026-12-28 09:21:11 与 10:35:51 两次 postgres cgroup OOM kill。
+    #   收紧到 62 天后实测 1.474s、异常品种数 0，与 400 天口径逐位等价（数学可证）。
     rows = c.rows("""
         WITH syms AS (
           SELECT DISTINCT symbol
@@ -538,7 +543,7 @@ def _c_index_8888_seam(c: Ctx) -> tuple[bool, str, str, str]:
             SELECT symbol, close, ts
             FROM l0_raw.minute_bar
             WHERE layer='index' AND src='local_csv_synth_8888'
-              AND ts >= now() - interval '400 days'
+              AND ts >= now() - interval '62 days'
               AND symbol = s.symbol
             ORDER BY ts DESC LIMIT 1
           ) b
@@ -562,11 +567,18 @@ def _c_index_8888_seam(c: Ctx) -> tuple[bool, str, str, str]:
           AND extract(epoch from (i.its - h.hts)) <= 2 * 86400
     """)
     n = int(rows[0][0]) if rows else 0
-    ok = n == 0
-    return (ok, "8888 指数层相邻接缝跳变 ≤ 2000 点",
-            f"异常品种数 {n} / 8888 域收敛（CL-20261226-16）",
+    # CL-20261228-04 自钉：防 400 天冗余窗口回退并再次把 PG 打到 OOM
+    import inspect  # noqa: PLC0415
+    src = inspect.getsource(_c_index_8888_seam)
+    forbidden = "interval '" + "400" + " days'"  # 防自引用误判
+    window_ok = ("interval '62 days'" in src
+                 and forbidden not in src.replace("400 天", ""))
+    ok = n == 0 and window_ok
+    return (ok, "8888 指数层相邻接缝跳变 ≤ 2000 点且窗口无冗余扫描",
+            f"异常品种数 {n} / 8888 域收敛（CL-20261226-16/CL-20261228-04）",
             "" if ok else
-            f"{n} 个 8888 品种相邻接缝跳变 >2000 点 → seam delta 疑似失效（P0-2）")
+            (f"{n} 个 8888 品种相邻接缝跳变 >2000 点 → seam delta 疑似失效（P0-2）"
+             if n else "接缝窗口回退到 400 天冗余扫描（OOM 复发风险）"))
 
 
 def _c_gap_backfill_ts_window(c: Ctx) -> tuple[bool, str, str, str]:

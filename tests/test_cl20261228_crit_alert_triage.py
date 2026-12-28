@@ -160,3 +160,26 @@ def test_cl20261228_01_pg_mem_caliber_guard():
         ("work_mem", "16384", "kB"),
     ]))
     assert bad[0] is False and "并行查询未关闭" in bad[3]
+
+
+def test_cl20261228_04_seam_window_mathematically_equivalent():
+    """i.its>=now()-60d 且接缝要求 i.its-h.hts<=2d ⇒ h.hts>=now()-62d。
+
+    故 400 天历史窗口严格冗余；收紧到 62 天后不漏任何可通过接缝判据的样本，
+    同时避免 3GB RSS 的 OOM。
+    """
+    import inspect
+    from scripts.ops.guards.data import _c_index_8888_seam
+
+    src = inspect.getsource(_c_index_8888_seam)
+    assert "interval '62 days'" in src
+    assert "interval '400 days'" not in src
+    assert "interval '60 days'" in src
+    assert "2 * 86400" in src
+
+    class _C:
+        def rows(self, sql):
+            return [(0,)]
+
+    ok, _label, obs, detail = _c_index_8888_seam(_C())
+    assert ok is True and "CL-20261228-04" in obs and detail == ""
