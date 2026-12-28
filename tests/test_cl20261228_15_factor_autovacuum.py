@@ -62,3 +62,15 @@ def test_guard_flags_dead_over_line_and_never_analyzed():
     row4 = (424, 0, None, None, 2834694, _GOOD_OPTS)
     ok4, _l, _o, d4 = _c_factor_stats_healthy(_FakeCtx(row4))
     assert not ok4 and "从未 ANALYZE" in d4
+
+
+def test_migration_147_refines_mid_size_tables():
+    sql = (_REPO / "migrations" / "147_factor_autovacuum_tuning_fix.sql").read_text(
+        encoding="utf-8")
+    for t in ("l1_mkt.member_position_rank_summary", "l3_ref.dim_main_contract_inferred",
+              "l0_raw.spot_basis", "l0_raw.warehouse_receipt"):
+        assert f"ALTER TABLE {t} SET (" in sql
+    body = "\n".join(l for l in sql.splitlines() if not l.lstrip().startswith("--"))
+    assert body.count("autovacuum_vacuum_scale_factor = 0.01") == 4
+    # factor_value / scheduled_task_run 维持 146 的参数，不在 147 覆盖
+    assert "factor_value" not in body and "scheduled_task_run" not in body
