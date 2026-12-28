@@ -152,14 +152,24 @@ def test_cl20261228_01_pg_mem_caliber_guard():
         ("max_parallel_workers_per_gather", "0", ""),
         ("shared_buffers", "131072", "8kB"),
         ("work_mem", "16384", "kB"),
+        ("plan_cache_mode", "force_generic_plan", ""),
     ]))
     assert good[0] is True and "parallel=0" in good[2]
     bad = _c_pg_mem_caliber(_C([
         ("max_parallel_workers_per_gather", "2", ""),
         ("shared_buffers", "131072", "8kB"),
         ("work_mem", "16384", "kB"),
+        ("plan_cache_mode", "force_generic_plan", ""),
     ]))
     assert bad[0] is False and "并行查询未关闭" in bad[3]
+    # CL-20261228-09：计划缓存漂移必须 FAIL（不放宽）
+    no_cache = _c_pg_mem_caliber(_C([
+        ("max_parallel_workers_per_gather", "0", ""),
+        ("shared_buffers", "131072", "8kB"),
+        ("work_mem", "16384", "kB"),
+        ("plan_cache_mode", "auto", ""),
+    ]))
+    assert no_cache[0] is False and "通用计划缓存" in no_cache[3]
 
 
 def test_cl20261228_04_seam_window_mathematically_equivalent():
