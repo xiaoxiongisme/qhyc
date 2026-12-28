@@ -182,6 +182,8 @@ from scripts.ops.guards.ops_disk import (  # noqa: F401
     _c_dr_restore_drill_present,
     _c_ops_overlay_cold_reclaim,
     _c_ops_repo_hygiene_audit,
+    _c_ops_tsdb_agg_bound,
+    _c_mkt_temp_3section,
 )
 from scripts.ops.guards.ops import (  # noqa: F401
     _c_browser_runtime_health,
@@ -1158,6 +1160,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("EVID-BRAKE-DECLARATION-HONESTY", "组合熔断声明 vs 实际生效诚实暴露（CL-20261226-03）", "block", _c_evid_brake_declaration_honesty),
     ("OPS-OVERLAY-COLD-RECLAIM", "冷 overlay 单块串行回收机制（CL-20261226-04）", "block", _c_ops_overlay_cold_reclaim),
     ("OPS-REPO-HYGIENE-AUDIT", "代码库卫生 C6 接线与台账（CL-20261226-05）", "block", _c_ops_repo_hygiene_audit),
+    ("OPS-TSDB-AGG-BOUND", "Hypertable 最新值聚合均带时间下界（CL-20261228-06）", "block", _c_ops_tsdb_agg_bound),
+    ("MKT-TEMP-3SECTION", "市场温度推送固定三段式（CL-20261228-07）", "block", _c_mkt_temp_3section),
     # CL-20261226-06/07 · 采集取数元数据 + 双轨归因全覆盖
     ("DATA-COLLECT-RANGE-METADATA", "采集侧取数元数据披露与接线（CL-20261226-06）", "info", _c_data_collect_range_metadata),
     ("S2-DUAL-ATTRIBUTION-WIRED", "S2 双轨归因全覆盖与语义拆分（CL-20261226-07）", "block", _c_s2_dual_attribution_wired),

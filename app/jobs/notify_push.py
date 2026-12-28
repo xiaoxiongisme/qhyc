@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timezone
 from sqlalchemy import text
 from app.core.logging import logger
+from app.data.tsdb_window import recent_max_sql
 from app.notify import send_notify
 from app.notify.pushplus import CAT_SIGNAL
 from app.jobs.notify_format import (
@@ -261,7 +262,9 @@ def _collect_hourly_settled(s, f) -> None:
     settle = int(getattr(f, "settle_delay_sec", 0) or 0)
     if settle <= 0:
         return
-    mx = s.execute(text("select max(trade_datetime) from hourly_bar")).scalar()
+    # CL-20261228-06：hourly_bar 620 chunks 无下界 max() 单次 6.1-7.9s、放大后端 RSS；
+    # 加 7 天下界后 8.7ms，返回值逐位一致。
+    mx = s.execute(text(recent_max_sql("hourly_bar", "trade_datetime"))).scalar()
     if mx is None:
         return
     if mx.tzinfo is None:

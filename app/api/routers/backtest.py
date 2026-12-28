@@ -16,6 +16,7 @@ from app.backtest.robustness import run_six_checks
 # （CL-20261108-27），只是不再成为本路由的模块级加载前置条件。
 from app.core.db import session_scope
 from app.core.logging import logger
+from app.data.tsdb_window import recent_max_sql
 from app.ops.plf_protocol import (begin_operation, capability_envelope,
                                   cleanup_report, finish_operation, require_capabilities)
 from app.repositories.task_repo import TaskRepository
@@ -281,7 +282,7 @@ def run_v5x_live_like(req: V5XBacktestRequest, bg: BackgroundTasks):
 
     def _data_asof():
         with session_scope() as s:
-            v = s.execute(text("SELECT max(bucket) FROM l2_adj.bar_60m_ba")).scalar()
+            v = s.execute(text(recent_max_sql("l2_adj.bar_60m_ba", "bucket", 30))).scalar()
         return str(v) if v is not None else None
 
     def _wrap(result):

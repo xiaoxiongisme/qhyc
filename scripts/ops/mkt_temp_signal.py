@@ -186,25 +186,69 @@ def fmt_bucket_title(b: datetime, state: str, v: float | None) -> str:
 def fmt_bucket_content(b: datetime, v: float | None, n: int, state: str, q: float | None,
                        streak: int, breadth: float | None, disp: float | None,
                        obs_day: int, exp_n: int | None) -> str:
-    lines = []
+    """CL-20261228-07：固定三段式（状态 / 建议做 / 不建议做），结论前置、参数备查。
+
+    阈值、状态机与「只推信号、不接交易」边界均不变；仅改渲染层。
+    """
+    fire_s = f"{TH_FIRE * 100:.2f}%"
+    hot_s = f"{TH_HOT * 100:.2f}%"
+    v_s = f"{v * 100:.2f}%" if v is not None and math.isfinite(v) else "—"
+    q_s = f"{q:.0f}/100" if q is not None else "—"
+    n_s = f"参与品种 {n}" + (f"/{exp_n}" if exp_n else "")
+
     if state == "thin":
-        lines.append(f"**mkt_abs5 = {v * 100:.2f}%**，但参与品种仅 **{n}** 个（< {MIN_N}）→ 样本不足，不评级"
-                     if v is not None and math.isfinite(v) else f"参与品种仅 **{n}** 个 → 样本不足，不评级")
+        status = (f"参与品种仅 **{n}** 个（< {MIN_N}），**样本不足、不评级**；"
+                  "本桶只记账，不进入状态机。")
+        do = [f"1. 保持不动，等下一根 60m 推送；观察期继续累计（第 {obs_day}/{OBS_TARGET_DAYS} 个交易日）。"]
+        dont = ["1. 不据此判断市场状态、不据此交易、不下调参与品种下限。"]
+        params = f"参数备查：mkt_abs5={v_s} ｜ {n_s}"
         if exp_n:
-            lines.append(f"该时点近 10 个交易日平均有 {exp_n} 个品种有成交（夜盘后段的稀疏桶）")
-        lines.append("本桶只记账、不进入状态机。")
+            params += f" ｜ 该时点近 10 个交易日平均有 {exp_n} 个品种有成交（夜盘后段稀疏桶）"
     else:
-        lines.append(f"**mkt_abs5 = {v * 100:.2f}%** ｜ 训练期分位 **{q:.0f}/100**")
-        lines.append(f"状态：{STATE_CN[state]}（连续第 {streak} 根）")
-        lines.append(f"阈值：开火 ≥{TH_FIRE * 100:.2f}% ｜ 强开火 ≥{TH_HOT * 100:.2f}% ｜ 中位 {0.009766 * 100:.2f}%")
-        extra = f"参与品种 {n}" + (f"/{exp_n}" if exp_n else "")
+        if state == "calm":
+            status = (f"全市场近 5 小时平均波动 **{v_s}**，低于开火线 {fire_s}，"
+                      f"处于 {STATE_CN[state]}（连续第 {streak} 根）；训练期分位 {q_s}，"
+                      "属于没有行情、静观其变的状态。")
+            do = [
+                f"1. 保持不动，按观察期节奏等下一根 60m 推送（第 {obs_day}/{OBS_TARGET_DAYS} 个交易日）。",
+                f"2. 只盯一个数：波动强度是否升到 ≥{fire_s}（开火）或 ≥{hot_s}（强开火）。",
+                "3. 按台账 ops.mkt_temp_signal 逐桶核对信号与后续行情，攒满 30 个交易日再统一回测核对。",
+            ]
+            dont = [
+                "1. 不据此开仓、加仓、减仓或调整实盘参数——只推信号、不接交易，熄火态也不是交易指令。",
+                "2. 不把波动读数或涨跌广度解读成「要涨 / 要跌」——指标只衡量波动幅度，不含方向。",
+                f"3. 不临时下调 {fire_s} 开火阈值或改口径——阈值由训练期标定，改动须另立 CL，会污染观察样本。",
+                "4. 不因连续熄火判定温度计失效——熄火是三档正常状态之一。",
+            ]
+        else:
+            tag = STATE_CN[state].split(" ", 1)[-1]
+            band = "最高 20%" if state == "fire" else "最高 10%"
+            status = (f"全市场近 5 小时平均波动 **{v_s}**，达到 {tag} 线（训练期分位 {q_s}，"
+                      f"连续第 {streak} 根，{band}档）；历史统计该档未来 5 小时出现 60m 流畅段起点的"
+                      "概率约 31.9%（基准 21.1%）——是概率抬升，不是方向也不是买卖指令。")
+            do = [
+                "1. 按既定研究流程记录本次信号与后续 5 小时行情，不临时改规则。",
+                f"2. 继续观察期节奏（第 {obs_day}/{OBS_TARGET_DAYS} 个交易日），按台账累积样本。",
+            ]
+            dont = [
+                "1. 不把「开火」当成买入 / 卖出指令，不据此开仓、加减仓或调整实盘参数。",
+                "2. 不因单次开火认定方向；涨跌广度仅描述截面多空，不构成方向依据。",
+                f"3. 不下调 {fire_s} / {hot_s} 阈值或改口径——须另立 CL，且会污染观察样本。",
+            ]
+        params = (f"参数备查：mkt_abs5={v_s} ｜ 训练期分位 {q_s} ｜ 连续第 {streak} 根 ｜ "
+                  f"开火≥{fire_s} ｜ 强开火≥{hot_s} ｜ 中位 {0.009766 * 100:.2f}% ｜ {n_s}")
         if breadth is not None and math.isfinite(breadth):
-            extra += f" ｜ 涨跌广度 {breadth:+.2f}"
+            params += f" ｜ 涨跌广度 {breadth:+.2f}"
         if disp is not None and math.isfinite(disp):
-            extra += f" ｜ 截面分歧 {disp * 100:.2f}%"
-        lines.append(extra)
-    lines.append(f"—— 只推信号、不接交易 ｜ 观察第 {obs_day}/{OBS_TARGET_DAYS} 个交易日")
-    return "\n".join(lines)
+            params += f" ｜ 截面分歧 {disp * 100:.2f}%"
+        params += f" ｜ 只推信号、不接交易 ｜ 观察第 {obs_day}/{OBS_TARGET_DAYS} 个交易日"
+
+    return "\n".join([
+        f"**【现在是什么状态】** {status}",
+        "**【建议做什么】**\n" + "\n".join(do),
+        "**【不建议做什么】**\n" + "\n".join(dont),
+        params,
+    ])
 
 
 def fmt_flip_title(b: datetime, prev_state: str, state: str) -> str:

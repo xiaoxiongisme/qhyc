@@ -690,3 +690,89 @@ def _c_ops_repo_hygiene_audit(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), "代码库卫生 C6 接线与台账（CL-20261226-05）", (
         f"c6_wired={'C6 仓库根卫生' in sync} cl05={cl5[0][0] if cl5 else 'MISSING'}"), (
         "; ".join(bad))
+
+
+def _c_ops_tsdb_agg_bound(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261228-06：app 内 hypertable 最新值 max(时间列) 必须带时间下界。
+
+    第 8/9 次 PG cgroup OOM 实证：620/282 chunks 的无下界 max() 单次 1.0-7.9s，
+    放大后端 anon-rss；带 7 天下界后 8.7-216ms 且结果逐位一致。
+    用 AST 提取全部字符串字面量（不做脆弱文本切割），逐条检查下界条件；
+    并钉住 helper 被热路径真实 import（防"建了没人读"）。
+    """
+    import ast
+    import re
+
+    root = Path(__file__).resolve().parents[2]
+    app_dir = root / "app"
+    pat = re.compile(
+        r"max\(\s*[a-z_]+\s*\)\s+from\s+[a-z0-9_.]*"
+        r"(hourly_bar|minute_bar|bar_5m|bar_15m|bar_30m|bar_60m|bar_5m_ba|bar_60m_ba)\b",
+        re.I)
+    bound = re.compile(r"(>=|>)\s*(now\(\)\s*-|:[a-z_]+|make_interval)", re.I)
+    bad: list[str] = []
+    n_sql = 0
+    for py in sorted(app_dir.rglob("*.py")):
+        try:
+            tree = ast.parse(py.read_text(encoding="utf-8-sig", errors="ignore"))
+        except SyntaxError:
+            continue
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+                continue
+            sql = node.value
+            if not pat.search(sql):
+                continue
+            n_sql += 1
+            if not bound.search(sql):
+                bad.append(f"{py.relative_to(root)}:{node.lineno} 无下界 max 聚合")
+    helper = app_dir / "data" / "tsdb_window.py"
+    if not helper.exists():
+        bad.append("app/data/tsdb_window.py 缺失")
+    else:
+        hsrc = helper.read_text(encoding="utf-8", errors="ignore")
+        if "now() - interval" not in hsrc:
+            bad.append("tsdb_window.recent_max_sql 未带时间下界")
+    for target in ("jobs/notify_push.py", "ingest/synthesizer.py",
+                   "api/routers/backtest.py", "ingest/data_selfcheck.py"):
+        try:
+            if "tsdb_window" not in (app_dir / target).read_text(encoding="utf-8", errors="ignore"):
+                bad.append(f"{target} 未引用 tsdb_window")
+        except OSError:
+            bad.append(f"{target} 缺失")
+    label = "Hypertable 最新值聚合均带时间下界（CL-20261228-06）"
+    return (not bad), label, f"sql_checked={n_sql} unbounded={len(bad)}", (
+        "; ".join(bad[:5]) if bad else "")
+
+
+def _c_mkt_temp_3section(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261228-07：市场温度单桶推送固定三段式（状态 / 建议做 / 不建议做）。"""
+    import ast
+
+    src_path = Path(__file__).resolve().parents[2] / "scripts/ops/mkt_temp_signal.py"
+    try:
+        src = src_path.read_text(encoding="utf-8")
+        tree = ast.parse(src)
+    except (OSError, SyntaxError) as exc:  # noqa: BLE001
+        return False, "市场温度推送固定三段式（CL-20261228-07）", "读取失败", str(exc)[:150]
+    fn = next((n for n in ast.walk(tree)
+               if isinstance(n, ast.FunctionDef) and n.name == "fmt_bucket_content"), None)
+    if fn is None:
+        return False, "市场温度推送固定三段式（CL-20261228-07）", "函数缺失", "fmt_bucket_content 不存在"
+    body = ast.get_source_segment(src, fn) or ""
+    required = ("【现在是什么状态】", "【建议做什么】", "【不建议做什么】",
+                "参数备查", "只推信号、不接交易", "不据此开仓")
+    bad = [t for t in required if t not in body]
+    # 阈值与状态机不动（防借渲染改造偷改判据）
+    assigns = {t.id: ast.unparse(n.value) for n in ast.walk(tree)
+               if isinstance(n, ast.Assign) and len(n.targets) == 1
+               and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Constant)
+               and isinstance(n.value.value, float)
+               for t in [n.targets[0]]}
+    if abs(float(assigns.get("TH_FIRE", 0)) - 0.014028) > 1e-9:
+        bad.append("TH_FIRE 被改动")
+    if abs(float(assigns.get("TH_HOT", 0)) - 0.017104) > 1e-9:
+        bad.append("TH_HOT 被改动")
+    label = "市场温度推送固定三段式（CL-20261228-07）"
+    return (not bad), label, f"required={len(required) - len(bad)}/{len(required)}", (
+        "; ".join(bad))

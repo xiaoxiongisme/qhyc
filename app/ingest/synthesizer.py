@@ -21,6 +21,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.logging import logger
+from app.data.tsdb_window import RECENT_MAX_DAYS, recent_max_sql
 from app.data.tradable_scope import (
     Scope,
     load_scope,
@@ -522,11 +523,15 @@ def assert_registered_srcs(session: Session, lookback_days: int = 7) -> list[str
 def _max_minute_ts(session: Session,
                    symbols: list[str] | None = None) -> datetime | None:
     """最新分钟时间戳（含指数层）。``symbols`` 给定时只看这批符号。"""
+    # CL-20261228-06：282 chunks 无下界 max(ts) 单次 1.05s、放大后端 RSS；
+    # 带 7 天下界后 216ms，返回值逐位一致。
     if symbols is None:
-        return session.execute(
-            text("SELECT max(ts) FROM l0_raw.minute_bar")).scalar()
+        return session.execute(text(recent_max_sql("l0_raw.minute_bar", "ts"))).scalar()
     return session.execute(
-        text("SELECT max(ts) FROM l0_raw.minute_bar WHERE symbol = ANY(:syms)"),
+        text(
+            "SELECT max(ts) FROM l0_raw.minute_bar "
+            f"WHERE symbol = ANY(:syms) AND ts >= now() - interval '{RECENT_MAX_DAYS} days'"
+        ),
         {"syms": symbols}).scalar()
 
 

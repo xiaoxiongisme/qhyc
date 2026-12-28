@@ -32,6 +32,8 @@ from datetime import date, timedelta
 
 from sqlalchemy import text
 
+from app.data.tsdb_window import BASELINE_MAX_DAYS
+
 logger = logging.getLogger(__name__)
 
 
@@ -396,8 +398,12 @@ def check_layer_freshness(session, cfg: SelfCheckConfig, trade_date: date) -> in
     """
     bad = 0
     try:
+        # CL-20261228-06：带 365 天下界消除全 chunk 规划（99.9ms→12.6ms，结果逐位一致），
+        # 同时保留长断更判定能力。
         ref = session.execute(text(
-            "SELECT max(bucket) FROM l1_mkt.bar_60m WHERE symbol LIKE '%888'")).scalar()
+            "SELECT max(bucket) FROM l1_mkt.bar_60m "
+            f"WHERE symbol LIKE '%888' AND bucket >= now() - interval '{BASELINE_MAX_DAYS} days'"
+        )).scalar()
         if ref is None:
             logger.warning("[data_selfcheck] L1 无主连数据，跳过新鲜度检查（无法确定基准）")
             return 0

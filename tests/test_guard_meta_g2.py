@@ -27,7 +27,7 @@ def test_guard_meta_exact_coverage_and_kinds():
     validate_guard_meta(INVARIANTS)
     counts = {k: sum(1 for m in GUARD_META.values() if m.guard_kind == k) for k in
               ("INVARIANT", "WIRING", "MILESTONE", "OBSERVABILITY")}
-    assert sum(counts.values()) == len(INVARIANTS) == 283  # CL-20261227-06/07 后 CL-20261228-01 新增 OPS-PG-MEM-CALIBER
+    assert sum(counts.values()) == len(INVARIANTS) == 285  # CL-20261228-01/06/07 新增 OPS-PG-MEM-CALIBER / OPS-TSDB-AGG-BOUND / MKT-TEMP-3SECTION
     assert counts["WIRING"] >= 80
     # MILESTONE 缺 cl_id 或 expires_after 必须在实例化时拒绝
     with pytest.raises(ValueError):
