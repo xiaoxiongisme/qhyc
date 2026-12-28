@@ -32,6 +32,11 @@ def spool(tmp_path, monkeypatch):
     monkeypatch.setattr(pushplus, "SPOOL_MAX_AGE_HOURS", 72.0)
     # ledger 会连库；单测里旁路掉（它本身就是"失败不影响推送"的旁路设计）
     monkeypatch.setattr(pushplus, "_ledger", lambda *a, **k: None)
+    # CL-20261228-18：带 source 的 send_notify 会先过预算/分级策略；本文件测的是
+    # 「两通道都失败后的 spool 语义」，固定为「非交易时段 + 预算充足」，避免随
+    # 测试运行时刻/真实 DB 状态漂移（否则盘中会被收盘汇总入队截走）。
+    monkeypatch.setattr(pushplus, "_state_suppressed_now", lambda: False)
+    monkeypatch.setattr(pushplus, "_budget_used", lambda: 0)
     return d
 
 

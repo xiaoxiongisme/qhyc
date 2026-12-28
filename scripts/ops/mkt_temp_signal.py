@@ -355,7 +355,10 @@ def _notify(title: str, content: str) -> tuple[bool, str]:
     except Exception:  # noqa: BLE001
         fb = ""
     try:
-        ok, ch = send_notify(title, content, fallback_webhook=fb, source="mkt_temp", category=CAT_SIGNAL)
+        # CL-20261228-18：温度计属「观察/状态类」，不是交易触发信号 →
+        # priority="normal"：盘中入收盘汇总队列，收盘后随汇总一条送达。
+        ok, ch = send_notify(title, content, fallback_webhook=fb, source="mkt_temp",
+                             category=CAT_SIGNAL, priority="normal")
         return bool(ok), str(ch)
     except Exception as exc:  # noqa: BLE001 —— 推送失败不得拖垮记账
         print(f"[mkt_temp] notify exception: {type(exc).__name__}: {exc}", flush=True)

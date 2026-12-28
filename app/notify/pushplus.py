@@ -82,6 +82,9 @@ def _post_json(url: str, payload: dict, timeout: int = 10) -> tuple[bool, str]:
 
 
 def _send_pushplus_once(key: str, title: str, content: str) -> bool:
+    # CL-20261228-18：pushplus 按「请求次数」计日额度，失败/被拒请求同样计次，
+    # 因此计数点必须在**每次真实 HTTP 请求前**（含重试），而不是在消息成功时。
+    _budget_consume()
     payload = {
         "token": key,
         "title": title,
@@ -306,8 +309,343 @@ def _state_suppressed_now() -> bool:
         return False
 
 
+# ===========================================================================
+# CL-20261228-18：客户端每日请求预算 + 优先级分级 + 非紧急消息收盘一次汇总
+#
+# 根因（12-28 实证）：pushplus 微信服务号渠道额度按**账号**计（实名 200 次/日，
+# 失败请求也计次），qhyc 只占 37 次，其余 278 次来自同账号的外部调用方；
+# qhyc 侧旧实现只有「告警条数配额」且只在 alerting 生效，交易信号与告警共用
+# 一个额度池、没有客户端请求上限，盘中状态类信号还会逐条外发。一旦账号额度
+# 被耗尽，先被拒的反而是交易信号（11-06 事故同根因）。
+#
+# 三层控制：
+#   1) 请求预算（DB 原子计数，跨进程/重启）：每次真实 HTTP 请求 +1；
+#      默认总上限 150（给平台 200 留 50 余量），其中 80 预留给紧急类，
+#      非紧急类只能用前 70 次。
+#   2) 优先级：交易信号（CAT_SIGNAL 且非 mkt_temp）与 CRIT 标题 = critical，
+#      始终实时；其余 = normal。critical 只在总上限处拦（落 spool 待重放）。
+#   3) 非紧急消息：交易时段内或预算不足时不发起请求，写入 ops.push_deferred；
+#      收盘后（非交易时段）由 flush_deferred_digest 合并为**一条**汇总发送，
+#      同一收盘窗口只发一次、无积压 0 请求。
+# 降级约定：DB 不可用时计数退回进程内、入队失败退回直接发送——绝不因预算设施
+# 故障阻断推送（与 spool/ledger 同一条旁路铁律）。
+# ===========================================================================
+PRIORITY_CRITICAL = "critical"
+PRIORITY_NORMAL = "normal"
+
+#: 交易信号来源白名单（source 显式标记的）；V5X live/brief 的交易信号以
+#: category=CAT_SIGNAL 且 source="" 传入，由 _resolve_priority 按 category 判紧急。
+_TRADE_SIGNAL_SOURCES = frozenset({
+    "five_min_s2", "s2_manual_plan", "v5x_signal", "v5x_live",
+})
+#: 虽以 CAT_SIGNAL 发送、但属「状态/观察类」的来源（非交易触发）→ 非紧急。
+_NON_URGENT_SIGNAL_SOURCES = frozenset({"mkt_temp"})
+
+_REQ_BUDGET_FALLBACK: dict = {"day": None, "used": 0}
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = os.getenv(name)
+        return default if v in (None, "") else int(v)
+    except Exception:  # noqa: BLE001
+        return default
+
+
+def daily_request_limit() -> int:
+    """客户端每日 pushplus 请求上限（0=不限）。默认 150，平台限额 200。"""
+    return max(0, _env_int("PUSH_DAILY_REQUEST_LIMIT", 150))
+
+
+def critical_reserve() -> int:
+    """预留给交易信号与 CRIT 紧急告警的请求额度（默认 80）。"""
+    return max(0, _env_int("PUSH_CRITICAL_RESERVE", 80))
+
+
+def _today_cst():
+    return datetime.now(_CST).date()
+
+
+def _budget_used() -> int:
+    """当日已消耗的 pushplus 请求数（DB 为准，跨进程/重启一致）。"""
+    day = _today_cst()
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        with get_engine().connect() as conn:
+            v = conn.execute(text(
+                "SELECT used FROM ops.push_request_budget WHERE day = :d"
+            ), {"d": day}).scalar()
+        return int(v or 0)
+    except Exception:  # noqa: BLE001 —— 预算设施故障不得阻断推送
+        if _REQ_BUDGET_FALLBACK.get("day") == day:
+            return int(_REQ_BUDGET_FALLBACK.get("used", 0))
+        return 0
+
+
+def _budget_consume() -> int:
+    """每发起一次真实 pushplus HTTP 请求前调用（成功/失败/被拒都计一次）。"""
+    day = _today_cst()
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        with get_engine().begin() as conn:
+            used = conn.execute(text("""
+                INSERT INTO ops.push_request_budget (day, used, updated_at)
+                VALUES (:d, 1, now())
+                ON CONFLICT (day) DO UPDATE
+                    SET used = ops.push_request_budget.used + 1,
+                        updated_at = now()
+                RETURNING used
+            """), {"d": day}).scalar()
+        return int(used or 0)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"[notify] 请求预算计数 DB 不可用({type(exc).__name__})，退回进程内计数: "
+            f"{str(exc)[:100]}")
+        if _REQ_BUDGET_FALLBACK.get("day") != day:
+            _REQ_BUDGET_FALLBACK.update(day=day, used=0)
+        _REQ_BUDGET_FALLBACK["used"] = int(_REQ_BUDGET_FALLBACK.get("used", 0)) + 1
+        return int(_REQ_BUDGET_FALLBACK["used"])
+
+
+def _normal_budget_available() -> bool:
+    """非紧急消息是否还有预算（总上限 - 紧急预留）。"""
+    limit = daily_request_limit()
+    if limit <= 0:
+        return True
+    reserve = min(critical_reserve(), limit)
+    return _budget_used() < max(0, limit - reserve)
+
+
+def _resolve_priority(category: str = "", source: str = "", title: str = "",
+                      priority: str = "") -> str:
+    """优先级判定：显式 priority > CRIT 标题 > 交易信号来源/category > 其余。"""
+    if priority in (PRIORITY_CRITICAL, PRIORITY_NORMAL):
+        return priority
+    t = title or ""
+    if "CRIT" in t:
+        return PRIORITY_CRITICAL
+    if source in _TRADE_SIGNAL_SOURCES:
+        return PRIORITY_CRITICAL
+    if category == CAT_SIGNAL and source not in _NON_URGENT_SIGNAL_SOURCES:
+        return PRIORITY_CRITICAL
+    return PRIORITY_NORMAL
+
+
+def _policy_applies(source: str = "", category: str = "", title: str = "",
+                    priority: str = "") -> bool:
+    """是否纳入预算/分级策略。
+
+    旧式裸调用（无 source、无 category、无 priority、标题也不带 [qhyc/CRIT，
+    如单测里的 ``send_notify("T", "C")``）保持历史语义「直接发送、不读库」，
+    避免把测试/孤立脚本变成预算消费者。
+    """
+    if priority or category or source:
+        return True
+    t = title or ""
+    return t.startswith("[qhyc") or "CRIT" in t
+
+
+def _deferred_fp(title: str, content: str) -> str:
+    return hashlib.sha1(
+        f"{title or ''}\x00{content or ''}".encode("utf-8", "replace")
+    ).hexdigest()[:16]
+
+
+def deferred_enqueue(title: str, content: str, source: str = "") -> bool:
+    """非紧急消息写入收盘汇总队列（同指纹未发送期内幂等）。
+
+    返回 False 表示入队失败（DB 不可用等），调用方必须回退为直接发送，
+    不能把消息静默吞掉。
+    """
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        fp = _deferred_fp(title, content)
+        with get_engine().begin() as conn:
+            conn.execute(text("""
+                INSERT INTO ops.push_deferred (source, title, content, fp)
+                VALUES (:s, :t, :c, :fp)
+                ON CONFLICT DO NOTHING
+            """), {"s": source or "unknown", "t": title or "",
+                   "c": content or "", "fp": fp})
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"[notify] 收盘汇总入队失败({type(exc).__name__})，回退直接发送: "
+            f"{str(exc)[:120]}")
+        return False
+
+
+def deferred_pending(limit: int = 200) -> list[dict]:
+    """待汇总消息（按入队顺序）。DB 不可用返回空表（本轮不汇总）。"""
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        with get_engine().connect() as conn:
+            rows = conn.execute(text("""
+                SELECT id, source, title, content FROM ops.push_deferred
+                WHERE sent_at IS NULL ORDER BY id LIMIT :n
+            """), {"n": max(1, int(limit))}).all()
+        return [{"id": int(r[0]), "source": r[1] or "",
+                 "title": r[2] or "", "content": r[3] or ""} for r in rows]
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"[notify] 读取收盘汇总队列失败({type(exc).__name__}): {str(exc)[:120]}")
+        return []
+
+
+def deferred_mark_sent(ids: list[int], batch: str) -> None:
+    """汇总送达后标记已发，并清理 60 天前的历史行（防表无界增长）。"""
+    if not ids:
+        return
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        with get_engine().begin() as conn:
+            conn.execute(text("""
+                UPDATE ops.push_deferred SET sent_at = now(), sent_batch = :b
+                WHERE id = ANY(:ids) AND sent_at IS NULL
+            """), {"b": batch, "ids": [int(x) for x in ids]})
+            conn.execute(text(
+                "DELETE FROM ops.push_deferred "
+                "WHERE sent_at IS NOT NULL AND sent_at < now() - interval '60 days'"
+            ))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"[notify] 收盘汇总标记已发失败({type(exc).__name__}): {str(exc)[:120]}")
+
+
+def _flush_window_key(now: datetime) -> str:
+    """收盘窗口标识：日盘收盘（15:00 后）与夜盘收盘（23:00 后）各一次。"""
+    h = int(now.hour)
+    d = now.date()
+    if h >= 23:
+        return f"{d.isoformat()}:nightclose"
+    if h >= 15:
+        return f"{d.isoformat()}:dayclose"
+    return f"{(d - timedelta(days=1)).isoformat()}:nightclose"
+
+
+def _flush_claim(key: str) -> bool:
+    """抢占窗口（ops.notify_dedup 主键原子去重）；设施不可用时放行不阻塞。"""
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        with get_engine().begin() as conn:
+            r = conn.execute(text(
+                "INSERT INTO ops.notify_dedup(kind, dedup_key, fingerprint, sent_at) "
+                "VALUES ('push_deferred_flush', :k, NULL, now()) "
+                "ON CONFLICT (kind, dedup_key) DO NOTHING"
+            ), {"k": key})
+        return bool(r.rowcount)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"[notify] 收盘汇总去重不可用({type(exc).__name__})，放行: {str(exc)[:100]}")
+        return True
+
+
+def _flush_release(key: str) -> None:
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        with get_engine().begin() as conn:
+            conn.execute(text(
+                "DELETE FROM ops.notify_dedup "
+                "WHERE kind = 'push_deferred_flush' AND dedup_key = :k"
+            ), {"k": key})
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _render_deferred_digest(rows: list[dict]) -> tuple[str, str, list[int]]:
+    """把积压的非紧急消息合并成一条（标题, 正文, ids）。"""
+    ids = [int(r["id"]) for r in rows]
+    n = len(rows)
+    title = f"[qhyc] 收盘汇总 {n} 条"
+    lines = [f"## 📥 收盘汇总（{n} 条）", ""]
+    shown = rows[:40]
+    for r in shown:
+        t = (r.get("title") or "").strip().replace("\n", " ")[:80]
+        c = " ".join((r.get("content") or "").split())[:120]
+        src = r.get("source") or "-"
+        lines.append(f"- `{src}` {t}" + (f"：{c}" if c else ""))
+    if n > len(shown):
+        lines.append(f"- …另有 {n - len(shown)} 条未列出（见 ops.push_deferred）")
+    lines += [
+        "",
+        "> 交易信号与 CRIT 紧急告警已实时推送；本条只汇总其余消息，收盘后一条。",
+    ]
+    return title, "\n".join(lines), ids
+
+
+def _fallback_webhook() -> str:
+    try:
+        from app.core.config import get_settings
+
+        return getattr(get_settings().fusion, "fallback_webhook", "") or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def flush_deferred_digest(now: datetime | None = None, force: bool = False) -> dict:
+    """收盘后把积压的非紧急消息合并为一条发送（CL-20261228-18）。
+
+    仅当「非交易时段 + 有积压 + 该收盘窗口未汇总过」时发起请求；
+    无积压或窗口已用 → 0 请求直接返回。发送成功（含落 spool 待重放）才标记
+    已发；两条通道都失败则释放窗口占位，下一轮巡检重试。
+    """
+    try:
+        from zoneinfo import ZoneInfo
+
+        local = (now or datetime.now(ZoneInfo("Asia/Shanghai")))
+        if local.tzinfo is None:
+            local = local.replace(tzinfo=_CST)
+        local = local.astimezone(_CST)
+    except Exception:  # noqa: BLE001
+        local = datetime.now(_CST)
+    if not force and _state_suppressed_now():
+        return {"flushed": False, "reason": "in-session", "items": 0}
+    rows = deferred_pending()
+    if not rows:
+        return {"flushed": False, "reason": "empty", "items": 0}
+    key = _flush_window_key(local)
+    if not force and not _flush_claim(key):
+        return {"flushed": False, "reason": "already-flushed",
+                "window": key, "items": 0}
+    title, content, ids = _render_deferred_digest(rows)
+    ok, via = send_notify(
+        title, content, _fallback_webhook(),
+        source="deferred_digest", category=CAT_ALERT,
+        priority=PRIORITY_CRITICAL,
+    )
+    if ok or via == "spool":
+        deferred_mark_sent(ids, key)
+        logger.info(f"[notify] 收盘汇总已发送 {len(ids)} 条 via={via} window={key}")
+        return {"flushed": True, "via": via, "items": len(ids), "window": key}
+    _flush_release(key)
+    logger.warning(f"[notify] 收盘汇总发送失败 via={via}，保留积压待下轮重试")
+    return {"flushed": False, "reason": f"send-failed:{via}", "items": len(ids)}
+
+
 def send_notify(title: str, content: str, fallback_webhook: str = "",
-                source: str = "", category: str = "") -> tuple[bool, str]:
+                source: str = "", category: str = "",
+                priority: str = "") -> tuple[bool, str]:
     """统一发送入口：主通道 pushplus → 失败降级备用 webhook → 仍失败落 spool。
 
     返回 (是否送达, 实际通道名)。``source`` 标记来源（alert / v5x / brief…），
@@ -316,6 +654,11 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
     ``via="spool"`` 表示两条通道都没送达、消息已落盘待重放——调用方仍应把
     ``ok=False`` 当作"本轮未送达"处理（重试计数/信号补发逻辑不变），但消息
     不再永久丢失：``push_spool_replay`` 会在通道恢复后补发。
+
+    CL-20261228-18：``priority`` 缺省时按标题/source/category 自动判定——
+    交易信号与 CRIT 标题实时发送；其余消息在交易时段内或非紧急预算耗尽时
+    入 ``ops.push_deferred`` 队列（返回 ``via="deferred:*"``，与 suppressed
+    一样视为「本轮已接管」），收盘后由 :func:`flush_deferred_digest` 一次汇总。
     """
     # CL-20261207-02：state 在交易时段只留痕不发送。
     # 返回 True 是刻意的——调用方据此写去重留痕，下一轮不会重试/误报推送失败；
@@ -324,6 +667,30 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
         _ledger(source or "state", "suppressed", True, title)
         logger.info(f"[notify] state 交易时段抑制（盘前/盘后汇总）: {title}")
         return True, "suppressed:state-in-session"
+
+    if _policy_applies(source, category, title, priority):
+        prio = _resolve_priority(category, source, title, priority)
+        if prio == PRIORITY_CRITICAL:
+            # 紧急类只在客户端总上限处拦下（给平台 200 次留余量），落 spool 待重放
+            limit = daily_request_limit()
+            if limit > 0 and _budget_used() >= limit:
+                saved = spool_write(title, content, source=source,
+                                    reason="daily_request_budget_hard_cap")
+                _ledger(source, "spool" if saved else "none", False, title)
+                logger.warning(
+                    f"[notify] 今日 pushplus 请求已达客户端上限 {limit}，"
+                    f"紧急消息暂存 spool: {title}")
+                return False, ("spool" if saved else "none")
+        else:
+            reason = ""
+            if _state_suppressed_now():
+                reason = "in-session"
+            elif not _normal_budget_available():
+                reason = "daily-budget"
+            if reason and deferred_enqueue(title, content, source=source):
+                _ledger(source, "deferred", True, title)
+                logger.info(f"[notify] 非紧急消息暂存收盘汇总({reason}): {title}")
+                return True, f"deferred:{reason}"
 
     if send_pushplus(title, content):
         _ledger(source, "pushplus", True, title)
@@ -342,4 +709,6 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
 
 
 __all__ = ["send_pushplus", "send_webhook", "send_notify",
-           "spool_write", "spool_pending", "spool_stats", "SPOOL_DIR"]
+           "spool_write", "spool_pending", "spool_stats", "SPOOL_DIR",
+           "daily_request_limit", "critical_reserve",
+           "flush_deferred_digest", "deferred_enqueue", "deferred_pending"]

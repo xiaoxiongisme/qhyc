@@ -164,6 +164,17 @@ def _alert_check_job() -> None:
     except Exception as e:
         logger.exception(f"[scheduler] alert check failed: {e}")
 
+    # CL-20261228-18：收盘后把盘中被拦下的非紧急消息合并为一条汇总发送。
+    # 无积压或仍在交易时段 → 0 请求直接返回；失败不影响告警巡检本身。
+    try:
+        from app.notify.pushplus import flush_deferred_digest as _flush_deferred
+
+        frep = _flush_deferred()
+        if frep.get("flushed"):
+            logger.info(f"[scheduler] 收盘汇总已发送: {frep}")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[scheduler] 收盘汇总失败（不影响告警巡检）: {e}")
+
 
 def _push_spool_replay_job() -> dict:
     """推送 spool 信箱重放（CL-20261129-11）。
