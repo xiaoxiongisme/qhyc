@@ -98,6 +98,14 @@ def _mask_first_cumulative(rows: list[dict]) -> int:
             continue
         grp.sort(key=lambda r: r["ts"])
         first = grp[0]
+        # CL-20261228-14：--full-window 的 rows 起点是 3 天前夜盘，窗口首日
+        # 的 rn=1 并非「休市后日盘首根」。只检查上海时间 09:01 的日盘首根，
+        # 避免把夜盘首分钟误标为跨休市累计量（CL-20261228-11 锚点 65 根全为 09:01）。
+        fts = first["ts"]
+        fhm = (fts.astimezone(_SH_TZ).strftime("%H:%M")
+               if hasattr(fts, "astimezone") else "")
+        if fhm != "09:01":
+            continue
         vols = sorted(float(r.get("volume") or 0) for r in grp[1:])
         med = vols[len(vols) // 2]
         tot = sum(float(r.get("volume") or 0) for r in grp)
@@ -481,6 +489,10 @@ class MinuteCollector:
                 where=and_(
                     _MINUTE_BAR.c.src == ex.src,
                     _MINUTE_BAR.c.ts >= func.now() - text("INTERVAL '7 days'"),
+                    # CL-20261228-14：3 天窗口幂等重采不得把已剔除的首根累计量写回
+                    # （CL-20261228-11 防线保护；is_distinct_from 对 NULL 为真）。
+                    _MINUTE_BAR.c.caliber_vol.is_distinct_from(
+                        "first_cumulative_excluded"),
                     diff,
                 ),
             )

@@ -1984,6 +1984,37 @@ def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
         if needle not in src:
             bad.append(f"采集侧缺 {needle}")
     static_ok = not bad
+    # CL-20261228-14：3 天窗口幂等重采的两道保护不得回退——
+    # ① _mask_first_cumulative 只检日盘 09:01 首根，避免 full-window 起点夜盘误判；
+    # ② _upsert 的 ON CONFLICT 不得覆盖已剔除首根标记；
+    # ③ 收盘后重采任务必须在作业字典登记且未停。
+    import ast as _ast
+    tree = _ast.parse(src)
+    has_0901 = any(
+        isinstance(n, _ast.Compare)
+        and any(isinstance(c, _ast.Constant) and c.value == "09:01" for c in n.comparators)
+        for n in _ast.walk(tree)
+    )
+    has_excl_guard = any(
+        isinstance(n, _ast.Call)
+        and isinstance(n.func, _ast.Attribute)
+        and n.func.attr == "is_distinct_from"
+        and any(isinstance(a, _ast.Constant) and a.value == "first_cumulative_excluded"
+                for a in n.args)
+        for n in _ast.walk(tree)
+    )
+    reclaim = c.rows("""
+        SELECT enabled, expected_gap_days FROM ops.scheduled_task
+        WHERE task_id = 'cron_reclaim_3d_minute_revision'
+    """) or []
+    reclaim_ok = (bool(reclaim) and bool(reclaim[0][0])
+                  and reclaim[0][1] is not None)
+    if not has_0901:
+        bad.append("缺 full-window 首根 09:01 限定")
+    if not has_excl_guard:
+        bad.append("缺 _upsert 首根剔除标记保护")
+    if not reclaim_ok:
+        bad.append("cron_reclaim_3d_minute_revision 未在字典启用")
     n_bad = c.scalar("""
         WITH b AS (
           SELECT symbol, (ts AT TIME ZONE 'Asia/Shanghai')::date AS d, volume,
@@ -2009,4 +2040,7 @@ def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
     """)
     if n_bad:
         bad.append(f"近7天仍有 {n_bad} 个未剔除的累计量首根")
-    return (not bad), label, f"未剔除首根={n_bad} / 源头防线={static_ok}", "; ".join(bad)
+    return (not bad), label, (
+        f"未剔除首根={n_bad} / 源头防线={static_ok} / "
+        f"重采保护={has_0901 and has_excl_guard} / 重采调度={reclaim_ok}"
+    ), "; ".join(bad)
