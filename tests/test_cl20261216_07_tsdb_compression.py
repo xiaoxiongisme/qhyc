@@ -36,5 +36,5 @@ def test_tsdb_compression_guard_checks_stale_chunks_and_status():
 def test_compose_raises_max_worker_processes_for_timescale():
     yml = (_REPO / "docker-compose.cloud.yml").read_text(encoding="utf-8")
     assert "-cmax_worker_processes=24" in yml
-    # 内存上限仍是 5g（CL-20261216-01）
-    assert "DB_MEM_LIMIT:-5g" in yml
+    # 内存上限 6g（CL-20261216-01 曾 4g->5g；CL-20261228-01 盘中并发 OOM 再 5g->6g）
+    assert "DB_MEM_LIMIT:-6g" in yml
