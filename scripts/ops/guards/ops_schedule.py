@@ -939,8 +939,19 @@ def _c_health_ready_ratio(c: Ctx) -> tuple[bool, str, str, str]:
     bad: list[str] = []
     if "settings.main_contracts" not in src:
         bad.append("未从配置目标品种构造分子（仍可能取全库）")
-    if "WHERE symbol IN :targets" not in src or 'bindparam("targets", expanding=True)' not in src:
+    # CL-20261228-13：从 AST 字符串常量提取 daily_bar SQL，避免脆弱的逐行字符串
+    # 匹配；同时钉住时间剪枝，防 /health 8~9s 超时（S2 回执探针）回归。
+    import ast as _ast
+    sql_literals = [
+        n.value for n in _ast.walk(_ast.parse(src))
+        if isinstance(n, _ast.Constant) and isinstance(n.value, str)
+        and "daily_bar" in n.value
+    ]
+    if not any(("symbol IN :targets" in s or "symbol = ANY(:targets)" in s)
+               for s in sql_literals):
         bad.append("未用目标品种集过滤 daily_bar")
+    if not any("trade_date >= :cutoff" in s for s in sql_literals):
+        bad.append("缺 trade_date >= :cutoff 时间剪枝（CL-20261228-13）")
     if "WHERE symbol LIKE '%888'" in src:
         bad.append("残留全库 888 口径（分子会被历史符号抬高）")
     # 运行时核对：比率必须在 [0,1]，且目标全量覆盖时等于 1.0。
