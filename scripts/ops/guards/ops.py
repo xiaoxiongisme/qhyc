@@ -1903,15 +1903,19 @@ def _c_l0_replay_bounded(c: Ctx) -> tuple[bool, str, str, str]:
             obs.append("交易日窗口=不可用")
         else:
             r = c.rows(
-                "SELECT coalesce(max(max_lookback_bars), 0), "
+                "SELECT coalesce(max(max_lookback_bars) FILTER "
+                "(WHERE extra->>'full_window' IS DISTINCT FROM 'true'), 0), "
+                "       coalesce(max(max_lookback_bars) FILTER "
+                "(WHERE extra->>'full_window' = 'true'), 0), "
                 "       coalesce(sum(n_candidates), 0), count(*) "
                 "FROM ops.l0_ingest_audit "
                 f"WHERE chain='continuous' AND ({_L0_SESSION_DAY_SQL}) = :d",
                 d=d,
             )
-            mx, n_cand, n_runs = (tuple(r[0]) if r else (0, 0, 0))
+            mx, mx_full, n_cand, n_runs = (tuple(r[0]) if r else (0, 0, 0, 0))
             obs.append(
-                f"目标交易日={d} 最大单品种候选={mx} 候选总数={n_cand} 轮次={n_runs}")
+                f"目标交易日={d} 实时最大候选={mx} 全窗口重采最大={mx_full} "
+                f"候选总数={n_cand} 轮次={n_runs}")
         obs.append(f"配置上限={limit}")
         if int(n_runs or 0) == 0:
             bad.append("目标交易日无 continuous 采集审计（护栏可能从未运行）")
@@ -1919,6 +1923,10 @@ def _c_l0_replay_bounded(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append("目标交易日候选行数恒为 0（采集空转）")
         if int(mx or 0) > limit + 5:
             bad.append(f"实时窗口未被裁切：实测 {mx} 根 > 上限 {limit}+5")
+        # CL-20261228-14：收盘后 3 天窗口幂等重采是合法全窗口链路，但不能
+        # 突破新浪 period=1 的 1023 根物理上限；实时链路 120+5 门槛不放宽。
+        if int(mx_full or 0) > 1023 + 5:
+            bad.append(f"全窗口重采突破 1023 根源上限：{mx_full}")
 
         root = Path(__file__).resolve().parents[2]
         mc = (root / "app" / "ingest" / "minute_collector.py").read_text(

@@ -285,6 +285,9 @@ class MinuteCollector:
             "total": len(results),
             "bars_limit": realtime_bars_limit(),
             "guard_failed": bool(self._guard.get("guard_failed")),
+            # CL-20261228-14：区分实时裁切链路与收盘后 3 天窗口幂等重采，
+            # 让 OPS-L0-REPLAY-BOUNDED 对两者分别断言，不混在同一 120 根上限里。
+            "full_window": bool(full_window),
         }
         record_ingest_audit("continuous", self._guard, extra)
         # CL-20261226-06：旁路落取数元数据（独立事务，失败不影响采集）。
