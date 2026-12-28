@@ -218,6 +218,7 @@ GUARD_META: dict[str, GuardMeta] = {
     'OPS-PGDATA-BIND-MOUNT': GuardMeta("WIRING", dual_run_pytest=True),
     'OPS-PLF-MI-AUTO-WIRED': GuardMeta("INVARIANT"),
     'OPS-PUSH-DELIVERY-HEALTHY': GuardMeta("INVARIANT"),
+    'OPS-PG-MEM-CALIBER': GuardMeta("INVARIANT"),  # CL-20261228-01
     'OPS-PUSH-GUARD-R3': GuardMeta("INVARIANT"),
     'OPS-PUSH-PNL-WIRED': GuardMeta("WIRING", dual_run_pytest=True),
     'OPS-PUSH-QUOTA': GuardMeta("WIRING", dual_run_pytest=True),
