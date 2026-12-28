@@ -779,32 +779,46 @@ def _c_cross_tf_chunk_prune(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_factor_stats_healthy(c: Ctx) -> tuple[bool, str, str, str]:
-    """因子表 UPSERT 高频写，统计陈旧会让 autovacuum 阈值失效。
+    """因子表统计健康（死元组占比 / 分析新鲜度 / 表级 autovacuum 参数）。
 
-    2026-12-16 实证：l2_adj.factor_value 真实 282 万行，但
-    pg_stat_user_tables.n_live_tup 漂到 3421、n_dead_tup 累到 12 万，
-    autovacuum 按 50+0.2*3421 算阈值永远触不到，从未 VACUUM/ANALYZE。
-    VACUUM ANALYZE 后 n_live 恢复 282 万、死元组归零、表仅读写 1 页（无真实臈胀）——
-    根因是统计失真而非物理臈胀。此守卫监控死元组占比与
-    统计时间，避免再次静默退化（warn 级：潜在风险非当前故障）。
+    ★ CL-20261216-15（2026-12-16）：l2_adj.factor_value 真实 282 万行，但
+      pg_stat_user_tables.n_live_tup 漂到 3421、n_dead_tup 累到 12 万，
+      autovacuum 按 50+0.2*3421 算阈值永远触不到，从未 VACUUM/ANALYZE。
+      VACUUM ANALYZE 后 n_live 恢复 282 万、死元组归零 —— 那次只治了标。
+    ★ CL-20261228-15（2026-12-28）复发根因在**阈值本身**：
+      autovacuum 的 vacuum 阈值 = threshold + scale_factor * pg_class.reltuples
+      （2.83M 行 → 默认 0.2 = 56.6 万死元组；该表日更 ~1 万行要 56 天才清一次，
+      实测 autovacuum_count=0 / last_autovacuum 空）；且 pg_stat 的 n_live_tup 被
+      统计重置清成 424 时，6448/(424+6448)=93.8% 是**假读数**（真实
+      dead/(reltuples+dead)=6448/2.84M=0.23%）。现分母用 reltuples 兜底，
+      并断言表级 autovacuum 参数仍在（migrations/146，防回退默认 0.2）。
     """
     label = '因子表统计健康（死元组占比与分析新鲜度）'
     bad: list[str] = []
     obs: list[str] = []
     try:
         row = c.rows(
-            "SELECT n_live_tup, n_dead_tup, last_analyze, last_autoanalyze "
-            "FROM pg_stat_user_tables "
-            "WHERE schemaname='l2_adj' AND relname='factor_value'")
+            "SELECT s.n_live_tup, s.n_dead_tup, s.last_analyze, s.last_autoanalyze, "
+            "       coalesce(c.reltuples, 0)::bigint, "
+            "       coalesce(array_to_string(c.reloptions, ','), '') "
+            "FROM pg_stat_user_tables s JOIN pg_class c ON c.oid = s.relid "
+            "WHERE s.schemaname='l2_adj' AND s.relname='factor_value'")
         if not row:
             return False, label, "统计缺失", "找不到 l2_adj.factor_value 统计行"
-        live, dead, la, loaa = row[0]
-        live, dead = int(live or 0), int(dead or 0)
-        tot = live + dead
+        live, dead, la, loaa, reltuples, opts = row[0]
+        live, dead, reltuples = int(live or 0), int(dead or 0), int(reltuples or 0)
+        # 分母取 reltuples 兜底：pg_stat 的 n_live_tup 被统计重置清零后极小，
+        # 单用它会把 0.23% 的真实死元组占比夸大成 93.8%（2026-12-28 实证）。
+        base = max(live, reltuples)
+        tot = base + dead
         ratio = dead / tot if tot else 0.0
-        obs.append(f"死元组 {dead}/{tot}={ratio:.1%}")
-        if ratio > 0.2 and dead > 50000:
-            bad.append(f"死元组占比 {ratio:.1%} 超过 20%（{dead} 行），需 VACUUM ANALYZE")
+        obs.append(f"死元组 {dead}/{tot}={ratio:.1%} (reltuples={reltuples})")
+        # 表级阈值必须存在（migrations/146）：0.002*2.83M+1000≈6.7k，默认 0.2=56.6 万。
+        if ("autovacuum_vacuum_scale_factor=" not in opts
+                or "autovacuum_analyze_scale_factor=" not in opts):
+            bad.append("表级 autovacuum 参数缺失（migrations/146 未应用或回退默认 0.2）")
+        if ratio > 0.05 or dead > 50000:
+            bad.append(f"死元组 {dead} 超过健康线（占比 {ratio:.1%} 或 dead>50000）")
         last = max((x for x in (la, loaa) if x is not None), default=None)
         obs.append(f"last_analyze={last}")
         if last is None:

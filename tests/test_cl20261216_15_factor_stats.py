@@ -28,6 +28,9 @@ def test_factor_stats_guard_caliber():
     assert "n_live_tup" in fn and "n_dead_tup" in fn
     assert "last_analyze" in fn and "last_autoanalyze" in fn
     # 双条件：死元组占比 + 分析新鲜度，任一退化即告警
-    assert "ratio > 0.2" in fn
+    # CL-20261228-15：占比改为以 reltuples 兜底的真分母，阈值 5%
+    assert "ratio > 0.05" in fn
     assert "dead > 50000" in fn
+    assert "reltuples" in fn
+    assert "autovacuum_vacuum_scale_factor=" in fn
     assert ".days > 7" in fn
