@@ -1,11 +1,11 @@
 """健康检查 + 数据就绪门控（R3①）"""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 from fastapi import APIRouter
 from app.core.timefmt import utc_iso_z
-from sqlalchemy import bindparam, text
+from sqlalchemy import text
 
 from app import __version__
 from app.core.config import get_settings
@@ -36,6 +36,13 @@ def _readiness() -> dict:
             if not targets:
                 ready_symbols, latest = 0, None
             else:
+                # CL-20261228-13：无时间下界的 `symbol IN :targets` 在 daily_bar
+                # 29 个 chunk 上生成 53×N 的 Append 计划，实测 API 侧稳定 8~9s，
+                # 超过 S2 回执守卫 8s 探针与 cloudflared 源站超时（/health 200 但
+                # 隧道日志 context canceled）。readiness 只关心「近 max_lag_days
+                # 内是否就绪」，加 14 天冗余的时间剪枝后结果逐位一致、耗时 0.02s。
+                cutoff = date.today() - timedelta(
+                    days=int(settings.yaml.readiness.max_lag_days) + 14)
                 row = conn.execute(
                     text(
                         """
@@ -44,12 +51,13 @@ def _readiness() -> dict:
                         FROM (
                             SELECT symbol, max(trade_date) AS maxd
                             FROM daily_bar
-                            WHERE symbol IN :targets
+                            WHERE symbol = ANY(:targets)
+                              AND trade_date >= :cutoff
                             GROUP BY symbol
                         ) t
                         """
-                    ).bindparams(bindparam("targets", expanding=True)),
-                    {"targets": targets},
+                    ),
+                    {"targets": targets, "cutoff": cutoff},
                 ).one()
                 ready_symbols, latest = int(row[0] or 0), row[1]
             lag_days = (
