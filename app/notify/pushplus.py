@@ -81,7 +81,16 @@ def _post_json(url: str, payload: dict, timeout: int = 10) -> tuple[bool, str]:
         return False, f"{type(e).__name__}: {e}"
 
 
-def _send_pushplus_once(key: str, title: str, content: str) -> bool:
+def _send_pushplus_once(key: str, title: str, content: str) -> tuple[bool, str, str, bool]:
+    """发起**一次**真实 pushplus HTTP 请求。
+
+    CL-20261229-02：返回 (ok, code, detail, transient)——
+      · ok=True → code=""；
+      · transient=True → 网络/HTTP 异常或未识别错误，可重试（并由状态机退避熔断）；
+      · transient=False → 平台明确业务错误码（900/999/903/905/404/888…），重试
+        只会再烧一次请求额度、并加重账号限制，必须交给状态机暂停。
+    调用方必须先过 ``_channel_try_reserve()`` 门控；本函数只做一次请求与记账。
+    """
     # CL-20261228-18：pushplus 按「请求次数」计日额度，失败/被拒请求同样计次，
     # 因此计数点必须在**每次真实 HTTP 请求前**（含重试），而不是在消息成功时。
     _budget_consume()
@@ -93,23 +102,45 @@ def _send_pushplus_once(key: str, title: str, content: str) -> bool:
     }
     ok, body = _post_json(_ENDPOINT, payload)
     if not ok:
-        logger.warning(f"[pushplus] HTTP 失败: {body[:200]}")
-        return False
+        logger.warning(f"[pushplus] HTTP/网络失败: {body[:200]}")
+        _channel_record_result(False, code="net", detail=body)
+        return False, "net", body, True
     try:
         js = json.loads(body)
     except Exception:
         logger.warning(f"[pushplus] 响应非 JSON: {body[:200]}")
-        return False
+        _channel_record_result(False, code="badjson", detail=body)
+        return False, "badjson", body, True
     # pushplus 成功返回 code=200（部分镜像返回 0），其余为错误码
     if js.get("code") in (200, 0):
-        return True
-    logger.warning(f"[pushplus] 推送返回错误 code={js.get('code')} msg={js.get('msg')}")
-    return False
+        _channel_record_result(True)
+        return True, "", "", False
+    code = str(js.get("code"))
+    data = js.get("data")
+    detail = data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
+    detail = (detail or "")[:300]
+    # 官方返回码文档明确要求同时看 msg 与 data（999 的具体原因只在 data 里）
+    logger.warning(
+        f"[pushplus] 推送返回错误 code={code} msg={js.get('msg')} data={detail[:160]}")
+    transient = code not in _PERMANENT_CODES
+    _channel_record_result(False, code=code,
+                           detail=f"{js.get('msg')}|{detail}")
+    return False, code, detail, transient
 
 
 def send_pushplus(title: str, content: str, token: str | None = None,
                   retries: int = 1) -> bool:
-    """推送一条消息到微信（pushplus）。失败自动重试 `retries` 次。返回是否成功。"""
+    """推送一条消息到微信（pushplus）。返回是否成功。
+
+    CL-20261229-02 约定变化：
+      1) 每次真实请求前先过通道门控（``_channel_try_reserve``）：通道暂停中或
+         60s 滑窗已满 → **不发起请求、不消耗平台额度**（返回 False，由调用方
+         落 spool / 收盘汇总）；
+      2) 客户端每日总上限在本函数统一拦截——任何直调 ``send_pushplus`` 的脚本
+         都逃不出去，到达 ``daily_request_limit()`` 后 0 请求返回 False；
+      3) 只对瞬态错误重试；900/999 等平台业务错误不重试并触发通道暂停
+         （重试只会加重账号限制——官方返回码文档原话）。
+    """
     key = token or get_settings().pushplus_token
     if not key:
         logger.warning(
@@ -118,12 +149,26 @@ def send_pushplus(title: str, content: str, token: str | None = None,
         )
         return False
 
+    limit = daily_request_limit()
+    if limit > 0 and _budget_used() >= limit:
+        logger.warning(
+            f"[pushplus] 已达客户端日请求上限 {limit}，跳过发送（0 请求）: {title[:60]}")
+        return False
+
     for attempt in range(retries + 1):
-        if _send_pushplus_once(key, title, content):
+        allowed, why = _channel_try_reserve()
+        if not allowed:
+            logger.warning(
+                f"[pushplus] 通道门控拦截（0 请求{why}）: {title[:60]}")
+            return False
+        ok, _code, _detail, transient = _send_pushplus_once(key, title, content)
+        if ok:
             logger.info(f"[pushplus] 推送成功: {title}")
             return True
+        if not transient:
+            break
         if attempt < retries:
-            time.sleep(1.5)  # 短暂退避后重试（网络抖动/限流）
+            time.sleep(1.5)  # 仅瞬态错误重试（网络抖动）；业务错重试只会加重限制
     logger.warning(f"[pushplus] 重试 {retries} 次后仍失败: {title}")
     return False
 
@@ -422,6 +467,222 @@ def _normal_budget_available() -> bool:
     return _budget_used() < max(0, limit - reserve)
 
 
+# ===========================================================================
+# CL-20261229-02：pushplus 通道状态机（平台限频/受限时的客户端治理）
+#
+# 12-28/29 实测（一手证据见 CL-20261229-02 台账）：
+#   · 20:10 起推送全部 code=900（账号当日请求额度耗尽，平台按自然日重置）；
+#   · 00:02 日额度重置后 spool 重放 3 秒内连发 17 条 → 前 5 条成功，第 6 条起
+#     全部 code=999（平台每分钟 5 次上限）；
+#   · 旧 send_pushplus 对任何失败都「1.5s 后立即重试 1 次」——每次重试又是一次
+#     计次请求（pushplus 失败也计次），越限越重试、越重试越限；
+#   · 旧 spool 重放在通道不可用时每 10 分钟逐条重放全部积压并 exit 1 → 调度
+#     流水记 failed → CRIT「调度作业失败」→ 自己又落 spool → 正反馈（近 4h 17 次）。
+#
+# 治理：所有真实 pushplus HTTP 请求前必须过 _channel_try_reserve()：
+#   1) paused_until > now → 拒绝（0 请求、0 额度消耗）。900 暂停到次日 00:00:30；
+#      903/905 暂停 6h（需人工）；999 频率/相同内容 → 暂停 60s；其余 999/404/888
+#      → 600s；网络/5xx 等瞬态：连续失败 ≥2 次才熔断，指数退避 60s→120s…≤1800s；
+#   2) 60s 滑窗请求数 ≥ PUSH_MINUTE_REQUEST_LIMIT（默认 4 < 平台 5）→ 拒绝；
+#   3) 每日总上限在 send_pushplus 统一拦截（含绕过 send_notify 的直调脚本）。
+# 响应成功后清零连续失败并清空暂停。DB 不可用一律放行（治理设施故障不得阻断推送）。
+# ===========================================================================
+_CHANNEL = "pushplus"
+
+#: 平台明确业务错误码：重试无意义（继续请求只会加重账号限制 / 白烧额度）
+_PERMANENT_CODES = frozenset({
+    "900", "903", "905", "999", "404", "888", "401", "403", "805",
+})
+
+
+def minute_request_limit() -> int:
+    """pushplus 每分钟请求上限（客户端留余量，平台实测 5 次/分）。"""
+    return max(1, _env_int("PUSH_MINUTE_REQUEST_LIMIT", 4))
+
+
+def _channel_state_read() -> dict | None:
+    """读 pushplus 通道状态；DB 不可用返回 None（调用方按放行处理）。"""
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        with get_engine().connect() as conn:
+            r = conn.execute(text("""
+                SELECT paused_until, pause_reason, consecutive_failures,
+                       last_error_code, last_error_detail, last_failure_at,
+                       last_success_at, win_started_at, win_count
+                FROM ops.push_channel_state WHERE channel = :ch
+            """), {"ch": _CHANNEL}).first()
+        if not r:
+            return None
+        return {
+            "paused_until": r[0], "pause_reason": r[1] or "",
+            "consecutive_failures": int(r[2] or 0),
+            "last_error_code": r[3] or "", "last_error_detail": r[4] or "",
+            "last_failure_at": r[5], "last_success_at": r[6],
+            "win_started_at": r[7], "win_count": int(r[8] or 0),
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"[pushplus] 通道状态读取失败({type(exc).__name__})，放行: {str(exc)[:100]}")
+        return None
+
+
+def channel_status(now: datetime | None = None) -> dict:
+    """通道当前是否暂停（供 spool 重放 / 告警巡检 / 守卫读取）。"""
+    st = _channel_state_read()
+    ref = now or datetime.now(timezone.utc)
+    if not st:
+        return {"channel": _CHANNEL, "paused": False, "reason": "",
+                "paused_until": None, "consecutive_failures": 0,
+                "last_error_code": "", "state": "unavailable-or-empty"}
+    pu = st.get("paused_until")
+    paused = bool(pu and pu > ref)
+    return {
+        "channel": _CHANNEL, "paused": paused,
+        "reason": st.get("pause_reason") or "",
+        "paused_until": pu.isoformat() if pu else None,
+        "consecutive_failures": st.get("consecutive_failures", 0),
+        "last_error_code": st.get("last_error_code", ""),
+        "state": "paused" if paused else "active",
+    }
+
+
+def _channel_try_reserve(limit: int | None = None) -> tuple[bool, str]:
+    """原子检查暂停 + 占用 60s 滑窗的一个请求名额。返回 (是否放行, 拒绝原因)。
+
+    未放行时**不得**发起真实 HTTP 请求（平台不计次、不消耗额度）。
+    DB 不可用 → 放行（旁路铁律）。
+    """
+    lim = int(limit if limit is not None else minute_request_limit())
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        with get_engine().begin() as conn:
+            r = conn.execute(text("""
+                INSERT INTO ops.push_channel_state
+                    (channel, win_started_at, win_count, updated_at)
+                VALUES (:ch, now(), 1, now())
+                ON CONFLICT (channel) DO UPDATE SET
+                    win_started_at = CASE
+                        WHEN ops.push_channel_state.win_started_at IS NULL
+                          OR ops.push_channel_state.win_started_at
+                             <= now() - interval '60 seconds'
+                        THEN now()
+                        ELSE ops.push_channel_state.win_started_at END,
+                    win_count = CASE
+                        WHEN ops.push_channel_state.win_started_at IS NULL
+                          OR ops.push_channel_state.win_started_at
+                             <= now() - interval '60 seconds'
+                        THEN 1
+                        ELSE ops.push_channel_state.win_count + 1 END,
+                    updated_at = now()
+                WHERE (ops.push_channel_state.paused_until IS NULL
+                       OR ops.push_channel_state.paused_until <= now())
+                  AND (ops.push_channel_state.win_started_at IS NULL
+                       OR ops.push_channel_state.win_started_at
+                          <= now() - interval '60 seconds'
+                       OR ops.push_channel_state.win_count < :lim)
+                RETURNING win_count
+            """), {"ch": _CHANNEL, "lim": lim}).first()
+            if r:
+                return True, ""
+            deny = conn.execute(text("""
+                SELECT (paused_until IS NOT NULL AND paused_until > now()),
+                       coalesce(pause_reason, '')
+                FROM ops.push_channel_state WHERE channel = :ch
+            """), {"ch": _CHANNEL}).first()
+        if deny is not None and deny[0]:
+            return False, f"，通道暂停中（{deny[1]}）"
+        return False, f"，60s 滑窗请求数已达上限 {lim}"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"[pushplus] 通道门控不可用({type(exc).__name__})，放行: {str(exc)[:100]}")
+        return True, ""
+
+
+def _pause_plan(code: str, detail: str, prev_failures: int,
+                now: datetime | None = None) -> tuple[int, str]:
+    """纯决策：按返回码与已连续失败次数给出 (暂停秒数, 原因标签)。"""
+    ref = now or datetime.now(_CST)
+    if code == "900":
+        # 平台按自然日重置额度；次日 00:00:30 后再放行一次探测（仍 900 会再停一天）
+        nxt = (ref + timedelta(days=1)).replace(
+            hour=0, minute=0, second=30, microsecond=0)
+        return max(60, int((nxt - ref).total_seconds())), "code=900 账号请求受限(当日额度用尽)"
+    if code in ("903", "905"):
+        return 6 * 3600, f"code={code} 令牌/实名异常(需人工处理)"
+    if code == "999":
+        if any(k in (detail or "") for k in ("频繁", "频率", "过快", "相同", "相同内容")):
+            return 60, f"code=999 平台限频/重复内容({detail[:60]})"
+        return 600, f"code=999 服务端验证错误({detail[:60]})"
+    if code in ("404", "888", "401", "403", "805"):
+        return 600, f"code={code} 平台拒绝({detail[:60]})"
+    # 瞬态（网络 / HTTP 非 2xx / 未识别）：连续失败 2 次才熔断，指数退避
+    fails = int(prev_failures) + 1
+    if fails <= 1:
+        return 0, f"瞬态失败 {code}({detail[:60]})"
+    pause = min(1800, 60 * (2 ** (fails - 2)))
+    return pause, f"连续 {fails} 次瞬态失败 {code}({detail[:60]})"
+
+
+def _channel_record_result(ok: bool, code: str = "", detail: str = "") -> None:
+    """记录一次真实请求的结果：成功清零；失败按码暂停/退避（写库跨进程生效）。"""
+    try:
+        from sqlalchemy import text
+
+        from app.core.db import get_engine
+
+        if ok:
+            with get_engine().begin() as conn:
+                conn.execute(text("""
+                    INSERT INTO ops.push_channel_state
+                        (channel, paused_until, pause_reason, consecutive_failures,
+                         last_success_at, updated_at)
+                    VALUES (:ch, NULL, '', 0, now(), now())
+                    ON CONFLICT (channel) DO UPDATE SET
+                        paused_until = NULL, pause_reason = '',
+                        consecutive_failures = 0,
+                        last_success_at = now(), updated_at = now()
+                """), {"ch": _CHANNEL})
+            return
+        st = _channel_state_read() or {}
+        prev = int(st.get("consecutive_failures", 0) or 0)
+        pause, reason = _pause_plan(code, detail, prev)
+        with get_engine().begin() as conn:
+            conn.execute(text("""
+                INSERT INTO ops.push_channel_state
+                    (channel, paused_until, pause_reason, consecutive_failures,
+                     last_error_code, last_error_detail, last_failure_at, updated_at)
+                VALUES (:ch,
+                        CASE WHEN :pause > 0
+                             THEN now() + (:pause * interval '1 second')
+                             ELSE NULL END,
+                        :reason, 1, :code, :detail, now(), now())
+                ON CONFLICT (channel) DO UPDATE SET
+                    paused_until = CASE WHEN :pause > 0
+                        THEN GREATEST(
+                            coalesce(ops.push_channel_state.paused_until, now()),
+                            now() + (:pause * interval '1 second'))
+                        ELSE ops.push_channel_state.paused_until END,
+                    pause_reason = CASE WHEN :pause > 0
+                        THEN :reason
+                        ELSE ops.push_channel_state.pause_reason END,
+                    consecutive_failures =
+                        ops.push_channel_state.consecutive_failures + 1,
+                    last_error_code = :code,
+                    last_error_detail = :detail,
+                    last_failure_at = now(), updated_at = now()
+            """), {"ch": _CHANNEL, "pause": int(pause), "reason": reason,
+                   "code": str(code)[:32], "detail": str(detail)[:300]})
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            f"[pushplus] 通道状态写入失败({type(exc).__name__})，继续: {str(exc)[:100]}")
+
+
 def _resolve_priority(category: str = "", source: str = "", title: str = "",
                       priority: str = "") -> str:
     """优先级判定：显式 priority > CRIT 标题 > 交易信号来源/category > 其余。"""
@@ -710,5 +971,6 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
 
 __all__ = ["send_pushplus", "send_webhook", "send_notify",
            "spool_write", "spool_pending", "spool_stats", "SPOOL_DIR",
-           "daily_request_limit", "critical_reserve",
+           "daily_request_limit", "critical_reserve", "minute_request_limit",
+           "channel_status",
            "flush_deferred_digest", "deferred_enqueue", "deferred_pending"]

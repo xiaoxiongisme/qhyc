@@ -1038,6 +1038,39 @@ def _check_push_fallback(session, cfg: AlertConfig) -> list[dict]:
                      "告警链路已接线，填入 URL 即自动降级生效；见 CL-20261110-06。")}]
 
 
+def _check_push_channel(session, cfg: AlertConfig) -> list[dict]:
+    """推送通道状态机是否处于暂停（CL-20261229-02）。
+
+    通道受限时（code=900 当日额度用尽 / 999 平台限频 / 903 令牌失效）客户端
+    进入暂停期，期间不发起真实请求（0 额度消耗），积压落 spool 待恢复补发。
+    这里把「暂停中 + 积压条数」报成**单条**稳定 finding（指纹只随 key/level
+    变化，不会每轮重推）；恢复后由 spool 重放把此消息补发，替代旧版每 10 分钟
+    一条 CRIT「调度作业失败: push_spool_replay」的告警风暴。
+    """
+    try:
+        r = session.execute(text("""
+            SELECT paused_until, coalesce(pause_reason, ''),
+                   (paused_until IS NOT NULL AND paused_until > now())
+            FROM ops.push_channel_state WHERE channel = 'pushplus'
+        """)).first()
+    except Exception:  # noqa: BLE001 —— 表未建/不可读时不误报，由守卫兜底
+        return []
+    if not r or not r[2]:
+        return []
+    pending = 0
+    try:
+        from app.notify.pushplus import spool_stats
+
+        pending = int(spool_stats().get("pending", 0) or 0)
+    except Exception:  # noqa: BLE001
+        pass
+    until = (r[0].astimezone(CST).strftime("%m-%d %H:%M:%S") if r[0] else "?")
+    return [{"key": "pushpaused", "level": "WARN",
+             "msg": ("pushplus 通道受限暂停至 {0}（{1}）：暂停期间不发起真实请求，"
+                     "spool 积压 {2} 条将在恢复后自动补发").format(
+                         until, (r[1] or "")[:80], pending)}]
+
+
 def _offsite_age_days(st: dict) -> int:
     """异地备份年龄（天）：0 是真实值必须保留，仅缺失/None/非法值回落 999。"""
     v = st.get("offsite_age_days")
@@ -1151,6 +1184,16 @@ def _check_push_silence(session, cfg: AlertConfig) -> list[dict]:
 # ---------------------------------------------------------------------------
 # 汇总与推送
 # ---------------------------------------------------------------------------
+
+def _digest_queued(ok: bool, note: str) -> bool:
+    """告警摘要是否已「送达或安全托管」——送达 / 落 spool / 入收盘汇总队列 / 抑制。
+
+    CL-20261229-03：落 spool 与 deferred 都是安全托管（会由重放/汇总补发），
+    必须写指纹，否则通道受限期间每轮巡检都会重算摘要、各落一份新快照。
+    """
+    return (bool(ok) or str(note) == "spool"
+            or str(note).startswith(("deferred", "suppressed")))
+
 
 def send_alert(title: str, content: str, cfg: AlertConfig | None = None,
                key: str = "") -> tuple[bool, str]:
@@ -1651,6 +1694,8 @@ def check_all(session=None, cfg: AlertConfig | None = None) -> dict:
         findings += _check_push_silence(session, cfg)
         # CL-20261112-06 P1：备用通道单点与备份容量炸弹，从无声改为可告警。
         findings += _check_push_fallback(session, cfg)
+        # CL-20261229-02：推送通道暂停（受限）状态单条告警
+        findings += _check_push_channel(session, cfg)
         findings += _check_backup_capacity(session, cfg)
         # CL-20261129-08：池化门控模型方向准确率漂移（监控告警，不干预交易）
         findings += _check_gate_model_drift(session, cfg)
@@ -1676,7 +1721,10 @@ def check_all(session=None, cfg: AlertConfig | None = None) -> dict:
             # 不再传 key="digest"：冷却交给状态指纹，避免状态真变化时被 1800s
             # 冷却误挡（两套限流叠加会漏掉新出现的异常）。
             ok, note = send_alert(title, content, cfg)
-            if ok:
+            # CL-20261229-03：消息已安全落 spool / 收盘汇总队列（阈值内）也算「已接管」，
+            # 必须写指纹——否则通道受限期间每轮巡检都重算摘要并再落一份新快照
+            # （12-28 实证 20:50–22:10 积压 12 份同标题摘要，重放时逐份刷屏）。
+            if _digest_queued(ok, note):
                 _dedup_write("alert_digest",
                              datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S.%f"), fp)
             alerts = [{"key": f["key"], "level": f["level"], "sent": ok, "note": note}

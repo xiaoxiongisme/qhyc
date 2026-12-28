@@ -34,6 +34,10 @@ def clean(monkeypatch):
     monkeypatch.setattr(pushplus, "_state_suppressed_now", lambda: False)
     monkeypatch.setattr(pushplus, "_budget_used", lambda: 0)
     monkeypatch.setattr(pushplus, "_budget_consume", lambda: 1)
+    # CL-20261229-02：通道状态机（DB 门控/写库）在单测里旁路为恒放行
+    monkeypatch.setattr(pushplus, "_channel_try_reserve", lambda limit=None: (True, ""))
+    monkeypatch.setattr(pushplus, "_channel_record_result",
+                        lambda ok, code="", detail="": None)
     return monkeypatch
 
 

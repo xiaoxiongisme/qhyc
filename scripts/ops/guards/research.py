@@ -192,7 +192,10 @@ def _c_s2_manual_reply_reachable(c: Ctx) -> tuple[bool, str, str, str]:
         # A. 同步脚本：写库前 curl 探测 + 漂移告警
         "sync_health_probe": "curl -sS -o /dev/null -w '%{http_code}'" in sync
                              and '"${url}/health"' in sync,
-        "sync_drift_alert": "S2回执域名已变更" in sync and "send_pushplus" in sync,
+        "sync_drift_alert": "S2回执域名已变更" in sync
+                            and ("send_notify" in sync or "send_pushplus" in sync),
+        # CL-20261229-03：同故障重复告警必须限频（12-28 每分钟直调推送 261 次击穿额度）
+        "sync_alert_latch": "ALERT_COOLDOWN_SEC" in sync and "ALERT_STATE_FILE" in sync,
         # B. push_pending：探测函数存在 + 生产路径调用 + 探测在锁外
         "probe_fn": "def reply_url_reachable(" in src and '"/health"' in src,
         "push_probe_wired": "send=None, probe=None" in src

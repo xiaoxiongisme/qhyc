@@ -76,6 +76,20 @@ def _c_push_delivery_healthy(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append(f"spool 最旧消息 {oldest:.1f}h > {SPOOL_MAX_AGE_HOURS:.0f}h")
     except Exception as exc:  # noqa: BLE001
         bad.append(f"spool 状态读取失败 {type(exc).__name__}: {str(exc)[:100]}")
+    # CL-20261229-02：通道状态机（paused_until 期间 0 请求）——暂停中即 FAIL，
+    # 需要人工关注（900 会按日自动解除，持续到次日仍暂停说明账号受限未恢复）。
+    try:
+        ch = c.rows(
+            "SELECT (paused_until IS NOT NULL AND paused_until > now()), "
+            "coalesce(pause_reason, '') FROM ops.push_channel_state "
+            "WHERE channel = 'pushplus'")
+        if ch and ch[0][0]:
+            obs.append(f"channel=paused:{ch[0][1]}")
+            bad.append(f"推送通道暂停中（{ch[0][1]}）——平台受限，暂停期 0 请求待恢复")
+        else:
+            obs.append("channel=active")
+    except Exception:  # noqa: BLE001 —— 迁移 149 未执行时降级为不可观察，不误红
+        obs.append("channel_state=na")
     return (not bad), label, " ".join(obs), "；".join(bad)
 
 
@@ -725,6 +739,14 @@ def _c_push_guard_r3(c: Ctx) -> tuple[bool, str, str, str]:
             bad.append("send_notify 未做全来源发送留痕")
         else:
             obs.append("全来源留痕真接线")
+        # CL-20261229-02：通道状态机接线（暂停/滑窗门控/返回码分类）
+        missing = [n for n in ("ops.push_channel_state", "_channel_try_reserve",
+                               "minute_request_limit", "code=900",
+                               "_channel_record_result") if n not in pp]
+        if missing:
+            bad.append(f"pushplus.py 缺通道治理接线 {','.join(missing)}")
+        else:
+            obs.append("通道状态机真接线")
     except Exception as exc:  # noqa: BLE001
         bad.append(f"静态接线检查失败 {type(exc).__name__}: {str(exc)[:120]}")
     try:
