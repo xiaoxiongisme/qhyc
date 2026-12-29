@@ -2239,8 +2239,19 @@ def _c_s2_manual_tunnel_single(c: Ctx) -> tuple[bool, str, str, str]:
 def _c_s2_dual_track_recon_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261226-01：S2 三口径对账旁路表/脚本/作业/披露真实接线。
 
-    防「表建了没人读」「口径声明了却没对账」：以已收盘且有真实订单的 plan
-    为分母断言旁路覆盖率 100%，并静态钉死脚本不反写 public 交易表。
+    防「表建了没人读」「口径声明了却没对账」：以**已到 T+1 对账窗口**且已收盘
+    有真实订单的 plan 为分母断言旁路覆盖率 100%，并静态钉死脚本不反写 public 交易表。
+
+    CL-20261229-08（分母窗口修正，非放宽覆盖要求）：
+    对账作业 ``cron_s2_dual_track_recon`` 为 T+1 语义（crontab 每日 09:40 增量处理
+    近 2 天已收盘且未对账计划）。原守卫把「所有 CLOSED 计划」计入分母，导致 09:40
+    之后新平仓的单子在次日 09:40 前必然假红（实证 plan id=104 于 2026-12-29 10:56
+    平仓即触发 15/16）。现分母要求「该计划平仓满 1 分钟后，已有过一次成功的对账任务
+    启动」（对账 SQL 快照必然能读到该已提交 CLOSED 行）：
+      * 到期的计划一旦漏对账仍 100% FAIL；
+      * ``undisclosed``（口径未披露）仍对旁路表**全量行**断言，范围不缩；
+      * 反停摆保护：近 3 天无任何成功 ``cron_s2_dual_track_recon`` 运行记录时直接
+        FAIL，杜绝「任务停摆 → 到期分母为 0 → 永远 PASS」的假绿。
     """
     label = "S2 双轨口径对账接线与口径披露（CL-20261226-01）"
     root = Path(__file__).resolve().parents[2]
@@ -2263,9 +2274,21 @@ def _c_s2_dual_track_recon_wired(c: Ctx) -> tuple[bool, str, str, str]:
     job = c.scalar("SELECT enabled FROM ops.scheduled_task WHERE task_id='cron_s2_dual_track_recon'")
     if not job:
         bad.append("T+1 对账作业 cron_s2_dual_track_recon 未注册")
-    row = c.rows("""
-        SELECT count(*) FILTER (WHERE p.open_order_id IS NOT NULL AND p.close_order_id IS NOT NULL),
-               count(*) FILTER (WHERE p.open_order_id IS NOT NULL AND p.close_order_id IS NOT NULL
+    recent_ok = c.scalar(
+        "SELECT count(*) FROM ops.scheduled_task_run "
+        "WHERE task_id='cron_s2_dual_track_recon' AND status='success' "
+        "AND started_at >= now() - interval '3 days'") or 0
+    if int(recent_ok) == 0:
+        bad.append("T+1 对账作业近3天无成功运行（反停摆/防空分母假绿）")
+    due_cond = (
+        "p.open_order_id IS NOT NULL AND p.close_order_id IS NOT NULL "
+        "AND EXISTS (SELECT 1 FROM ops.scheduled_task_run t "
+        "WHERE t.task_id = 'cron_s2_dual_track_recon' AND t.status = 'success' "
+        "AND t.started_at >= p.closed_at + interval '1 minute')"
+    )
+    row = c.rows(f"""
+        SELECT count(*) FILTER (WHERE {due_cond}),
+               count(*) FILTER (WHERE {due_cond}
                                   AND r.plan_id IS NOT NULL),
                count(*) FILTER (WHERE r.caliber_disclosed IS NOT TRUE)
         FROM public.five_min_exit_plan p
@@ -2274,7 +2297,7 @@ def _c_s2_dual_track_recon_wired(c: Ctx) -> tuple[bool, str, str, str]:
     """)
     denom, covered, undisclosed = (row[0] if row else (0, 0, 0))
     if denom and covered < denom:
-        bad.append(f"已成交已收盘计划对账覆盖 {covered}/{denom}")
+        bad.append(f"已到对账窗口计划对账覆盖 {covered}/{denom}")
     if undisclosed:
         bad.append(f"口径未披露 {undisclosed} 行")
     return (not bad), label, f"covered={covered}/{denom} undisclosed={undisclosed} job={bool(job)}", (

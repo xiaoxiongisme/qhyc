@@ -120,7 +120,7 @@ def fetch_universe(exclude: set[str] | None = None) -> list[dict[str, Any]]:
     exclude = {e.upper() for e in (exclude or set())}
     mark = ak.futures_symbol_mark()
     out: dict[str, dict[str, Any]] = {}
-    n_variety, n_fail = 0, 0
+    n_variety, n_fail, n_empty = 0, 0, 0
     for _, r in mark.iterrows():
         name = str(r["symbol"]).strip()
         exchange = str(r.get("exchange", "") or "").strip()
@@ -132,6 +132,10 @@ def fetch_universe(exclude: set[str] | None = None) -> list[dict[str, Any]]:
             continue
         n_variety += 1
         if df is None or df.empty or "symbol" not in df.columns:
+            n_empty += 1
+            logger.warning(
+                f"[universe] 品种 {name} 返回空表，本轮不对该品种做 inactive 收敛"
+            )
             continue
         for raw in df["symbol"].tolist():
             sym = str(raw).upper().strip()
@@ -151,15 +155,35 @@ def fetch_universe(exclude: set[str] | None = None) -> list[dict[str, Any]]:
             }
     logger.info(
         f"[universe] akshare 枚举完成: 品种 {n_variety}/{len(mark)} "
-        f"失败 {n_fail} 合约 {len(out)} 排除品种 {len(exclude)}"
+        f"失败 {n_fail} 空表 {n_empty} 合约 {len(out)} 排除品种 {len(exclude)}"
     )
     return list(out.values())
 
 
 def sync_universe(session: Session, rows: list[dict[str, Any]]) -> int:
-    """upsert 合约清单，并把本轮未出现的旧合约置为 inactive。返回 active 数。"""
+    """upsert 合约清单，并把本轮确认返回了列表的品种中未出现的旧合约置为 inactive。
+
+    CL-20261229-08（2026-12-29 05:45 EB 整品种被误灭活事故修复）：
+    原实现对本批次未出现的**所有**旧合约一律置 ``is_active=false``。当某品种接口
+    超时或返回空表（约 10~20 个合约缺失，不足以触发 ``plausible_universe`` 的
+    全市场总量/月份占比闸门）时，整品种会被误判为下架而灭活；随后
+    ``resolve_hot_contracts`` 三路解析（inferred/underlying/active_oi）均要求
+    合约在 active 集合内，导致该品种热主力解析失败（EB 实证）。
+
+    修复语义（把「本轮未出现」拆成两种情况）：
+    * 本轮返回了该品种合约（``seen_vars``）或该品种已登记退市（``delisted_vars``）
+      → 正常把该品种内未出现的旧合约置 inactive（真下架合约照样清）；
+    * 非退市品种但本轮 0 合约返回 → 只可能是上游异常/空快照，保留其上一批 active
+      不动并打 warning 留痕（fail-visible），绝不清灭。
+    函数签名保持 ``(session, rows)`` 不变。
+    """
     ensure_table(session)
     now = datetime.now(timezone.utc)
+    seen_vars = sorted({
+        str(r.get("variety_code") or "").strip().upper()
+        for r in rows if str(r.get("variety_code") or "").strip()
+    })
+    delisted_vars = sorted(_delisted(session))
     if rows:
         session.execute(
             text(
@@ -177,11 +201,29 @@ def sync_universe(session: Session, rows: list[dict[str, Any]]) -> int:
     session.execute(
         text(
             "UPDATE l3_ref.contract_universe SET is_active=false "
-            "WHERE is_active AND captured_at < :now"
+            "WHERE is_active AND captured_at < :now "
+            "AND (upper(variety_code) = ANY(:seen_vars) "
+            "OR upper(variety_code) = ANY(:delisted_vars))"
         ),
-        {"now": now},
+        {"now": now, "seen_vars": seen_vars, "delisted_vars": delisted_vars},
     )
     session.commit()
+    try:
+        protected = [str(r[0]) for r in session.execute(
+            text(
+                "SELECT DISTINCT upper(variety_code) FROM l3_ref.contract_universe "
+                "WHERE is_active AND NOT (upper(variety_code) = ANY(:seen_vars) "
+                "OR upper(variety_code) = ANY(:delisted_vars)) ORDER BY 1"
+            ),
+            {"seen_vars": seen_vars, "delisted_vars": delisted_vars},
+        ).all()]
+        if protected:
+            logger.warning(
+                f"[universe] 以下非退市品种本轮 0 合约返回，已保留其上一批 active 不灭活"
+                f"（疑似上游空快照/单品种失败）：{protected[:20]}"
+            )
+    except Exception as exc:  # noqa: BLE001  仅日志留痕，不影响已提交结果
+        logger.warning(f"[universe] 读取保留品种名单失败（不影响同步）：{type(exc).__name__}")
     n = session.execute(
         text("SELECT count(*) FROM l3_ref.contract_universe WHERE is_active")
     ).scalar_one()
