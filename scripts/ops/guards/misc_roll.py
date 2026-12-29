@@ -2,6 +2,9 @@
 """misc 域不变量守卫（CL-20261226-11）。"""
 from __future__ import annotations
 
+import ast
+from bisect import bisect_left
+from decimal import Decimal
 from pathlib import Path
 # CL-20261226-11：域模块位于 scripts/ops/guards/，重映射 __file__ 到原入口
 # scripts/ops/guard_invariants.py，使 parents[2] 与 with_name() 语义逐位不变。
@@ -338,6 +341,137 @@ def _c_roll_finer_anchor_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "" if not bad else "；".join(bad) + " → 见 migrations/063（CL-20261108-06）")
 
 
+_ROLL_MIN5_EPS = Decimal("1e-6")
+_ROLL_MIN5_BIG = Decimal("50")
+
+
+def _roll_min5_calc_symbol(symbol: str, segs: list, ba_rows: list, raw_rows: list):
+    """单品种纯计算：精确复现旧 SQL 的内连接存在性与 numeric NULL 三值语义。
+
+    ``segs`` 为 ``(seg_start, roll_delta, win_lo)``，其中 ``win_lo`` 由 SQL 端计算
+    ``seg_start - interval '3 days'`` 传入，避免客户端时区/精度换算偏差。
+    返回 ``(symbol, n, bad, mx_float_or_None, big)``；``n == 0`` 返回 ``None``
+    （与旧 SQL ``GROUP BY symbol`` 在无存活行时不产出分组行一致）。
+    """
+    m_ba = {r[0]: r[1] for r in ba_rows}
+    m_raw = {r[0]: r[1] for r in raw_rows}
+    keys_ba = sorted(m_ba)
+    keys_raw = sorted(m_raw)
+    n = bad = big = 0
+    mx = None
+    for st, rd, wlo in sorted(segs, key=lambda r: r[0]):
+        # INNER JOIN ba_at / raw_at：段首 T 行必须在两表同时存在（哪怕 close 为 NULL）
+        if st not in m_ba or st not in m_raw:
+            continue
+        # INNER JOIN LATERAL p/q：两表都必须有 [wlo, st) 内的最近一根前收 bar
+        ib = bisect_left(keys_ba, st) - 1
+        ir = bisect_left(keys_raw, st) - 1
+        if ib < 0 or ir < 0 or keys_ba[ib] < wlo or keys_raw[ir] < wlo:
+            continue
+        cba = m_ba[st]
+        craw = m_raw[st]
+        p = m_ba[keys_ba[ib]]
+        q = m_raw[keys_raw[ir]]
+        n += 1
+        # SQL NULL 参与算术得到 NULL：FILTER 不计数、max() 跳过，但 count(*) 仍计入 n
+        if None not in (cba, p, craw, q, rd):
+            d = abs((cba - p) - (craw - q) + rd)
+            if d > _ROLL_MIN5_EPS:
+                bad += 1
+            if mx is None or d > mx:
+                mx = d
+        if cba is not None and p is not None and abs(cba - p) > _ROLL_MIN5_BIG:
+            big += 1
+    if n == 0:
+        return None
+    return symbol, n, bad, (float(mx) if mx is not None else None), big
+
+
+def _roll_min5_residuals_by_symbol(c: Ctx, syms: list[str]) -> list:
+    """逐品种按 ``symbol + [lo, hi]`` 有界索引取数后纯 Python 计算，消除压缩表解压驻留。
+
+    CL-20261229-10：旧 SQL 的前收 3 天 LATERAL 不等式范围在 TimescaleDB 压缩分块上
+    展开约 270 个 chunk，``Limit`` 下无 Sort，解压器状态在语句级内存上下文跨外层
+    迭代累积（``enable_memoize=off`` 无效），后端峰值 RSS 实测 3.44GB（JD888 单品种
+    参考查询达 5.75~5.99GB），是 2026-12-29 09:21 定时守卫 OOM kill 的直接根因。
+    改为单品种一次区间索引扫描（解压器随该品种查询结束释放）+ bisect 定位前收，
+    计算口径、窗口（近 1 年段首、前收 3 天）、阈值（1e-6 / 50）完全不变。
+    """
+    seg_rows = c.rows("""
+        SELECT symbol, seg_start, roll_delta,
+               seg_start - interval '3 days' AS win_lo
+          FROM l2_adj.roll_segment
+         WHERE freq = 'min5' AND symbol = ANY(:syms)
+           AND seg_start >= now() - interval '1 year'
+         ORDER BY symbol, seg_start
+    """, syms=syms)
+    by_sym: dict = {}
+    for sym, st, rd, wlo in seg_rows:
+        by_sym.setdefault(sym, []).append((st, rd, wlo))
+    out = []
+    for sym in sorted(by_sym):
+        segs = by_sym[sym]
+        lo = min(r[2] for r in segs)
+        hi = max(r[0] for r in segs)
+        # 不加 SQL ORDER BY（由下方 Python sorted(m_ba) 排序）：避免压缩分块触发
+        # ChunkAppend 有序归并 / 顶层 Sort 的跨分块执行开销。
+        ba_rows = c.rows("""
+            SELECT bucket, close FROM l2_adj.bar_5m_ba
+             WHERE symbol = :sym AND bucket >= :lo AND bucket <= :hi
+        """, sym=sym, lo=lo, hi=hi)
+        raw_rows = c.rows("""
+            SELECT bucket, close FROM l1_mkt.bar_5m
+             WHERE symbol = :sym AND bucket >= :lo AND bucket <= :hi
+        """, sym=sym, lo=lo, hi=hi)
+        item = _roll_min5_calc_symbol(sym, segs, ba_rows, raw_rows)
+        if item is not None:
+            out.append(item)
+    return out
+
+
+def _roll_min5_static_regress(self_src: str) -> tuple[list[str], int]:
+    """用 AST 提取目标函数内的非 docstring 字符串常量做防 OOM 回退断言。"""
+    tree = ast.parse(self_src)
+    fns = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+    g_fn = fns.get("_c_roll_min5_no_fake_jump")
+    f_fn = fns.get("_roll_min5_residuals_by_symbol")
+    if g_fn is None or f_fn is None:
+        return ["缺 _c_roll_min5_no_fake_jump 或 _roll_min5_residuals_by_symbol 定义"], 0
+
+    def _consts(node: ast.FunctionDef) -> list[str]:
+        doc_ids = set()
+        for x in ast.walk(node):
+            if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+                if (x.body and isinstance(x.body[0], ast.Expr)
+                        and isinstance(x.body[0].value, ast.Constant)
+                        and isinstance(x.body[0].value.value, str)):
+                    doc_ids.add(id(x.body[0].value))
+        return [n.value for n in ast.walk(node)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                and id(n) not in doc_ids]
+
+    regress = []
+    body_sql = "\n".join(_consts(g_fn) + _consts(f_fn))
+    for bad_pat in ("LATERAL", "ARRAY(SELECT seg_start"):
+        if bad_pat in body_sql:
+            regress.append(f"仍含高危 SQL 模式 {bad_pat}（压缩表范围解压 OOM 源）")
+    lo_cnt = sum(s.count("bucket >= :lo") for s in _consts(f_fn))
+    hi_cnt = sum(s.count("bucket <= :hi") for s in _consts(f_fn))
+    if lo_cnt < 2 or hi_cnt < 2:
+        regress.append("bar_5m_ba/bar_5m 缺单品种 :lo/:hi 双边界索引裁剪")
+    if "interval '3 days'" not in body_sql:
+        regress.append("缺前收 3 天窗口（开放区间会扫全历史）")
+    if "seg_start >= now() - interval '1 year'" not in body_sql:
+        regress.append("缺段表近 1 年下界（窗口口径漂移）")
+    c_fn = fns.get("_roll_min5_calc_symbol")
+    has_bisect = (c_fn is not None and any(
+        isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "bisect_left"
+        for n in ast.walk(c_fn)))
+    if not has_bisect:
+        regress.append("缺基于 bisect_left 的纯计算函数 _roll_min5_calc_symbol")
+    return regress, lo_cnt
+
+
 def _c_roll_min5_no_fake_jump(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261108-06：5m 后复权序列的换月 delta 必须**精确**落在段首那根 bar 上。
 
@@ -374,82 +508,16 @@ def _c_roll_min5_no_fake_jump(c: Ctx) -> tuple[bool, str, str, str]:
     label = "5m 换月 delta 精确落在段首（近1年窗口，无假跳空）"
     if not c.whitelist:
         return False, label, "白名单为空", "l3_ref.tradable_variety 无有效品种"
-    # CL-20261211-02：静态防回退——本函数源码必须保留 chunk 剪枝写法，
-    # 否则退回开放区间 LATERAL 会重现 109s 慢查询 + signal 9 OOM。
-    _self_src = guard_source()
-    _fn_src = _self_src.split("def _c_roll_min5_no_fake_jump", 1)[-1].split("\ndef ", 1)[0]
-    _regress = []
-    if "b.bucket = ANY(ARRAY(SELECT seg_start FROM bd))" not in _fn_src:
-        _regress.append("缺 =ANY(seg_start) 点查（会退回全表解压）")
-    if "interval '3 days'" not in _fn_src:
-        _regress.append("缺前收 3 天窗口（开放区间会 OOM）")
-    if "seg_start >= now() - interval '1 year'" not in _fn_src:
-        _regress.append("缺 bd 近 1 年下界")
-    # CL-20261214-01：ba_at/raw_at 也必须有独立的时间下界。只靠 bd 下界 +
-    # ANY(seg_start) 时，38 品种×95 段戳的 ANY 数组无法下推到压缩块 min/max，
-    # 规划器放弃剪枝 → DecompressChunk×1070/扫 1240 万行 → 偶发 signal 9 OOM。
-    # 2026-12-13 两次 OOM 即此因（其中一次由全量守卫自身触发）。
-    _bound_needle = "bucket >= now() - interval '1 year'"
-    _bound_text = _fn_src.count(_bound_needle)
-    _bound_ast = ast_str_count(_self_src, _bound_needle,
-                               scope_func="_c_roll_min5_no_fake_jump")
-    if _bound_ast < 2:
-        _regress.append("ba_at/raw_at 缺显式时间下界（chunk 剪枝失效会 OOM）")
+    # CL-20261229-10：静态防回退改为 AST 节点定位 + 字符串常量检查，
+    # 不再依赖字符串切割，并禁止重新引入 LATERAL 范围解压 / ARRAY(seg_start) 写法。
+    _regress, _lo_cnt = _roll_min5_static_regress(guard_source())
     if _regress:
-        return False, label, f"静态防回退失败(ast={_bound_ast}/text={_bound_text})", "；".join(_regress)
+        return False, label, f"静态防回退失败(:lo边界={_lo_cnt})", "；".join(_regress)
     syms = sorted({w if w.endswith("888") else w + "888" for w in c.whitelist})
-    # CL-20261211-02 + CL-20261214-01：原写法两个 LATERAL 用开放区间
-    # x.bucket < seg_start，TimescaleDB 无法剪枝 → 全量解压 3700 万行压缩块 →
-    # 109s 慢查询 + signal 9。12-11 修复为 =ANY(seg_start) 点查 + 前收 3 天窗口，
-    # 但誊写时 ba_at/raw_at 漏加时间下界：38 品种×95 段戳的 ANY 数组无法下推，
-    # 12-13 两次全量守卫规划出 DecompressChunk×1070/扫 1240 万行，触发 signal 9
-    # （14:23/15:55 UTC，后者为跑守卫本身所致）。12-14 补 ba_at/raw_at 的
-    # bucket >= now()-1year 下界：纯 EXPLAIN cost 214534→16242(-92%)、
-    # Decompress 1070→23；实测 3.75s，n=101/bad=0/skipped=0 与守卫 PASS 逐项一致。
-    # 时间下界同时满足 skill「断言衡量当下」（老历史段漂移不该每天扛 OOM）。
-    sql = """
-        WITH bd AS (
-            SELECT symbol, seg_start, roll_delta FROM l2_adj.roll_segment
-            WHERE freq = 'min5' AND symbol = ANY(:syms)
-              AND seg_start >= now() - interval '1 year'
-        ),
-        ba_at AS (
-            SELECT b.symbol, b.bucket, b.close FROM l2_adj.bar_5m_ba b
-            WHERE b.symbol = ANY(:syms)
-              AND b.bucket >= now() - interval '1 year'
-              AND b.bucket = ANY(ARRAY(SELECT seg_start FROM bd))
-        ),
-        raw_at AS (
-            SELECT r.symbol, r.bucket, r.close FROM l1_mkt.bar_5m r
-            WHERE r.symbol = ANY(:syms)
-              AND r.bucket >= now() - interval '1 year'
-              AND r.bucket = ANY(ARRAY(SELECT seg_start FROM bd))
-        )
-        SELECT bd.symbol,
-               count(*) AS n,
-               count(*) FILTER (
-                 WHERE abs((ba_at.close - p.close) - (raw_at.close - q.close)
-                           + bd.roll_delta) > 1e-6) AS bad,
-               max(abs((ba_at.close - p.close) - (raw_at.close - q.close)
-                       + bd.roll_delta))::float AS mx,
-               count(*) FILTER (WHERE abs(ba_at.close - p.close) > 50) AS big
-          FROM bd
-          JOIN ba_at  ON ba_at.symbol = bd.symbol AND ba_at.bucket = bd.seg_start
-          JOIN raw_at ON raw_at.symbol = bd.symbol AND raw_at.bucket = bd.seg_start
-          JOIN LATERAL (SELECT close FROM l2_adj.bar_5m_ba x
-                         WHERE x.symbol = bd.symbol AND x.bucket < bd.seg_start
-                           AND x.bucket >= bd.seg_start - interval '3 days'
-                         ORDER BY x.bucket DESC LIMIT 1) p ON true
-          JOIN LATERAL (SELECT close FROM l1_mkt.bar_5m y
-                         WHERE y.symbol = bd.symbol AND y.bucket < bd.seg_start
-                           AND y.bucket >= bd.seg_start - interval '3 days'
-                         ORDER BY y.bucket DESC LIMIT 1) q ON true
-         GROUP BY bd.symbol
-    """
     try:
         # 64MB /dev/shm 装不下并行 worker 段（实测 DiskFull），关并行再跑
         c.session.execute(text("SET LOCAL max_parallel_workers_per_gather = 0"))
-        rows = c.rows(sql, syms=syms)
+        rows = _roll_min5_residuals_by_symbol(c, syms)
     except Exception as exc:                              # noqa: BLE001
         return False, label, f"{type(exc).__name__}: {str(exc).splitlines()[0][:90]}", (
             "查询失败 → 无法判定（不要当成通过）")
