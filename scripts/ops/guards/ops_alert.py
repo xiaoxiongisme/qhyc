@@ -17,28 +17,35 @@ def _c_push_delivery_healthy(c: Ctx) -> tuple[bool, str, str, str]:
     背景：2026-12-15 19:49-22:26 pushplus 返回 code=999 服务端验证错误，6 条告警
     推送失败后落 spool 并补发成功；但缺独立断言把这些进日报（只有 spool 重放
     健康检查，不覆盖投递本身）。判据：
-      1) 最近 3 条非 suppressed 投递连续失败 → FAIL（通道当前不通）；
+      1) 最近 3 条真实投递连续失败 → FAIL（通道当前不通）；
       2) 近 2h 有失败且 channel='none'（未落 spool = 真丢失风险）→ FAIL；
-      3) 近 2h 推送失败 > 5 条 → FAIL（失败风暴）；
+      3) 近 2h 真实投递失败 > 5 条 → FAIL（失败风暴）；
       4) spool 积压超上限或最旧超 SPOOL_MAX_AGE_HOURS → FAIL（降级也失效）。
     24h 失败率只入 observed 供日报观察，不做永久红：历史波动不该天天报警。
+    CL-20261229-06：channel='client_blocked'（客户端预算/门控拦截，0 次 HTTP 请求）
+    属主动限流而非投递失败，分子分母与连败序列一并剔除，仅以 client_blocked_2h 观测展示。
     """
     label = "推送投递健康（无连续失败/2h无丢失/spool不超限）"
     bad: list[str] = []
     obs: list[str] = []
     try:
         row = c.rows("""
-            SELECT count(*) FILTER (WHERE sent_at > now() - interval '2 hours' AND NOT ok),
-                   count(*) FILTER (WHERE sent_at > now() - interval '24 hours' AND NOT ok),
-                   count(*) FILTER (WHERE sent_at > now() - interval '24 hours'),
+            SELECT count(*) FILTER (WHERE sent_at > now() - interval '2 hours'
+                                      AND NOT ok AND channel <> 'client_blocked'),
+                   count(*) FILTER (WHERE sent_at > now() - interval '24 hours'
+                                      AND NOT ok AND channel <> 'client_blocked'),
+                   count(*) FILTER (WHERE sent_at > now() - interval '24 hours'
+                                      AND channel <> 'client_blocked'),
                    count(*) FILTER (WHERE sent_at > now() - interval '2 hours'
-                                      AND NOT ok AND channel = 'none')
+                                      AND NOT ok AND channel = 'none'),
+                   count(*) FILTER (WHERE sent_at > now() - interval '2 hours'
+                                      AND channel = 'client_blocked')
             FROM ops.push_send_ledger
         """)
-        f2, f24, t24, lost2 = (tuple(row[0]) if row else (0, 0, 0, 0))
+        f2, f24, t24, lost2, cb2 = (tuple(row[0]) if row else (0, 0, 0, 0, 0))
         last = c.rows("""
             SELECT ok FROM ops.push_send_ledger
-            WHERE channel <> 'suppressed'
+            WHERE channel NOT IN ('suppressed', 'client_blocked')
             ORDER BY id DESC LIMIT 3
         """)
         streak = 0
@@ -47,7 +54,8 @@ def _c_push_delivery_healthy(c: Ctx) -> tuple[bool, str, str, str]:
                 break
             streak += 1
         rate = (int(f24) / int(t24) * 100.0) if int(t24 or 0) else 0.0
-        obs.append(f"24h失败={int(f24)}/{int(t24)}({rate:.1f}%) 2h失败={int(f2)} 连败={streak}")
+        obs.append(f"24h失败={int(f24)}/{int(t24)}({rate:.1f}%) 2h失败={int(f2)} 连败={streak}"
+                   f" 2h客户端拦截={int(cb2 or 0)}")
         if streak >= 3:
             bad.append(f"最近连续 {streak} 条推送未送达")
         if int(lost2 or 0) > 0:
@@ -744,7 +752,9 @@ def _c_push_guard_r3(c: Ctx) -> tuple[bool, str, str, str]:
                                "minute_request_limit", "code=900",
                                "_channel_record_result",
                                # CL-20261229-04：重放保留交易信号优先级 + 收盘汇总去重
-                               "_base_source", "_SNAPSHOT_SOURCES") if n not in pp]
+                               "_base_source", "_SNAPSHOT_SOURCES",
+                               # CL-20261229-06：客户端拦截与真实投递失败分账
+                               "CHANNEL_CLIENT_BLOCKED", "_CLIENT_BLOCK_OUTCOMES") if n not in pp]
         if missing:
             bad.append(f"pushplus.py 缺通道治理接线 {','.join(missing)}")
         else:

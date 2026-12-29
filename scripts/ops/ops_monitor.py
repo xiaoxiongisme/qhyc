@@ -115,7 +115,58 @@ def load_token() -> str:
     return ""
 
 
+API_CONTAINER = os.environ.get("QH_OPS_API_CONTAINER", "qhyc-api")
+
+# 经容器内统一 send_notify 发送：受客户端预算、通道状态机门控并写 push_send_ledger。
+# 通过 stdin 传 JSON，避免标题/正文中的引号或换行拼进 shell 命令。
+_SEND_NOTIFY_SNIPPET = (
+    "import json, sys\n"
+    "from app.notify.pushplus import send_notify\n"
+    "d = json.loads(sys.stdin.read())\n"
+    "ok, via = send_notify(d['title'], d['content'], source='ops_monitor',"
+    " category='alert', priority='critical')\n"
+    "print('RESULT:' + json.dumps({'ok': bool(ok), 'via': str(via)}))\n"
+)
+
+
+def _push_via_api(title: str, content: str) -> tuple[bool, bool, str]:
+    """经容器 send_notify 发送，返回 (是否成功执行 send_notify, 是否送达, 详情)。
+
+    executed=False（容器停机/docker exec 超时/异常输出）才允许调用方回退直连；
+    executed=True 而 ok=False（例如消息已入 spool 待重放）绝不回退直连——
+    否则会把已被通道状态机/预算拦下的消息再从旁路强发出去，治理形同虚设。
+    """
+    docker_bin = shutil.which("docker") or "/usr/bin/docker"
+    try:
+        p = subprocess.run(
+            [docker_bin, "exec", "-i", "-w", "/app", "-e", "PYTHONPATH=/app",
+             API_CONTAINER, "python", "-c", _SEND_NOTIFY_SNIPPET],
+            input=json.dumps({"title": title, "content": content},
+                             ensure_ascii=False),
+            capture_output=True, text=True, timeout=60,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return False, False, f"{type(exc).__name__}: {exc}"
+    if p.returncode != 0:
+        return False, False, f"rc={p.returncode} {(p.stderr or '')[-160:]}"
+    for line in reversed((p.stdout or "").splitlines()):
+        if line.startswith("RESULT:"):
+            try:
+                d = json.loads(line[len("RESULT:"):])
+            except ValueError:
+                return False, False, f"bad-json:{line[:120]}"
+            return True, bool(d.get("ok")), str(d.get("via"))
+    return False, False, f"no-result:{(p.stdout or '')[-160:]}"
+
+
 def push(title: str, content: str, token: str) -> bool:
+    # CL-20261229-06（B）：主路径走统一 send_notify（预算/状态机/流水台账全覆盖）；
+    # 只有容器不可达（被监控对象故障本身）才回退直连 pushplus 保底报警。
+    executed, ok, info = _push_via_api(title, content)
+    if executed:
+        print(f"[monitor] push via=send_notify ok={ok} channel={info}: {title[:40]}")
+        return ok
+    print(f"[monitor] send_notify 不可达（{info}），回退直连 pushplus: {title[:40]}")
     if not token:
         print("[monitor] PUSHPLUS_TOKEN 未配置，跳过推送")
         return False
@@ -530,7 +581,9 @@ def collect(sh_fn=None, psql_fn=None, system_fn=None) -> dict:
         " (SELECT max(sent_at)::text FROM ops.push_send_ledger WHERE ok),"
         " (SELECT max(sent_at)::text FROM ops.push_send_ledger),"
         " (SELECT count(*) FROM ops.push_send_ledger"
-        "   WHERE ok IS NOT TRUE AND sent_at > now() - interval '2 hours'),"
+        "   WHERE ok IS NOT TRUE"
+        "   AND channel NOT IN ('client_blocked', 'suppressed')"
+        "   AND sent_at > now() - interval '2 hours'),"
         " (SELECT enabled::text FROM cfg_feature_switch"
         "   WHERE switch_key='five_min_s2_push_enabled'),"
         " (SELECT count(*)::text FROM ops.push_send_ledger"
@@ -575,10 +628,13 @@ def collect(sh_fn=None, psql_fn=None, system_fn=None) -> dict:
                        f"内仍有推送尝试 → 推送通道疑似故障）"))
 
     # 近 2h 有发送失败：比「静默」更精确，且不依赖长窗口衰减。
+    # CL-20261229-06：只计真实投递失败——client_blocked 是客户端预算/门控拦截
+    # （0 次 HTTP、消息仍留在 spool 待重放），12-29 凌晨曾因此产生「155 条失败」
+    # 误报（其中 136 条是预算拦截）；suppressed 同理为分级抑制非失败。
     if unsent > 0:
         issues.append(("warn", "push_unsent",
-                       f"近 2h 有 {unsent} 条推送发送失败（push_send_ledger ok=false）"
-                       f"——查 PUSHPLUS_TOKEN / 服务端额度 / 网络"))
+                       f"近 2h 有 {unsent} 条推送真实投递失败（已扣除客户端限流拦截，"
+                       f"push_send_ledger）——查 PUSHPLUS_TOKEN / 服务端额度 / 网络"))
 
     # 5b. 信号链路活性：交易时段内扫描作业压根没成功跑完，说明调度/计算停了。
     #     这与「推送通道失败」是两种故障，必须分开报——通道故障有留痕、链路停摆没有。

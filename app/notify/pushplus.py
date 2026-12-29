@@ -30,6 +30,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -128,6 +129,61 @@ def _send_pushplus_once(key: str, title: str, content: str) -> tuple[bool, str, 
     return False, code, detail, transient
 
 
+#: ``_send_pushplus_detail`` 的 outcome：客户端侧拦截（未发起任何真实 HTTP 请求）。
+_CLIENT_BLOCK_OUTCOMES = frozenset({"daily_cap", "channel_gated"})
+
+#: 线程本地传递最近一次 ``send_pushplus`` 的 outcome，使 ``send_notify`` 仍能调用
+#: 公开 ``send_pushplus``（保留既有 monkeypatch seam），同时拿到细粒度失败分类。
+#: monkeypatch 替换 ``send_pushplus`` 时该值为 None，按普通失败（spool）处理。
+_TL = threading.local()
+
+
+def _send_pushplus_detail(title: str, content: str, token: str | None = None,
+                          retries: int = 1) -> tuple[bool, str]:
+    """``send_pushplus`` 的内部实现，额外返回失败原因分类 ``outcome``。
+
+    outcome 取值：
+      · ``ok``：已送达；
+      · ``no_token``：未配置 token，未发起请求；
+      · ``daily_cap``：客户端日预算硬上限拦截，0 次 HTTP 请求；
+      · ``channel_gated``：通道暂停/60s 滑窗门控拦截，0 次 HTTP 请求；
+      · ``send_failed``：真实发起过 HTTP 请求但被平台拒绝或网络失败。
+
+    ``daily_cap`` / ``channel_gated`` 属于**客户端主动限流**而非投递故障，调用方
+    记账时必须与 ``send_failed`` 区分（CL-20261229-06）。
+    """
+    key = token or get_settings().pushplus_token
+    if not key:
+        logger.warning(
+            "[pushplus] TOKEN 未配置，跳过推送"
+            "（可在 .env 的 PUSHPLUS_TOKEN 或 local.yaml 的 fusion.pushplus_token 填写）"
+        )
+        return False, "no_token"
+
+    limit = daily_request_limit()
+    if limit > 0 and _budget_used() >= limit:
+        logger.warning(
+            f"[pushplus] 已达客户端日请求上限 {limit}，跳过发送（0 请求）: {title[:60]}")
+        return False, "daily_cap"
+
+    for attempt in range(retries + 1):
+        allowed, why = _channel_try_reserve()
+        if not allowed:
+            logger.warning(
+                f"[pushplus] 通道门控拦截（0 请求{why}）: {title[:60]}")
+            return False, "channel_gated"
+        ok, _code, _detail, transient = _send_pushplus_once(key, title, content)
+        if ok:
+            logger.info(f"[pushplus] 推送成功: {title}")
+            return True, "ok"
+        if not transient:
+            break
+        if attempt < retries:
+            time.sleep(1.5)  # 仅瞬态错误重试（网络抖动）；业务错重试只会加重限制
+    logger.warning(f"[pushplus] 重试 {retries} 次后仍失败: {title}")
+    return False, "send_failed"
+
+
 def send_pushplus(title: str, content: str, token: str | None = None,
                   retries: int = 1) -> bool:
     """推送一条消息到微信（pushplus）。返回是否成功。
@@ -141,36 +197,9 @@ def send_pushplus(title: str, content: str, token: str | None = None,
       3) 只对瞬态错误重试；900/999 等平台业务错误不重试并触发通道暂停
          （重试只会加重账号限制——官方返回码文档原话）。
     """
-    key = token or get_settings().pushplus_token
-    if not key:
-        logger.warning(
-            "[pushplus] TOKEN 未配置，跳过推送"
-            "（可在 .env 的 PUSHPLUS_TOKEN 或 local.yaml 的 fusion.pushplus_token 填写）"
-        )
-        return False
-
-    limit = daily_request_limit()
-    if limit > 0 and _budget_used() >= limit:
-        logger.warning(
-            f"[pushplus] 已达客户端日请求上限 {limit}，跳过发送（0 请求）: {title[:60]}")
-        return False
-
-    for attempt in range(retries + 1):
-        allowed, why = _channel_try_reserve()
-        if not allowed:
-            logger.warning(
-                f"[pushplus] 通道门控拦截（0 请求{why}）: {title[:60]}")
-            return False
-        ok, _code, _detail, transient = _send_pushplus_once(key, title, content)
-        if ok:
-            logger.info(f"[pushplus] 推送成功: {title}")
-            return True
-        if not transient:
-            break
-        if attempt < retries:
-            time.sleep(1.5)  # 仅瞬态错误重试（网络抖动）；业务错重试只会加重限制
-    logger.warning(f"[pushplus] 重试 {retries} 次后仍失败: {title}")
-    return False
+    ok, outcome = _send_pushplus_detail(title, content, token=token, retries=retries)
+    _TL.last_outcome = outcome
+    return ok
 
 
 def _webhook_payload(url: str, title: str, content: str) -> dict:
@@ -310,6 +339,12 @@ def spool_stats() -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"pending": -1, "oldest_hours": -1.0, "dead": -1,
                 "dir": str(SPOOL_DIR), "error": f"{type(exc).__name__}: {exc}"}
+
+
+#: 客户端侧拦截（0 次真实 HTTP 请求：预算硬上限 / 通道暂停或滑窗门控）的记账 channel。
+#: ok=False 表示「本轮未送达」，但 channel 与真实投递失败（channel='spool'）区分，
+#: 使 ops_monitor 的 push_unsent 与 OPS-PUSH-DELIVERY-HEALTHY 只统计真实发送失败（CL-20261229-06）。
+CHANNEL_CLIENT_BLOCKED = "client_blocked"
 
 
 def _ledger(source: str, channel: str, ok: bool, title: str) -> None:
@@ -982,7 +1017,9 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
                 saved = spool_write(title, content, source=source,
                                     reason="daily_request_budget_hard_cap",
                                     category=category, priority=eff_prio)
-                _ledger(source, "spool" if saved else "none", False, title)
+                _ledger(source,
+                        (CHANNEL_CLIENT_BLOCKED if saved else "none"),
+                        False, title)
                 logger.warning(
                     f"[notify] 今日 pushplus 请求已达客户端上限 {limit}，"
                     f"紧急消息暂存 spool: {title}")
@@ -998,19 +1035,30 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
                 logger.info(f"[notify] 非紧急消息暂存收盘汇总({reason}): {title}")
                 return True, f"deferred:{reason}"
 
+    _TL.last_outcome = None
     if send_pushplus(title, content):
         _ledger(source, "pushplus", True, title)
         return True, "pushplus"
+    outcome = getattr(_TL, "last_outcome", None)
     if fallback_webhook:
         logger.warning("[notify] pushplus 失败，降级备用 webhook")
         if send_webhook(fallback_webhook, title, content):
             _ledger(source, "webhook", True, title)
             return True, "webhook"
     # CL-20261129-11：两条通道都失败 → 落盘待重放，而非直接丢弃
+    # CL-20261229-06：客户端侧拦截（0 HTTP 请求）记 client_blocked，与真实投递失败区分；
+    #   但若连 spool 都落不下（saved=None），仍记 none（真丢失风险，守卫必须 FAIL）。
     saved = spool_write(title, content, source=source,
-                        reason="all_channels_failed",
+                        reason=("client_blocked" if outcome in _CLIENT_BLOCK_OUTCOMES
+                                else "all_channels_failed"),
                         category=category, priority=eff_prio)
-    _ledger(source, "spool" if saved else "none", False, title)
+    if not saved:
+        ledger_ch = "none"
+    elif outcome in _CLIENT_BLOCK_OUTCOMES:
+        ledger_ch = CHANNEL_CLIENT_BLOCKED
+    else:
+        ledger_ch = "spool"
+    _ledger(source, ledger_ch, False, title)
     if saved:
         logger.warning(f"[notify] 全部通道失败，已落 spool 待重放: {title}")
     return False, ("spool" if saved else "none")
@@ -1018,6 +1066,7 @@ def send_notify(title: str, content: str, fallback_webhook: str = "",
 
 __all__ = ["send_pushplus", "send_webhook", "send_notify",
            "spool_write", "spool_pending", "spool_stats", "SPOOL_DIR",
+           "CHANNEL_CLIENT_BLOCKED",
            "daily_request_limit", "critical_reserve", "minute_request_limit",
            "channel_status",
            "flush_deferred_digest", "deferred_enqueue", "deferred_pending"]
