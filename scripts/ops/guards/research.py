@@ -2249,7 +2249,9 @@ def _c_s2_dual_track_recon_wired(c: Ctx) -> tuple[bool, str, str, str]:
     平仓即触发 15/16）。现分母要求「该计划平仓满 1 分钟后，已有过一次成功的对账任务
     启动」（对账 SQL 快照必然能读到该已提交 CLOSED 行）：
       * 到期的计划一旦漏对账仍 100% FAIL；
-      * ``undisclosed``（口径未披露）仍对旁路表**全量行**断言，范围不缩；
+      * ``undisclosed``（口径未披露）对旁路表**所有已入表行**断言（加 ``r.plan_id IS NOT NULL``），
+        不受未到期分母缩小影响；同时修复原写法在 LEFT JOIN 下把「未覆盖计划」的 NULL 值误判为
+        「未披露」（``NULL IS NOT TRUE`` 恒真）的串扰缺陷：未覆盖归覆盖断言管、入表未披露归披露断言管；
       * 反停摆保护：近 3 天无任何成功 ``cron_s2_dual_track_recon`` 运行记录时直接
         FAIL，杜绝「任务停摆 → 到期分母为 0 → 永远 PASS」的假绿。
     """
@@ -2290,7 +2292,7 @@ def _c_s2_dual_track_recon_wired(c: Ctx) -> tuple[bool, str, str, str]:
         SELECT count(*) FILTER (WHERE {due_cond}),
                count(*) FILTER (WHERE {due_cond}
                                   AND r.plan_id IS NOT NULL),
-               count(*) FILTER (WHERE r.caliber_disclosed IS NOT TRUE)
+               count(*) FILTER (WHERE r.plan_id IS NOT NULL AND r.caliber_disclosed IS NOT TRUE)
         FROM public.five_min_exit_plan p
         LEFT JOIN ops.s2_dual_track_recon r ON r.plan_id = p.id
         WHERE p.status = 'CLOSED'

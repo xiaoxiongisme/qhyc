@@ -208,6 +208,8 @@ def _s2_ctx(*, job=True, recent_ok=3, row=(15, 15, 0)):
             # 断言口径未披露那一列 FILTER 没有被到期条件缩范围
             third_filter = sql.split("FILTER")[3]
             assert "started_at" not in third_filter and "EXISTS" not in third_filter
+            # 防 LEFT JOIN NULL 误判：口径未披露只针对已入旁路表的行（r.plan_id IS NOT NULL）
+            assert "r.plan_id IS NOT NULL AND r.caliber_disclosed IS NOT TRUE" in third_filter
             return [row]
 
         def scalar(self, sql):
