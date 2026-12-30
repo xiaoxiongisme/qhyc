@@ -6,8 +6,7 @@
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Query
-from sqlalchemy import text
+from fastapi import APIRouter, Query
 
 from app.core.db import session_scope
 from app.data.fundamentals_store import FundamentalsStore, FundArchiveStore
@@ -71,9 +70,4 @@ def get_coverage():
 def get_sources():
     """导出来源注册表（A/B/C 分级与发布日历规则）。"""
     with session_scope() as s:
-        rows = s.execute(text(
-            "SELECT source_code, source_name, publisher, source_grade, url, "
-            "publish_lag_default_days, publish_rule FROM fund_shadow.fund_source_registry "
-            "ORDER BY source_code"
-        )).mappings().all()
-        return {"rows": [dict(r) for r in rows]}
+        return {"rows": FundArchiveStore.sources(s)}

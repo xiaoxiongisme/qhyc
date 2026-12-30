@@ -77,7 +77,8 @@ def _c_fund_archive_wired(c: Ctx) -> tuple[bool, str, str, str]:
         n.name for n in ast.walk(tree)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-    need_defs = {"load", "load_range", "load_event_flags", "timeline", "attribute", "coverage_matrix"}
+    need_defs = {"load", "load_range", "load_event_flags", "timeline", "attribute",
+                 "coverage_matrix", "sources"}
     miss_defs = sorted(need_defs - defs)
     calls = [
         (getattr(n.func, "id", None) or getattr(n.func, "attr", None))
@@ -87,7 +88,7 @@ def _c_fund_archive_wired(c: Ctx) -> tuple[bool, str, str, str]:
     api_src = (_ROOT / "app/api/routers/fundamentals.py")
     api_wired = api_src.exists() and "FundamentalsStore" in api_src.read_text(encoding="utf-8", errors="replace")
     ok = not missing and not miss_defs and asof_wired and api_wired
-    exp = "6 表 + 6 方法 + asof_join + 只读区间 API 全部真实引用"
+    exp = "6 表 + 7 方法 + asof_join + 只读区间 API 全部真实引用（API 禁裸 SQL）"
     obs = f"missing_tables={missing} missing_defs={miss_defs} asof_join={asof_wired} api_wired={api_wired}"
     return ok, exp, obs, "CL-20261230-03 真实引用（防表建了没人读）"
 

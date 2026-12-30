@@ -253,3 +253,14 @@ class FundArchiveStore:
             ORDER BY variety, year, source_code, factor_family
         """
         return [dict(r) for r in session.execute(text(sql)).mappings().all()]
+
+    @staticmethod
+    def sources(session: Any) -> list[dict[str, Any]]:
+        """导出来源注册表（A/B/C 分级与首次可得日规则）。"""
+        sql = f"""
+            SELECT source_code, source_name, publisher, source_grade, url,
+                   publish_lag_default_days, publish_rule
+            FROM {SHADOW_SCHEMA}.fund_source_registry
+            ORDER BY source_code
+        """
+        return [dict(r) for r in session.execute(text(sql)).mappings().all()]
