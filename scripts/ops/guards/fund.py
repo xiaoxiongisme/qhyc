@@ -12,11 +12,12 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+__file__ = str(Path(__file__).resolve().parents[1] / "guard_invariants.py")
+from .common import *  # noqa: F401,F403
+
 from sqlalchemy import text
 
-from scripts.ops.guards.common import Ctx
-
-_ROOT = Path(__file__).resolve().parents[3]
+_ROOT = Path(__file__).resolve().parents[2]
 _STORE_REL = "app/data/fundamentals_store.py"
 _SHADOW_TABLES = (
     "fund_source_registry",

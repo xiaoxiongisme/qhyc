@@ -2252,7 +2252,7 @@ def _c_ops_guard_modular_wired(c: Ctx) -> tuple[bool, str, str, str]:
     need = ("__init__.py", "common.py", "aggregate.py", "scope.py", "data.py",
             "ops.py", "ops_schedule.py", "ops_alert.py", "ops_disk.py",
             "research.py", "plf.py", "evidence.py", "misc.py",
-            "misc_v5x.py", "misc_5m.py", "misc_roll.py", "mkt_temp.py")
+            "misc_v5x.py", "misc_5m.py", "misc_roll.py", "mkt_temp.py", "fund.py")
     bad = [f"缺域模块 {n}" for n in need if not (gdir / n).is_file()]
     archived = ("ab_s2_sl_atr.py", "analyze_top5_diversify.py")
     back = [n for n in archived if (root / "scripts/ops" / n).exists()]

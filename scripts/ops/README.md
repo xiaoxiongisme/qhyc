@@ -40,6 +40,7 @@
 | `ensure_browser.py` | Q1 | crontab 调度；DB target: cron_ensure_browser_daily；守卫钉住(ops.py) |
 | `extend_index_8888.py` | Q1 | 运行代码引用(app/jobs/ingest_bars.py)；守卫钉住(data.py) |
 | `flow_backtest.py` | Q1 | 守卫钉住(misc.py) |
+| `fund_shadow_verify.py` | Q1 | CL-20261230-03：基本面影子库播种与 M1-M3 反向证伪验证（守卫钉住(fund.py)） |
 | `guard_db_smoke.py` | Q1 | G-3 真库冒烟编排器/驱动（被 guard_invariants.py --db-smoke 调用，亦支持宿主独立 CLI） |
 | `guard_db_smoke_cases.py` | Q1 | 被 guard_db_smoke.py 直接 import 的 Top60 fixture 与用例数据模块 |
 | `guard_invariants.py` | Q1 | crontab 调度；DB target: cron_invariant_guard；运行代码引用(app/contracts/__init__.py) |
