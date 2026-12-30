@@ -249,18 +249,21 @@ def run_m1() -> dict:
         out["old_report_period_logic_rows"] = int(old_logic)
         assert len(rows) == 0, "PIT 双锁失效：读到了未来发布数据"
         assert int(old_logic) == 1, "注入样本无判别力（空集假等价）"
-        # 结构证伪：注入 lag_days=0 违约行，守卫必须 FAIL
+        # 结构证伪：先在事务内摘掉库层 CHECK（模拟 CHECK 被绕过），注入 effective_at=published_at
+        # 的错位行，断言守卫必须 FAIL；ROLLBACK 同时恢复 CHECK，不留痕迹。
+        s.execute(text("ALTER TABLE fund_shadow.fund_factor_daily "
+                       "DROP CONSTRAINT ck_fund_factor_effective"))
         s.execute(text("""
             INSERT INTO fund_shadow.fund_factor_daily
                 (variety, factor_code, report_period, published_at, effective_at,
                  lag_days, value, unit, source_code, source_grade, backfill_flag)
             VALUES ('MA', :code, '2020-01-02', '2020-01-02 00:00:00+08',
-                    '2020-01-02 00:00:00+08', 0, 888.0, 'test',
+                    '2020-01-02 00:00:00+08', 1, 888.0, 'test',
                     'IFIND_EDB', 'A', false)
         """), {"code": token + "_BAD"})
         ok, exp, obs, _ = _c_fund_pit_no_lookahead(_guard_ctx(s))
         out["guard_with_injected_bad_row"] = {"ok": ok, "obs": obs}
-        assert ok is False, "FUND-PIT-NO-LOOKAHEAD 未拦住 lag_days=0 违约行"
+        assert ok is False, "FUND-PIT-NO-LOOKAHEAD 未拦住 effective_at 错位行"
         s.rollback()
     out["result"] = "PASS (rolled back)"
     return out
