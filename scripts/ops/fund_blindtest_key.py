@@ -109,6 +109,7 @@ def _read_manifest() -> dict:
         """)).fetchall()
     for eid, variety, day, fact in rows:
         payload = json.loads(fact)
+        # 封存清单中字段名 "sigma" 实为 z-score（ret / 样本标准差），非标准差本身
         out[eid] = (variety, day, float(payload["ret_pct"]), float(payload["sigma"]))
     if len(out) != len(LOCKED_MANIFEST) or set(out) != set(LOCKED_MANIFEST):
         raise RuntimeError(f"封存清单与锁定指纹不一致：n={len(out)}")
@@ -122,11 +123,11 @@ def _read_manifest() -> dict:
 def build_key() -> dict:
     manifest = _read_manifest()
     items = {}
-    for eid, (v, day, ret, sigma) in manifest.items():
+    for eid, (v, day, ret, z_score) in manifest.items():
         a = ANCHORS[eid]
         is_ctrl = eid.endswith("CTRL")
         if is_ctrl:
-            assert abs(ret) <= 0.5 * sigma, f"对照组超阈值：{eid} ret={ret} sigma={sigma}"
+            assert abs(z_score) <= 0.5, f"对照组超阈值：{eid} ret={ret} z={z_score}"
             label, gap = "no_driver", None
         else:
             assert a["driver_url"], f"非对照组缺 A 级驱动原文：{eid}"
