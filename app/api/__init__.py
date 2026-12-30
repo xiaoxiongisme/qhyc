@@ -11,6 +11,7 @@ from app.api.routers import (
     dashboard,
     execution,   # P0-1 执行反解层
     execution_bridge,   # P0-2 执行桥接（供无限易 PythonGO 取单/回报）
+    fundamentals,  # 基本面记录模块只读区间 API（CL-20261230-03，独立影子 schema）
     fusion,      # 融合策略推送留痕（防漏看回查）
     health,
     imports,
@@ -63,5 +64,7 @@ api_router.include_router(scheduled_tasks.router, prefix="/ops/tasks", tags=["op
 api_router.include_router(risk_gate.router, prefix="/risk", tags=["risk-gate"], dependencies=_auth)
 # 少数面发现：独立只读 schema，L0 阅读线索；不接交易链路（CL-20261116-01）
 api_router.include_router(blindspot.router, prefix="/blindspot", tags=["blindspot"], dependencies=_auth)
+# CL-20261230-03：基本面记录模块 Phase 1 只读影子 API（不接交易链路）
+api_router.include_router(fundamentals.router, prefix="/fundamentals", tags=["fundamentals"], dependencies=_auth)
 
 __all__ = ["api_router"]

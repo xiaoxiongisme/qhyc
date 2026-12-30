@@ -398,6 +398,12 @@ from scripts.ops.guards.misc import (  # noqa: F401
 from scripts.ops.guards.mkt_temp import (  # noqa: F401
     _c_mkt_temp_signal_wired,
 )
+from scripts.ops.guards.fund import (  # noqa: F401
+    _c_fund_pit_no_lookahead,
+    _c_fund_archive_wired,
+    _c_fund_coverage_denom,
+    _c_fund_source_grade,
+)
 
 
 INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
@@ -1184,6 +1190,15 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261227-07 · 市场温度计开火信号（观察期，只推信号不接交易）
     ("MKT-TEMP-SIGNAL-WIRED", "市场温度计开火信号台账在跟行情、cron在跑、脚本不引用任何下单/执行模块",
      "block", _c_mkt_temp_signal_wired),
+    # CL-20261230-03 · Phase 1 双门槛 A：覆盖矩阵＋PIT 零未来函数
+    ("FUND-PIT-NO-LOOKAHEAD", "基本面因子层 PIT 双锁、effective_at 一致与回填隔离",
+     "block", _c_fund_pit_no_lookahead),
+    ("FUND-ARCHIVE-WIRED", "基本面 6 张影子表经 Store/只读 API 真实引用（防表建了没人读）",
+     "block", _c_fund_archive_wired),
+    ("FUND-COVERAGE-DENOM", "基本面覆盖矩阵分母非空且 NO_COVERAGE 显式入账",
+     "block", _c_fund_coverage_denom),
+    ("FUND-SOURCE-GRADE", "基本面档案四时点/source_grade/快照哈希齐全且非空表",
+     "block", _c_fund_source_grade),
 ]
 
 

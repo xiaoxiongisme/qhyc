@@ -517,7 +517,7 @@ def guard_source() -> str:
     _root = Path(__file__).resolve().parents[2]
     _dir = _root / "scripts/ops/guards"
     parts = [(_root / "scripts/ops/guard_invariants.py").read_text(encoding="utf-8", errors="ignore")]
-    for _n in ("common", "scope", "data", "ops", "ops_schedule", "ops_alert", "ops_disk", "research", "plf", "evidence", "misc", "misc_v5x", "misc_5m", "misc_roll"):
+    for _n in ("common", "scope", "data", "ops", "ops_schedule", "ops_alert", "ops_disk", "research", "plf", "evidence", "misc", "misc_v5x", "misc_5m", "misc_roll", "fund"):
         parts.append((_dir / f"{_n}.py").read_text(encoding="utf-8", errors="ignore"))
     return "\n".join(parts)
 

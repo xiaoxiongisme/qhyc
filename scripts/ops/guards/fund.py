@@ -1,0 +1,127 @@
+# -*- coding: utf-8 -*-
+"""CL-20261230-03：基本面记录模块 Phase 1 守卫（4 条，全部 block）。
+
+对应《Phase 1 双门槛验收契约》门槛 A：
+  · FUND-PIT-NO-LOOKAHEAD  PIT 双锁 + effective_at 一致性 + 回填隔离
+  · FUND-ARCHIVE-WIRED     6 张影子表被 FundamentalsStore/FundArchiveStore 真实引用
+  · FUND-COVERAGE-DENOM    覆盖矩阵分母非空（120 格）且缺年显式 NO_COVERAGE
+  · FUND-SOURCE-GRADE      每条档案四时点/source_grade/快照哈希齐全且非空表
+"""
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+from sqlalchemy import text
+
+from scripts.ops.guards.common import Ctx
+
+_ROOT = Path(__file__).resolve().parents[3]
+_STORE_REL = "app/data/fundamentals_store.py"
+_SHADOW_TABLES = (
+    "fund_source_registry",
+    "fund_archive_doc",
+    "fund_archive_event",
+    "fund_archive_coverage",
+    "fund_factor_daily",
+    "fund_factor_event_flag",
+)
+
+
+def _store_src() -> str:
+    p = _ROOT / _STORE_REL
+    return p.read_text(encoding="utf-8", errors="replace") if p.exists() else ""
+
+
+def _c_fund_pit_no_lookahead(c: Ctx) -> tuple[bool, str, str, str]:
+    """因子层 PIT 锁：lag_days>=1、effective_at=published_at+lag_days、空集/回填隔离。"""
+    bad_daily, bad_flag = c.rows("""
+        SELECT
+          (SELECT count(*) FROM fund_shadow.fund_factor_daily
+           WHERE lag_days < 1
+              OR effective_at <> published_at + (lag_days || ' days')::interval),
+          (SELECT count(*) FROM fund_shadow.fund_factor_event_flag
+           WHERE lag_days < 1
+              OR effective_at <> published_at + (lag_days || ' days')::interval)
+    """)[0]
+    src = _store_src()
+    tree = ast.parse(src) if src else ast.parse("")
+    consts = {
+        n.value for n in ast.walk(tree)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    }
+    has_pub_lock = "published_at <= :bound" in consts
+    has_eff_lock = "effective_at <= :bound" in consts
+    has_lag_guard = "lag_days must be >= 1 (PIT T+1 red line)" in consts
+    has_backfill_excl = "backfill_flag = false" in consts
+    ok = (int(bad_daily) == 0 and int(bad_flag) == 0
+          and has_pub_lock and has_eff_lock and has_lag_guard and has_backfill_excl)
+    exp = "0 条 PIT 错位；Store 双锁 + lag>=1 + backfill 排除齐全"
+    obs = (f"bad_daily={bad_daily} bad_flag={bad_flag} "
+           f"pub_lock={has_pub_lock} eff_lock={has_eff_lock} "
+           f"lag_guard={has_lag_guard} backfill_excl={has_backfill_excl}")
+    return ok, exp, obs, "CL-20261230-03 门槛 A2"
+
+
+def _c_fund_archive_wired(c: Ctx) -> tuple[bool, str, str, str]:
+    """真实引用断言：6 张影子表均被 Store 引用，且 asof_join 复用既有口径。"""
+    src = _store_src()
+    tree = ast.parse(src) if src else ast.parse("")
+    consts = {
+        n.value for n in ast.walk(tree)
+        if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    }
+    missing = [t for t in _SHADOW_TABLES if not any(t in s for s in consts)]
+    defs = {
+        n.name for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    need_defs = {"load", "load_range", "load_event_flags", "timeline", "attribute", "coverage_matrix"}
+    miss_defs = sorted(need_defs - defs)
+    calls = [
+        (getattr(n.func, "id", None) or getattr(n.func, "attr", None))
+        for n in ast.walk(tree) if isinstance(n, ast.Call)
+    ]
+    asof_wired = "asof_join" in calls
+    api_src = (_ROOT / "app/api/routers/fundamentals.py")
+    api_wired = api_src.exists() and "FundamentalsStore" in api_src.read_text(encoding="utf-8", errors="replace")
+    ok = not missing and not miss_defs and asof_wired and api_wired
+    exp = "6 表 + 6 方法 + asof_join + 只读区间 API 全部真实引用"
+    obs = f"missing_tables={missing} missing_defs={miss_defs} asof_join={asof_wired} api_wired={api_wired}"
+    return ok, exp, obs, "CL-20261230-03 真实引用（防表建了没人读）"
+
+
+def _c_fund_coverage_denom(c: Ctx) -> tuple[bool, str, str, str]:
+    """覆盖矩阵分母非空：120 格、OK+PARTIAL>=72、NO_COVERAGE 显式入账。"""
+    rows = c.rows("""
+        SELECT count(*) AS n,
+               count(*) FILTER (WHERE coverage_status IN ('OK','PARTIAL')) AS ok_part,
+               count(*) FILTER (WHERE coverage_status = 'NO_COVERAGE') AS no_cov,
+               count(*) FILTER (WHERE coverage_status = 'NOT_APPLICABLE') AS na
+        FROM fund_shadow.fund_archive_coverage
+    """)[0]
+    n, ok_part, no_cov, na = (int(x) for x in rows)
+    ok = n >= 120 and ok_part >= 72 and no_cov >= 1 and (ok_part + no_cov + na == n)
+    exp = "n>=120, OK+PARTIAL>=72, NO_COVERAGE>=1, 状态全集无 NULL"
+    obs = f"n={n} ok_part={ok_part} no_cov={no_cov} na={na}"
+    return ok, exp, obs, "CL-20261230-03 门槛 A1 分母非空（防空集假等价）"
+
+
+def _c_fund_source_grade(c: Ctx) -> tuple[bool, str, str, str]:
+    """档案四时点/source_grade/快照哈希齐全，且档案非空（禁真空通过）。"""
+    bad_doc, n_doc, bad_evt, n_evt, bad_reg = c.rows("""
+        SELECT
+          (SELECT count(*) FROM fund_shadow.fund_archive_doc
+           WHERE source_grade IS NULL OR published_at IS NULL OR content_sha256 = ''),
+          (SELECT count(*) FROM fund_shadow.fund_archive_doc),
+          (SELECT count(*) FROM fund_shadow.fund_archive_event
+           WHERE source_grade IS NULL OR published_at IS NULL OR content_sha256 = ''),
+          (SELECT count(*) FROM fund_shadow.fund_archive_event),
+          (SELECT count(*) FROM fund_shadow.fund_source_registry
+           WHERE source_grade IS NULL OR source_name = '')
+    """)[0]
+    ok = (int(bad_doc) == 0 and int(bad_evt) == 0 and int(bad_reg) == 0
+          and int(n_doc) >= 1 and int(n_evt) >= 1)
+    exp = "0 条缺级/缺时点/缺哈希；doc>=1 且 event>=1（禁空表真空通过）"
+    obs = f"bad_doc={bad_doc} n_doc={n_doc} bad_evt={bad_evt} n_evt={n_evt} bad_reg={bad_reg}"
+    return ok, exp, obs, "CL-20261230-03 门槛 A1 来源分级与血缘"
