@@ -403,6 +403,7 @@ from scripts.ops.guards.fund import (  # noqa: F401
     _c_fund_archive_wired,
     _c_fund_coverage_denom,
     _c_fund_source_grade,
+    _c_fund_publish_calendar_verified,
 )
 
 
@@ -1199,6 +1200,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_fund_coverage_denom),
     ("FUND-SOURCE-GRADE", "基本面档案四时点/source_grade/快照哈希齐全且非空表",
      "block", _c_fund_source_grade),
+    ("FUND-PUBLISH-CALENDAR", "基本面官方发布日历 >=20 条原文核验且零前视/零错配",
+     "block", _c_fund_publish_calendar_verified),
 ]
 
 

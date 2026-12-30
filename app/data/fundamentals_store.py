@@ -264,3 +264,31 @@ class FundArchiveStore:
             ORDER BY source_code
         """
         return [dict(r) for r in session.execute(text(sql)).mappings().all()]
+
+    @staticmethod
+    def publish_calendar(
+        session: Any,
+        source_code: str | None = None,
+        series_code: str | None = None,
+        as_of: Any = None,
+    ) -> list[dict[str, Any]]:
+        """导出经官方原文核验的首次可得日日历（PIT 锚，禁未核验默认值）。"""
+        clauses = ["verified = true", "evidence_url <> ''", "published_at::date > report_period"]
+        params: dict[str, Any] = {}
+        if source_code:
+            clauses.append("source_code = :source_code")
+            params["source_code"] = source_code
+        if series_code:
+            clauses.append("series_code = :series_code")
+            params["series_code"] = series_code
+        if as_of is not None:
+            clauses.append("published_at <= :bound")
+            params["bound"] = _as_of_bound(as_of)
+        sql = f"""
+            SELECT source_code, series_code, report_period, published_at,
+                   effective_at, evidence_url, content_sha256
+            FROM {SHADOW_SCHEMA}.fund_publish_calendar
+            WHERE {' AND '.join(clauses)}
+            ORDER BY source_code, series_code, report_period
+        """
+        return [dict(r) for r in session.execute(text(sql), params).mappings().all()]

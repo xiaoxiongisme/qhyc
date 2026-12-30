@@ -109,7 +109,7 @@ def test_summarize_report_all_gates():
 
 def test_invariants_registration_untouched():
     # G-3 不新增/删除守卫 key；CL-20261230-03 新增 FUND-* 4 条 → 290 条注册契约
-    assert len(INVARIANTS) == 290
+    assert len(INVARIANTS) == 291
 
 
 @pytest.mark.parametrize("ok,expected_rc", [(True, 0), (False, 1)])

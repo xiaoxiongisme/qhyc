@@ -9,6 +9,7 @@
     python scripts/ops/fund_shadow_verify.py --m1
     python scripts/ops/fund_shadow_verify.py --m2
     python scripts/ops/fund_shadow_verify.py --m3
+    python scripts/ops/fund_shadow_verify.py --m4
     python scripts/ops/fund_shadow_verify.py --replay
 """
 from __future__ import annotations
@@ -30,6 +31,7 @@ from scripts.ops.guards.fund import (
     _c_fund_coverage_denom,
     _c_fund_source_grade,
     _c_fund_archive_wired,
+    _c_fund_publish_calendar_verified,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -302,6 +304,29 @@ def run_m3() -> dict:
     return out
 
 
+def run_m4() -> dict:
+    """M4 发布日历前视证伪：注入 published_at <= report_period 行，守卫必须 FAIL。"""
+    out = {}
+    with session_scope() as s:
+        before = _c_fund_publish_calendar_verified(_guard_ctx(s))
+        s.execute(text("""
+            INSERT INTO fund_shadow.fund_publish_calendar
+                (source_code, series_code, report_period, published_at, effective_at,
+                 evidence_url, content_sha256, verified)
+            VALUES ('STATS_GOV', 'NBS_BAD', '2025-12-01', '2025-12-01 09:30:00+08',
+                    '2025-12-02 09:30:00+08', 'https://www.stats.gov.cn/sj/fbrc/',
+                    'm4-falsification', true)
+        """))
+        after = _c_fund_publish_calendar_verified(_guard_ctx(s))
+        out["before"] = {"ok": before[0], "obs": before[2]}
+        out["after_inject"] = {"ok": after[0], "obs": after[2]}
+        assert before[0] is True, "播种后发布日历守卫未通过"
+        assert after[0] is False, "注入前视发布日后守卫仍 PASS"
+        s.rollback()
+    out["result"] = "PASS (rolled back)"
+    return out
+
+
 def run_replay() -> dict:
     """30 个 as_of 日期回放：Store.load 与按 published_at 事后过滤逐位一致。"""
     dates = [date(2026, 1, 1) + __import__("datetime").timedelta(days=i * 12) for i in range(30)]
@@ -330,9 +355,10 @@ def main() -> int:
     ap.add_argument("--m1", action="store_true")
     ap.add_argument("--m2", action="store_true")
     ap.add_argument("--m3", action="store_true")
+    ap.add_argument("--m4", action="store_true")
     ap.add_argument("--replay", action="store_true")
     args = ap.parse_args()
-    do_all = args.all or not any((args.seed, args.m1, args.m2, args.m3, args.replay))
+    do_all = args.all or not any((args.seed, args.m1, args.m2, args.m3, args.m4, args.replay))
     res: dict = {}
     if do_all or args.seed:
         res["seed"] = seed_shadow()
@@ -342,6 +368,8 @@ def main() -> int:
         res["M2"] = run_m2()
     if do_all or args.m3:
         res["M3"] = run_m3()
+    if do_all or args.m4:
+        res["M4"] = run_m4()
     if do_all or args.replay:
         res["replay"] = run_replay()
     with session_scope() as s:
@@ -352,6 +380,7 @@ def main() -> int:
                 ("FUND-ARCHIVE-WIRED", _c_fund_archive_wired),
                 ("FUND-COVERAGE-DENOM", _c_fund_coverage_denom),
                 ("FUND-SOURCE-GRADE", _c_fund_source_grade),
+                ("FUND-PUBLISH-CALENDAR", _c_fund_publish_calendar_verified),
             )
         }
     print(json.dumps(res, ensure_ascii=False, indent=2, default=str))

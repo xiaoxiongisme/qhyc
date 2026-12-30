@@ -1,11 +1,12 @@
 # -*- coding: utf-8 -*-
-"""CL-20261230-03：基本面记录模块 Phase 1 守卫（4 条，全部 block）。
+"""CL-20261230-03：基本面记录模块 Phase 1 守卫（5 条，全部 block）。
 
 对应《Phase 1 双门槛验收契约》门槛 A：
   · FUND-PIT-NO-LOOKAHEAD  PIT 双锁 + effective_at 一致性 + 回填隔离
-  · FUND-ARCHIVE-WIRED     6 张影子表被 FundamentalsStore/FundArchiveStore 真实引用
+  · FUND-ARCHIVE-WIRED     7 张影子表被 FundamentalsStore/FundArchiveStore 真实引用
   · FUND-COVERAGE-DENOM    覆盖矩阵分母非空（120 格）且缺年显式 NO_COVERAGE
   · FUND-SOURCE-GRADE      每条档案四时点/source_grade/快照哈希齐全且非空表
+  · FUND-PUBLISH-CALENDAR  官方发布日历 >=20 条原文核验且零前视/零错配
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ _SHADOW_TABLES = (
     "fund_archive_coverage",
     "fund_factor_daily",
     "fund_factor_event_flag",
+    "fund_publish_calendar",
 )
 
 
@@ -78,7 +80,7 @@ def _c_fund_archive_wired(c: Ctx) -> tuple[bool, str, str, str]:
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
     need_defs = {"load", "load_range", "load_event_flags", "timeline", "attribute",
-                 "coverage_matrix", "sources"}
+                 "coverage_matrix", "sources", "publish_calendar"}
     miss_defs = sorted(need_defs - defs)
     calls = [
         (getattr(n.func, "id", None) or getattr(n.func, "attr", None))
@@ -88,7 +90,7 @@ def _c_fund_archive_wired(c: Ctx) -> tuple[bool, str, str, str]:
     api_src = (_ROOT / "app/api/routers/fundamentals.py")
     api_wired = api_src.exists() and "FundamentalsStore" in api_src.read_text(encoding="utf-8", errors="replace")
     ok = not missing and not miss_defs and asof_wired and api_wired
-    exp = "6 表 + 7 方法 + asof_join + 只读区间 API 全部真实引用（API 禁裸 SQL）"
+    exp = "7 表 + 8 方法 + asof_join + 只读区间 API 全部真实引用（API 禁裸 SQL）"
     obs = f"missing_tables={missing} missing_defs={miss_defs} asof_join={asof_wired} api_wired={api_wired}"
     return ok, exp, obs, "CL-20261230-03 真实引用（防表建了没人读）"
 
@@ -127,3 +129,23 @@ def _c_fund_source_grade(c: Ctx) -> tuple[bool, str, str, str]:
     exp = "0 条缺级/缺时点/缺哈希；doc>=1 且 event>=1（禁空表真空通过）"
     obs = f"bad_doc={bad_doc} n_doc={n_doc} bad_evt={bad_evt} n_evt={n_evt} bad_reg={bad_reg}"
     return ok, exp, obs, "CL-20261230-03 门槛 A1 来源分级与血缘"
+
+
+def _c_fund_publish_calendar_verified(c: Ctx) -> tuple[bool, str, str, str]:
+    """A3：官方发布日历 >=20 条、多序列多期、零前视、零缺证、T+1 一致。"""
+    n, bad, series, periods = c.rows("""
+        SELECT count(*),
+               count(*) FILTER (
+                   WHERE verified IS NOT TRUE OR evidence_url = ''
+                      OR content_sha256 = ''
+                      OR published_at::date <= report_period
+                      OR effective_at <> published_at + interval '1 day'),
+               count(DISTINCT series_code),
+               count(DISTINCT report_period)
+          FROM fund_shadow.fund_publish_calendar
+    """)[0]
+    n, bad, series, periods = (int(x) for x in (n, bad, series, periods))
+    ok = n >= 20 and bad == 0 and series >= 2 and periods >= 12
+    exp = "n>=20, series>=2, periods>=12, bad=0（verified/URL/哈希/无前视/T+1）"
+    obs = f"n={n} bad={bad} series={series} periods={periods}"
+    return ok, exp, obs, "CL-20261230-03 门槛 A3 官方发布日历抽样零错配"
