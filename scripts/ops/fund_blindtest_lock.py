@@ -2,8 +2,11 @@
 """CL-20261230-03：Phase 1 门槛 B 事前锁定反常事件清单（A＋B 池）。
 
 客观规则（在归因执行前锁定，禁止事后挑样本）：
-  1. 日收盘 = 北京时间自然日最后一根 60m bar 的 close（MA888/EG888/CU888 主连口径）；
-     涨跌幅 = 当日收盘 / 前一交易日收盘 - 1（%）。
+  1. 日收盘 = 新浪连续主力日线收盘价（akshare futures_main_sina: MA0/EG0/CU0，
+     交易所日线交割日归属，非 60m 自然日聚合）；涨跌幅 = 当日收盘 / 前一交易日收盘 - 1（%）。
+     ★ v1 用 l1_mkt.bar_60m 按自然日聚合，经跨口径对拍证伪：2021-10-27 MA 自然日聚合
+       把 10-28 夜盘/日盘混入，算出 -13.812%（新浪真实日线 -9.60%，low 2644 实为 10-28
+       低点），属技术性聚合伪信号；v1 清单未进入归因即作废，v2 改用交易所日线口径。
   2. sigma = 该品种全样本日涨跌幅样本标准差；入选 |ret| >= 1.5*sigma 或年度极端 Top-3。
   3. 相邻 <=2 个交易日的连续触发合并为 1 个事件段，以段内 |ret| 最大日为代表。
   4. MA/EG 排除跨年窗口（12-28..次年 01-05）；CU 不排除（上轮未做 CU 归因）。
@@ -35,30 +38,23 @@ PER_VARIETY = 3
 N_CONTROLS = 2
 
 
+SINA_SYMBOL = {"MA888": "MA0", "EG888": "EG0", "CU888": "CU0"}
+
+
 def _fetch_daily():
-    sql = text("""
-        WITH d AS (
-            SELECT symbol, (bucket AT TIME ZONE 'Asia/Shanghai')::date AS day,
-                   (ARRAY_AGG(close ORDER BY bucket DESC))[1] AS c
-            FROM l1_mkt.bar_60m
-            WHERE symbol IN ('MA888','EG888','CU888')
-              AND bucket >= CAST(:st AS timestamptz)
-              AND bucket < CAST(:en AS timestamptz)
-            GROUP BY 1, 2
-        )
-        SELECT symbol, day, c,
-               (c / LAG(c) OVER (PARTITION BY symbol ORDER BY day) - 1) * 100 AS ret
-        FROM d ORDER BY symbol, day
-    """)
-    with session_scope() as s:
-        rows = s.execute(sql, {
-            "st": START + " 00:00:00+08",
-            "en": (date.fromisoformat(END) + timedelta(days=1)).isoformat() + " 00:00:00+08",
-        }).fetchall()
+    import akshare as ak
+
     out = {sym: [] for sym in SYMBOLS}
-    for sym, day, c, ret in rows:
-        if ret is not None and c is not None:
-            out[sym].append({"day": day, "close": float(c), "ret": float(ret)})
+    for sym in SYMBOLS:
+        df = ak.futures_main_sina(symbol=SINA_SYMBOL[sym])
+        df = df[df["日期"].astype(str).between(START, END)].sort_values("日期")
+        prev = None
+        for _, r in df.iterrows():
+            d = date.fromisoformat(str(r["日期"])[:10])
+            c = float(r["收盘价"])
+            if prev is not None and prev > 0:
+                out[sym].append({"day": d, "close": c, "ret": (c / prev - 1) * 100})
+            prev = c
     return out
 
 
@@ -120,8 +116,8 @@ def build_manifest() -> dict:
                 break
     manifest = {
         "cl_id": "CL-20261230-03",
-        "rule_version": "v1-lock-before-attribution",
-        "source": "l1_mkt.bar_60m aggregated to Beijing-calendar-day close; MA888/EG888/CU888",
+        "rule_version": "v2-lock-before-attribution (v1 bar_60m natural-day aggregation rejected by cross-caliber falsification)",
+        "source": "akshare futures_main_sina MA0/EG0/CU0 交易所日线收盘/前收盘",
         "sample_window": [START, END],
         "k_sigma": K_SIGMA,
         "per_variety": PER_VARIETY,
@@ -142,6 +138,8 @@ def write_shadow(manifest: dict) -> int:
     """把封存清单写入影子库（event_kind=blindtest_manifest，仅行情侧事实，无归因文本）。"""
     n = 0
     with session_scope() as s:
+        s.execute(text("DELETE FROM fund_shadow.fund_archive_event "
+                       "WHERE event_kind = 'blindtest_manifest'"))
         for row in manifest["events"] + manifest["controls"]:
             eid = row["event_id"]
             payload = json.dumps(row, ensure_ascii=False, sort_keys=True)
@@ -151,7 +149,7 @@ def write_shadow(manifest: dict) -> int:
                      mechanism_c, unexplained_residual, source_grade, published_at,
                      source_code, url, content_sha256, backfill_flag, event_kind)
                 VALUES (:id, :v, :ed, 'blindtest_manifest', :hl, :fact,
-                        '', '', 'A', :pub, 'QHYC_BAR60M', '', :sha, false,
+                        '', '', 'A', :pub, 'SINA_MAIN_DAILY', '', :sha, false,
                         'blindtest_manifest')
                 ON CONFLICT (event_id) DO UPDATE SET
                     headline=EXCLUDED.headline, fact_a=EXCLUDED.fact_a,
