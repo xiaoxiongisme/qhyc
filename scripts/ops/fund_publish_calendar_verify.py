@@ -138,17 +138,21 @@ def write_shadow() -> int:
     return n
 
 
+def _norm_ts(v) -> str:
+    return datetime.fromisoformat(str(v).replace(" ", "T")[:19]).isoformat()
+
+
 def verify_written() -> dict:
     with session_scope() as s:
         rows = FundArchiveStore.publish_calendar(s)
         as_of_rows = FundArchiveStore.publish_calendar(s, as_of="2025-06-01")
     expect = {(r["source_code"], r["series_code"], r["report_period"] + "-01",
-               r["published_at"]) for r in OFFICIAL_SAMPLE}
+               _norm_ts(r["published_at"])) for r in OFFICIAL_SAMPLE}
     got = {(r["source_code"], r["series_code"], str(r["report_period"]),
-            r["published_at"].isoformat()[:19]) for r in rows}
+            _norm_ts(r["published_at"])) for r in rows}
     expect_as_of = {x for x in expect if x[3] <= "2025-06-01T00:00:00"}
     got_as_of = {(r["source_code"], r["series_code"], str(r["report_period"]),
-                  r["published_at"].isoformat()[:19]) for r in as_of_rows}
+                  _norm_ts(r["published_at"])) for r in as_of_rows}
     return {
         "rows": len(rows), "mismatch": len(expect ^ got),
         "as_of_20250601_rows": len(as_of_rows),
