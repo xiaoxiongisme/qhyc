@@ -309,6 +309,9 @@ def run_m4() -> dict:
     out = {}
     with session_scope() as s:
         before = _c_fund_publish_calendar_verified(_guard_ctx(s))
+        # 先摘库层 CHECK 模拟约束绕过，确保断言的是守卫捕获而非 DB 约束拦截
+        s.execute(text("ALTER TABLE fund_shadow.fund_publish_calendar "
+                       "DROP CONSTRAINT ck_fund_pub_after_period"))
         s.execute(text("""
             INSERT INTO fund_shadow.fund_publish_calendar
                 (source_code, series_code, report_period, published_at, effective_at,
