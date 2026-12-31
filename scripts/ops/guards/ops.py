@@ -2642,7 +2642,8 @@ def _c_exit_scan_return_contract(c: Ctx) -> tuple[bool, str, str, str]:
     if "message = _truncate(repr(retval))" in reg:
         bad.append("task_registry._on_done 仍存在 repr(None) 直接落库")
 
+    null_guard = 'message = "" if retval is None else' in reg
     return not bad, label, (
         f"returns={n_rets} skip_reasons={skip_reasons} "
-        f"registry_null_guard={'message = \"\" if retval is None else' in reg}"
+        f"registry_null_guard={null_guard}"
     ), "; ".join(bad)
