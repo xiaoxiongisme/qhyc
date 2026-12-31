@@ -2062,7 +2062,10 @@ def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
     # CL-20261231-05：--full-window 起点日 09:01 恰被截断的自动化断言必须真接线、
     # 真留痕，且近 7 天有「截断 + 相邻重采覆盖成立」的非空实证（禁空集假等价）。
     has_boundary_fn = "def assert_first_cumulative_start_boundary(" in src
-    has_boundary_call = src.count("self._check_first_cum_boundary(rows)") >= 2
+    has_boundary_call = (
+        src.count("self._check_first_cum_boundary(") >= 2
+        and 'mode="full_window" if full_window else "realtime"' in src
+    )
     import json as _json
     boundary_rows = c.rows("""
         SELECT extra->>'full_window', extra->'first_cum_boundary'
