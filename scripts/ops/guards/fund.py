@@ -132,8 +132,15 @@ def _c_fund_source_grade(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_fund_publish_calendar_verified(c: Ctx) -> tuple[bool, str, str, str]:
-    """A3：官方发布日历 >=20 条、多序列多期、零前视、零缺证、T+1 一致。"""
-    n, bad, series, periods = c.rows("""
+    """A3：官方发布日历 >=20 条、多序列多期、零前视、零缺证、T+1 一致，
+    且与一手公告锁定清单逐条全字段哈希对拍（CL-20261231-07）。
+    """
+    import hashlib
+    import importlib.util as _ilu
+    import json as _json
+    from datetime import datetime as _dt, timedelta as _td
+
+    n, bad, series, periods, sources = c.rows("""
         SELECT count(*),
                count(*) FILTER (
                    WHERE verified IS NOT TRUE OR evidence_url = ''
@@ -141,11 +148,43 @@ def _c_fund_publish_calendar_verified(c: Ctx) -> tuple[bool, str, str, str]:
                       OR published_at::date <= report_period
                       OR effective_at <> published_at + interval '1 day'),
                count(DISTINCT series_code),
-               count(DISTINCT report_period)
+               count(DISTINCT report_period),
+               count(DISTINCT source_code)
           FROM fund_shadow.fund_publish_calendar
     """)[0]
-    n, bad, series, periods = (int(x) for x in (n, bad, series, periods))
-    ok = n >= 20 and bad == 0 and series >= 2 and periods >= 12
-    exp = "n>=20, series>=2, periods>=12, bad=0（verified/URL/哈希/无前视/T+1）"
-    obs = f"n={n} bad={bad} series={series} periods={periods}"
-    return ok, exp, obs, "CL-20261230-03 门槛 A3 官方发布日历抽样零错配"
+    n, bad, series, periods, sources = (int(x) for x in (n, bad, series, periods, sources))
+    # 单一事实源：直接 import 纯标准库模块级对象，禁脆弱字符串切割
+    spec = _ilu.spec_from_file_location(
+        "_fund_cal_lock", str(_ROOT / "app/data/fund_publish_calendar.py"))
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    expect = set()
+    for row in mod.OFFICIAL_CALENDAR_LOCK:
+        rp = row["report_period"] + "-01"
+        pub = _dt.fromisoformat(row["published_at"])
+        eff = pub + _td(days=1)
+        sha = hashlib.sha256(_json.dumps(
+            row, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        expect.add((row["source_code"], row["series_code"], rp,
+                    pub.isoformat(timespec="seconds"), eff.isoformat(timespec="seconds"),
+                    row["evidence_url"], sha))
+    raw = c.rows("""
+        SELECT source_code, series_code, report_period::text,
+               published_at, effective_at, evidence_url, content_sha256
+          FROM fund_shadow.fund_publish_calendar
+    """) or []
+    def _norm(v):
+        return _dt.fromisoformat(str(v).replace(" ", "T")[:19]).isoformat(timespec="seconds")
+    got = {(r[0], r[1], r[2], _norm(r[3]), _norm(r[4]), r[5], r[6]) for r in raw}
+    missing = len(expect - got)
+    extra = len(got - expect)
+    src_set = {r[0] for r in raw}
+    need_src = {"STATS_GOV", "CUSTOMS_GOV"}
+    src_ok = need_src <= src_set
+    ok = (n >= 20 and bad == 0 and series >= 2 and periods >= 12
+          and sources >= 2 and src_ok and missing == 0 and extra == 0)
+    exp = ("n>=20, series>=2, periods>=12, bad=0（verified/URL/哈希/无前视/T+1）, "
+           "STATS_GOV+CUSTOMS_GOV 双来源, 与一手公告锁定清单逐条全字段一致")
+    obs = (f"n={n} bad={bad} series={series} periods={periods} sources={sources} "
+           f"lock_missing={missing} lock_extra={extra} src_ok={src_ok}")
+    return ok, exp, obs, "CL-20261230-03/CL-20261231-07 门槛 A3 官方发布日历逐条零错配"

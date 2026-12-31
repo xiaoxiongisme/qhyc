@@ -49,7 +49,155 @@ RULES: dict[str, dict[str, Any]] = {
         "hour": 10,
         "verified_by_default": False,
     },
+    "customs_monthly": {
+        "desc": "海关月度快讯/月刊/在线查询：默认次月 15 日 10:00+08 草稿，禁直接入库；须按海关总署年度公告逐期覆盖",
+        "lag_days": 45,
+        "hour": 10,
+        "verified_by_default": False,
+    },
+    "customs_annual": {
+        "desc": "海关统计年鉴：默认次年 9 月 30 日 10:00+08 草稿，禁直接入库；须按海关总署年度公告逐期覆盖",
+        "lag_days": 638,
+        "hour": 10,
+        "verified_by_default": False,
+    },
 }
+
+# ---------------------------------------------------------------------------
+# CL-20261231-07：一手官方发布日锁定清单（单一事实源）
+# 守卫 FUND-PUBLISH-CALENDAR、写入脚本、定期巡检共用本常量，避免多处抄录漂移。
+# 每条 dict 严格保持 5 键，与 fund_shadow.fund_publish_calendar.content_sha256
+# 的既有算法 json.dumps(row, ensure_ascii=False, sort_keys=True) 逐位一致。
+# ---------------------------------------------------------------------------
+NBS_CAL_2026 = "https://www.stats.gov.cn/sj/fbrc/"
+NBS_CAL_2025 = "https://www.stats.gov.cn/sj/fbrc/ljxxfb/202412/t20241230_1957931.html"
+CUSTOMS_CAL_2026 = (
+    "http://www.customs.gov.cn/customs/2026-03/11/article_2026031116150585435.html"
+)
+
+CUSTOMS_2026_ANNOUNCEMENT: dict[str, str] = {
+    "issuer": "海关总署",
+    "title": "海关总署公告2025年第240号（关于2026年中国海关统计数据公布时间的公告）",
+    "doc_no": "海关总署公告2025年第240号",
+    "published_at": "2026-03-11 16:09+08",
+    "signed_at": "2025-12-05",
+    "effective_year": "2026",
+    "validity": "现行有效（2026年度）",
+    "url": CUSTOMS_CAL_2026,
+    "fetched_at": "2026-12-31 20:30+08",
+    "time_basis": (
+        "公告仅给公布日期未给时刻；保守锚定当日 15:00+08（收盘后），"
+        "effective_at=published_at+1天，对日频 T+1 口径的首次可得日无影响"
+    ),
+    "period_basis": (
+        "按公告注一/注七：表内「N月」行公布上月数据；2月不公布；"
+        "3月行公布1月和2月合计数据（report_period 以期末 2026-02 表示）；"
+        "9月30日年鉴为2025年度正式数据（report_period=2025-01-01）"
+    ),
+}
+
+OFFICIAL_RULE_BY_SERIES: dict[str, str] = {
+    "NBS_CPI": "gov_monthly",
+    "NBS_PPI": "gov_monthly",
+    "NBS_MACRO": "gov_monthly",
+    "CUSTOMS_FLASH": "customs_monthly",
+    "CUSTOMS_MONTHLY": "customs_monthly",
+    "CUSTOMS_ONLINE": "customs_monthly",
+    "CUSTOMS_YEARBOOK": "customs_annual",
+}
+
+# 海关公告原文列示的日期与中文星期（用于抄录正确性交叉校验，非 PIT 锚）
+CUSTOMS_2026_WEEKDAYS: dict[str, str] = {
+    "2026-01-14": "星期三", "2026-01-18": "星期日", "2026-01-20": "星期二",
+    "2026-03-10": "星期二", "2026-03-18": "星期三", "2026-03-20": "星期五",
+    "2026-04-14": "星期二", "2026-04-18": "星期六", "2026-04-20": "星期一",
+    "2026-05-09": "星期六", "2026-05-18": "星期一", "2026-05-20": "星期三",
+    "2026-06-09": "星期二", "2026-06-18": "星期四", "2026-06-20": "星期六",
+    "2026-07-14": "星期二", "2026-07-18": "星期六", "2026-07-20": "星期一",
+    "2026-08-07": "星期五", "2026-08-18": "星期二", "2026-08-20": "星期四",
+    "2026-09-08": "星期二", "2026-09-18": "星期五", "2026-09-20": "星期日",
+    "2026-09-30": "星期三",
+    "2026-10-14": "星期三", "2026-10-18": "星期日", "2026-10-20": "星期二",
+    "2026-11-10": "星期二", "2026-11-18": "星期三", "2026-11-20": "星期五",
+    "2026-12-08": "星期二", "2026-12-18": "星期五", "2026-12-20": "星期日",
+}
+
+# 公告注七明确的合并期与年鉴口径说明（不进入 content_sha256）
+CUSTOMS_2026_PERIOD_NOTES: dict[tuple[str, str], str] = {
+    ("2026-02", "CUSTOMS_FLASH"): "2026年1月和2月合计快讯（公告注七）",
+    ("2026-02", "CUSTOMS_MONTHLY"): "2026年1月和2月月刊（公告注七）",
+    ("2026-02", "CUSTOMS_ONLINE"): "2026年1月和2月在线查询数据（公告注七）",
+    ("2025-01", "CUSTOMS_YEARBOOK"): "2025年度海关统计年鉴（公告注五）",
+}
+
+
+def _nbs_rows() -> list[dict[str, str]]:
+    dates_2026 = [
+        ("2025-12", "2026-01-09 09:30"), ("2026-01", "2026-02-11 09:30"),
+        ("2026-02", "2026-03-09 09:30"), ("2026-03", "2026-04-10 09:30"),
+        ("2026-04", "2026-05-11 09:30"), ("2026-05", "2026-06-10 09:30"),
+        ("2026-06", "2026-07-09 09:30"), ("2026-07", "2026-08-09 09:30"),
+        ("2026-08", "2026-09-09 09:30"), ("2026-09", "2026-10-14 09:30"),
+        ("2026-10", "2026-11-09 09:30"), ("2026-11", "2026-12-09 09:30"),
+    ]
+    dates_2025_cpi = [
+        ("2024-12", "2025-01-09 09:30"), ("2025-01", "2025-02-09 09:30"),
+        ("2025-02", "2025-03-09 09:30"), ("2025-03", "2025-04-10 09:30"),
+        ("2025-04", "2025-05-10 09:30"), ("2025-05", "2025-06-09 09:30"),
+        ("2025-06", "2025-07-09 09:30"), ("2025-07", "2025-08-09 09:30"),
+        ("2025-08", "2025-09-10 09:30"), ("2025-09", "2025-10-15 09:30"),
+        ("2025-10", "2025-11-09 09:30"), ("2025-11", "2025-12-10 09:30"),
+    ]
+    dates_2026_macro = [
+        ("2025-12", "2026-01-19 10:00"), ("2026-02", "2026-03-16 10:00"),
+        ("2026-03", "2026-04-16 10:00"), ("2026-04", "2026-05-18 10:00"),
+        ("2026-05", "2026-06-16 10:00"),
+    ]
+    return (
+        [dict(source_code="STATS_GOV", series_code="NBS_PPI", report_period=rp,
+              published_at=pub, evidence_url=NBS_CAL_2026) for rp, pub in dates_2026]
+        + [dict(source_code="STATS_GOV", series_code="NBS_CPI", report_period=rp,
+                published_at=pub, evidence_url=NBS_CAL_2025) for rp, pub in dates_2025_cpi]
+        + [dict(source_code="STATS_GOV", series_code="NBS_MACRO", report_period=rp,
+                published_at=pub, evidence_url=NBS_CAL_2026) for rp, pub in dates_2026_macro]
+    )
+
+
+def _customs_rows() -> list[dict[str, str]]:
+    """海关总署公告2025年第240号《2026年中国海关统计数据公布时间表》。
+
+    每行 (report_period, 快讯日, 月刊日, 在线查询日, [年鉴日])；
+    2月不公布；3月行公布1月和2月合计；9月30日公布2025年度年鉴。
+    """
+    monthly = [
+        ("2025-12", "2026-01-14", "2026-01-18", "2026-01-20"),
+        ("2026-02", "2026-03-10", "2026-03-18", "2026-03-20"),
+        ("2026-03", "2026-04-14", "2026-04-18", "2026-04-20"),
+        ("2026-04", "2026-05-09", "2026-05-18", "2026-05-20"),
+        ("2026-05", "2026-06-09", "2026-06-18", "2026-06-20"),
+        ("2026-06", "2026-07-14", "2026-07-18", "2026-07-20"),
+        ("2026-07", "2026-08-07", "2026-08-18", "2026-08-20"),
+        ("2026-08", "2026-09-08", "2026-09-18", "2026-09-20"),
+        ("2026-09", "2026-10-14", "2026-10-18", "2026-10-20"),
+        ("2026-10", "2026-11-10", "2026-11-18", "2026-11-20"),
+        ("2026-11", "2026-12-08", "2026-12-18", "2026-12-20"),
+    ]
+    out: list[dict[str, str]] = []
+    for rp, flash, monthly_day, online in monthly:
+        for ser, day in (("CUSTOMS_FLASH", flash), ("CUSTOMS_MONTHLY", monthly_day),
+                         ("CUSTOMS_ONLINE", online)):
+            out.append(dict(source_code="CUSTOMS_GOV", series_code=ser,
+                            report_period=rp, published_at=f"{day} 15:00",
+                            evidence_url=CUSTOMS_CAL_2026))
+    out.append(dict(source_code="CUSTOMS_GOV", series_code="CUSTOMS_YEARBOOK",
+                    report_period="2025-01", published_at="2026-09-30 15:00",
+                    evidence_url=CUSTOMS_CAL_2026))
+    return out
+
+
+OFFICIAL_CALENDAR_LOCK: tuple[dict[str, str], ...] = tuple(_nbs_rows() + _customs_rows())
+NBS_OFFICIAL_SAMPLE: tuple[dict[str, str], ...] = tuple(_nbs_rows())
+CUSTOMS_OFFICIAL_SAMPLE: tuple[dict[str, str], ...] = tuple(_customs_rows())
 
 
 def derive(
