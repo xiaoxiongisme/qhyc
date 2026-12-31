@@ -2065,20 +2065,21 @@ def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
     has_boundary_call = src.count("self._check_first_cum_boundary(rows)") >= 2
     import json as _json
     boundary_rows = c.rows("""
-        SELECT extra->'first_cum_boundary'
+        SELECT extra->>'full_window', extra->'first_cum_boundary'
         FROM ops.l0_ingest_audit
-        WHERE extra->>'full_window' = 'true'
-          AND jsonb_typeof(extra->'first_cum_boundary') = 'object'
+        WHERE jsonb_typeof(extra->'first_cum_boundary') = 'object'
           AND run_at >= ((date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai')
                           - interval '7 days') AT TIME ZONE 'Asia/Shanghai')
-        ORDER BY run_at DESC LIMIT 5
+        ORDER BY run_at DESC LIMIT 10
     """) or []
     b_objs = []
-    for (raw,) in boundary_rows:
+    b_modes: set[str] = set()
+    for fw, raw in boundary_rows:
         if isinstance(raw, str):
             raw = _json.loads(raw)
         if isinstance(raw, dict):
             b_objs.append(raw)
+            b_modes.add("full_window" if fw == "true" else "realtime")
     b_bad = [b for b in b_objs
              if b.get("missing_start_days") or b.get("leaked_days")]
     b_cov = [b for b in b_objs
@@ -2086,11 +2087,13 @@ def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
     if not has_boundary_fn or not has_boundary_call:
         bad.append("采集侧起点日 09:01 截断断言未接线")
     if not b_objs:
-        bad.append("近7天无 full_window 起点日 09:01 边界审计（空集假等价）")
+        bad.append("近7天无起点日 09:01 边界审计（空集假等价）")
     if b_bad:
         bad.append(f"起点日 09:01 截断断言失败 {len(b_bad)} 次")
     if not b_cov:
-        bad.append("近7天无「09:01 被截断且相邻重采覆盖成立」的实证")
+        bad.append("近7天无「09:01 被截断且相邻覆盖成立」的实证")
+    if not {"full_window", "realtime"}.issubset(b_modes):
+        bad.append("近7天缺 full_window/realtime 双路径断言实证")
     if not has_0901:
         bad.append("缺 full-window 首根 09:01 限定")
     if not has_excl_guard:
@@ -2103,5 +2106,6 @@ def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
     return (not bad), label, (
         f"未剔除首根={n_bad} / 源头防线={static_ok} / "
         f"重采保护={has_0901 and has_excl_guard} / 重采调度={reclaim_ok} / "
-        f"起点截断断言={len(b_cov)}次覆盖成立,{len(b_bad)}次失败"
+        f"起点截断断言={len(b_cov)}次覆盖成立,{len(b_bad)}次失败,"
+        f"双路径={','.join(sorted(b_modes)) or 'none'}"
     ), "; ".join(bad)

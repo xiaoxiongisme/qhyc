@@ -142,5 +142,38 @@ def test_guard_refuses_empty_boundary_evidence():
     src = (ROOT / "scripts/ops/guards/data.py").read_text(encoding="utf-8")
     assert "jsonb_typeof(extra->'first_cum_boundary') = 'object'" in src
     assert "b_cov" in src and "空集假等价" in src
+    assert '{"full_window", "realtime"}.issubset(b_modes)' in src
     mc = (ROOT / "app/ingest/minute_collector.py").read_text(encoding="utf-8")
-    assert mc.count("self._check_first_cum_boundary(rows)") >= 2
+    assert mc.count("self._check_first_cum_boundary(") >= 2
+
+
+def test_realtime_and_full_window_both_call_boundary_check():
+    """CL-20261231-06：实时与重采两条路径均调用强断言，不受 if full_window 限制。"""
+    import ast
+    tree = ast.parse((ROOT / "app/ingest/minute_collector.py").read_text(encoding="utf-8"))
+    parent = {}
+    for n in ast.walk(tree):
+        for ch in ast.iter_child_nodes(n):
+            parent[ch] = n
+    calls = [n for n in ast.walk(tree)
+             if isinstance(n, ast.Call)
+             and isinstance(n.func, ast.Attribute)
+             and n.func.attr == "_check_first_cum_boundary"]
+    assert len(calls) >= 2
+    modes = set()
+    for c in calls:
+        p = parent.get(c)
+        assert not (isinstance(p, ast.If) and "full_window" in ast.unparse(p.test)), (
+            "截断断言被 if full_window 限制，实时路径仍只 warning")
+        kw = [k.value for k in c.keywords if k.arg == "mode"]
+        assert kw, "_check_first_cum_boundary 缺显式 mode"
+        vals = []
+        for v in kw:
+            if isinstance(v, ast.Constant):
+                vals.append(v.value)
+            elif isinstance(v, ast.IfExp) and isinstance(v.body, ast.Constant) \
+                    and isinstance(v.orelse, ast.Constant):
+                vals.extend((v.body.value, v.orelse.value))
+        assert vals, "_check_first_cum_boundary mode 非静态字面量"
+        modes.update(vals)
+    assert modes == {"full_window", "realtime"}

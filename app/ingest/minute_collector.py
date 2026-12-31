@@ -313,24 +313,32 @@ class MinuteCollector:
         """
         return dict(self._symbol_ohlc)
 
-    def _check_first_cum_boundary(self, rows: list[dict]) -> None:
-        """CL-20261231-05：串行路径调用，聚合起点日 09:01 截断断言到巡检审计。"""
+    def _check_first_cum_boundary(self, rows: list[dict], mode: str = "realtime") -> None:
+        """CL-20261231-05/06：串行路径调用，聚合起点日 09:01 截断断言到巡检审计。
+
+        实时 120 根路径与 --full-window 重采都会截断起点日 09:01
+        （生产 continuous 链实测实时 min_ts 常为 10:35/10:43），两条路径
+        统一执行 DB 覆盖断言；无截断时零 DB 查询，不影响非交易时段开销。
+        """
         audit = assert_first_cumulative_start_boundary(self.session, rows)
         keys = ("truncated_start_days", "missing_start_days",
                 "leaked_days", "covered_days")
-        agg = self._guard.setdefault("first_cum_boundary", {k: [] for k in keys})
+        agg = self._guard.setdefault(
+            "first_cum_boundary", {**{k: [] for k in keys}, "modes": []})
         for k in keys:
             agg[k] = sorted(set(agg[k]) | set(audit[k]))
+        if mode not in agg["modes"]:
+            agg["modes"].append(mode)
         if not audit["ok"]:
             self._guard["guard_failed"] = True
             logger.error(
-                f"[minute] 起点日 09:01 截断断言失败："
+                f"[minute] 起点日 09:01 截断断言失败（mode={mode}）："
                 f"missing={audit['missing_start_days']} "
-                f"leaked={audit['leaked_days']}（CL-20261231-05）")
+                f"leaked={audit['leaked_days']}（CL-20261231-05/06）")
         elif audit["truncated_start_days"]:
             logger.warning(
-                f"[minute] --full-window 起点日 09:01 已截断，"
-                f"相邻重采覆盖成立：{audit['covered_days']}（CL-20261231-05）")
+                f"[minute] {mode} 起点日 09:01 已截断，"
+                f"相邻覆盖成立：{audit['covered_days']}（CL-20261231-05/06）")
 
     # ---------- 公开 API ----------
     def collect_symbol(
@@ -345,8 +353,8 @@ class MinuteCollector:
         if dry_run:
             logger.info(f"[minute] {spec.symbol} DRY-RUN 拉取 {len(rows)} 行（未写库）")
             return len(rows)
-        if full_window:
-            self._check_first_cum_boundary(rows)
+        self._check_first_cum_boundary(
+            rows, mode="full_window" if full_window else "realtime")
         written = self._upsert(rows)
         logger.info(f"[minute] {spec.symbol} upserted {written}/{len(rows)}")
         return len(rows)
@@ -459,8 +467,8 @@ class MinuteCollector:
             if dry_run:
                 results.append({"symbol": spec.symbol, "rows": len(rows)})
                 continue
-            if full_window:
-                self._check_first_cum_boundary(rows)
+            self._check_first_cum_boundary(
+                rows, mode="full_window" if full_window else "realtime")
             try:
                 self._upsert(rows)
                 results.append({"symbol": spec.symbol, "rows": len(rows)})
