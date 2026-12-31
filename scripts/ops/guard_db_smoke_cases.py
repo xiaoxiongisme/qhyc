@@ -470,7 +470,7 @@ SMOKE_CASES_RAW = [{'key': 'BAR-GRID-VALID',
             "message) VALUES ('five_min_exit_scan', 'success', now() - interval '1 minute', now(), 60, "
             "'exit_plan_failed: 4')"],
   'empty': ["DELETE FROM ops.scheduled_task_run WHERE task_id='five_min_exit_scan'"],
-  'expect_empty_false': False,
+  'expect_empty_false': True,
   'note': '离场失败',
   'wl': None,
   'dirty_wl': None,
