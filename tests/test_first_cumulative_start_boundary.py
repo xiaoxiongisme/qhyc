@@ -6,7 +6,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from sqlalchemy import text as sa_text
+
 from app.ingest.minute_collector import (
+    FIRST_CUM_BOUNDARY_SQL,
     _mask_first_cumulative,
     assert_first_cumulative_start_boundary,
     first_cumulative_audit,
@@ -33,11 +36,24 @@ class _FakeSession:
         self.params = None
 
     def execute(self, sql, params=None):
+        # 真实解析 SQLAlchemy bindparam：防止 ":day::date" 这类未被识别的占位符
+        # 在本地假 session 下假绿、到生产 psycopg 才报 SyntaxError。
+        compiled = sa_text(str(sql))
+        assert set(compiled._bindparams) == set(params or {}), (
+            f"SQL 占位符与参数不一致: {set(compiled._bindparams)} vs {set(params or {})}")
         self.params = params
         return self
 
     def first(self):
         return self.result
+
+
+def test_boundary_sql_bindparams_compile():
+    """SQLAlchemy text() 必须解析出全部 4 个绑定参数，且带显式时间下界。"""
+    compiled = sa_text(FIRST_CUM_BOUNDARY_SQL)
+    assert set(compiled._bindparams) == {"sym", "day", "lo", "hi"}
+    assert "ts >= :lo" in FIRST_CUM_BOUNDARY_SQL
+    assert ":day::date" not in FIRST_CUM_BOUNDARY_SQL
 
 
 def test_audit_detects_window_start_truncating_0901():

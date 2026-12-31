@@ -140,6 +140,18 @@ def _mask_first_cumulative(rows: list[dict]) -> int:
     return len(first_cumulative_audit(rows)["masked_days"])
 
 
+# CL-20261231-05：起点日 09:01 截断覆盖查证 SQL（显式时间下界，禁全表扫）。
+FIRST_CUM_BOUNDARY_SQL = """
+            SELECT count(*), max(volume), max(caliber_vol)
+            FROM l0_raw.minute_bar
+            WHERE src='akshare_1min' AND layer='continuous'
+              AND symbol = :sym
+              AND ts >= :lo AND ts < :hi
+              AND (ts AT TIME ZONE 'Asia/Shanghai')::date = CAST(:day AS date)
+              AND (ts AT TIME ZONE 'Asia/Shanghai')::time = '09:01:00'
+        """
+
+
 def assert_first_cumulative_start_boundary(session, rows: list[dict]) -> dict:
     """CL-20261231-05：起点日 09:01 被截断时，断言已由相邻重采覆盖且无漏网污染。
 
@@ -174,15 +186,8 @@ def assert_first_cumulative_start_boundary(session, rows: list[dict]) -> dict:
         hi = datetime.combine(d + timedelta(days=1), time.min, tzinfo=_SH_TZ) + timedelta(hours=1)
         # 显式时间下界/上界：既满足 hypertable 聚合时间下界契约
         # （CL-20261228-06/08/09，防 OOM 全表扫），又把扫描窗口锁在目标自然日 ±1h。
-        row = session.execute(_text("""
-            SELECT count(*), max(volume), max(caliber_vol)
-            FROM l0_raw.minute_bar
-            WHERE src='akshare_1min' AND layer='continuous'
-              AND symbol = :sym
-              AND ts >= :lo AND ts < :hi
-              AND (ts AT TIME ZONE 'Asia/Shanghai')::date = :day::date
-              AND (ts AT TIME ZONE 'Asia/Shanghai')::time = '09:01:00'
-        """), {"sym": sym, "day": day, "lo": lo, "hi": hi}).first()
+        row = session.execute(_text(FIRST_CUM_BOUNDARY_SQL),
+                              {"sym": sym, "day": day, "lo": lo, "hi": hi}).first()
         n, v, cvol = (int(row[0]), row[1], row[2]) if row else (0, None, None)
         if n == 0:
             missing.append(key)
