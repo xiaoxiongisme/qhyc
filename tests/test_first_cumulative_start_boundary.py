@@ -81,7 +81,9 @@ def test_boundary_assert_ok_when_db_covers_clean_0901():
     out = assert_first_cumulative_start_boundary(sess, rows)
     assert out["ok"] is True
     assert out["covered_days"] == ["AO888:2026-12-24"]
-    assert sess.params == {"sym": "AO888", "day": "2026-12-24"}
+    assert sess.params["sym"] == "AO888" and sess.params["day"] == "2026-12-24"
+    assert sess.params["lo"].isoformat().startswith("2026-12-23T23:00:00")
+    assert sess.params["hi"].isoformat().startswith("2026-12-25T01:00:00")
 
 
 def test_boundary_assert_ok_when_db_marked_excluded():
