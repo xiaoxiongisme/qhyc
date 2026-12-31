@@ -2573,3 +2573,76 @@ def _c_browser_runtime_health(c: Ctx) -> tuple[bool, str, str, str]:
     obs = (f"ok={st.get('ok')} binaries={len(st.get('binaries') or [])} "
            f"自检age={age_txt} 仓单上次成功={wr_txt}")
     return (not probs), label, obs, "；".join(probs)
+
+
+def _exit_scan_return_violations(seg: str) -> tuple[list[str], int, list[str]]:
+    """纯函数 AST 穷举 _five_min_exit_job 的所有 return 路径（供守卫与单测共用）。"""
+    import ast as _ast
+
+    tree = _ast.parse(seg)
+    fn = next((n for n in tree.body if isinstance(n, _ast.FunctionDef)), None)
+    if fn is None:
+        return ["未找到 _five_min_exit_job AST 节点"], 0, []
+    rets = [n for n in _ast.walk(fn) if isinstance(n, _ast.Return)]
+    bad_rets = []
+    reasons = set()
+    for r in rets:
+        v = r.value
+        if v is None or (isinstance(v, _ast.Constant) and v.value is None):
+            bad_rets.append("裸 return / return None")
+        elif isinstance(v, _ast.Call) and isinstance(v.func, _ast.Name) and v.func.id == "_skip_result":
+            if v.args and isinstance(v.args[0], _ast.Constant):
+                reasons.add(v.args[0].value)
+        elif not isinstance(v, _ast.Dict):
+            bad_rets.append(f"非结构化返回 {type(v).__name__}")
+    if bad_rets:
+        bad_rets = [f"_five_min_exit_job 违规 return: {bad_rets}"]
+    if not {"switch_off", "non_trading_session"} <= reasons:
+        bad_rets.append(f"缺关键跳过原因: {sorted(reasons)}")
+    return bad_rets, len(rets), sorted(reasons)
+
+
+def _c_exit_scan_return_contract(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261231-03：离场扫描所有跳过路径必须返回结构化结果，禁写字符串 'None'。
+
+    根因（2026-12-31 08:00~08:45 实证）：非交易时段 ``_five_min_exit_job`` 裸
+    ``return`` 返回 None，``task_registry._on_done`` 用 ``repr(retval)`` 落库为
+    字符串 ``'None'``（非 DB NULL），近 7 天波及 1274 条 five_min_exit_scan
+    与全部 Python 作业的时段早退，使守卫无法区分「预期跳过」与「静默异常早退」。
+    本守卫做 AST 穷举所有 return 路径 + 行为级对拍五类跳过原因 + 记账层源码断言。
+    """
+    from app.jobs.source_tree import get_function_source
+
+    label = "离场扫描跳过返回结构化 dict 且记账层禁写字符串 'None'（CL-20261231-03）"
+    bad = []
+    n_rets = 0
+    skip_reasons: list[str] = []
+    try:
+        seg = get_function_source(_REPO_ROOT, "_five_min_exit_job")
+        ast_bad, n_rets, skip_reasons = _exit_scan_return_violations(seg)
+        bad.extend(ast_bad)
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"AST 解析失败 {type(exc).__name__}: {exc}")
+
+    try:
+        from app.jobs.five_min_exit import _skip_result
+        reasons = ("switch_off", "non_trading_session", "not_bucket_close_boundary",
+                   "round_done", "session_close_boundary")
+        wrong = [r for r in reasons
+                 if (lambda d: not isinstance(d, dict)
+                     or d.get("exit_plan_failed") != 0 or d.get("skipped") != r)(_skip_result(r))]
+        if wrong:
+            bad.append(f"_skip_result 行为不符: {wrong}")
+    except Exception as exc:  # noqa: BLE001
+        bad.append(f"_skip_result 导入失败 {type(exc).__name__}: {exc}")
+
+    reg = (_REPO_ROOT / "app/ops/task_registry.py").read_text(encoding="utf-8", errors="replace")
+    if 'message = "" if retval is None else' not in reg:
+        bad.append("task_registry._on_done 未对 retval is None 写空消息")
+    if "message = _truncate(repr(retval))" in reg:
+        bad.append("task_registry._on_done 仍存在 repr(None) 直接落库")
+
+    return not bad, label, (
+        f"returns={n_rets} skip_reasons={skip_reasons} "
+        f"registry_null_guard={'message = \"\" if retval is None else' in reg}"
+    ), "; ".join(bad)

@@ -20,11 +20,22 @@ from app.jobs.runtime import (
 )
 
 
-def _five_min_exit_job() -> None:
+def _skip_result(reason: str) -> dict:
+    """离场扫描统一跳过返回（CL-20261231-03）。
+
+    task_registry 把作业返回值 ``repr(retval)`` 写进 ``ops.scheduled_task_run.message``；
+    裸 ``return`` 会写成字符串 ``'None'``，守卫无法区分「交易时段预期跳过」与
+    「作业静默异常早退」。所有跳过路径统一返回带 exit_plan_failed:0 与 skipped 原因的 dict。
+    """
+    return {"exit_plan_failed": 0, "exit_plan_ok": 0, "exit_plan_eval": 0,
+            "exit_plan_failed_detail": [], "skipped": reason}
+
+
+def _five_min_exit_job() -> dict:
     """5m 模拟盘离场扫描：完整桶门 + TIME + 成交回执驱动关计划。"""
     if not _switch_on("five_min_exit_sim_enabled", "QH_FIVE_MIN_EXIT_SCAN", default=False):
         logger.debug("[scheduler] five_min_exit_sim_enabled=off → 跳过 5m 离场扫描")
-        return
+        return _skip_result("switch_off")
     import os
 
     if str(os.getenv("EXECUTION_BROKER", "sim")).lower() != "sim":
@@ -47,13 +58,12 @@ def _five_min_exit_job() -> None:
     now = datetime.now(_SH_TZ)
     if not is_hourly_collection_allowed(now):
         logger.info(f"[scheduler] 5m exit scan {now:%m-%d %H:%M} 非交易时段，跳过")
-        return
+        return _skip_result("non_trading_session")
 
     # CL-20261215-10：只在会话 5m 闭合桶时点评估 + 等本轮合成水位就绪（同 S2 扫描）。
     if not is_bucket_close_boundary(now):
         logger.debug(f"[scheduler] 5m exit scan {now:%m-%d %H:%M} 非 5m 闭合桶时点，跳过")
-        return {"exit_plan_failed": 0, "exit_plan_ok": 0, "exit_plan_eval": 0,
-                "exit_plan_failed_detail": [], "skipped": "not_bucket_close_boundary"}
+        return _skip_result("not_bucket_close_boundary")
     target_bucket = floor_5m(now)
     wait_state, covered = wait_closed_bucket_ready(
         target_bucket, timeout_sec=75.0, session_close_skip=True)
@@ -61,14 +71,12 @@ def _five_min_exit_job() -> None:
         logger.info(
             f"[scheduler] 5m exit scan {target_bucket:%m-%d %H:%M} 本轮无新闭合桶"
             f"（水位 {covered}，数据源缺分钟）→ 跳过本轮")
-        return {"exit_plan_failed": 0, "exit_plan_ok": 0, "exit_plan_eval": 0,
-                "exit_plan_failed_detail": [], "skipped": "round_done"}
+        return _skip_result("round_done")
     if wait_state == "session_close_boundary":
         logger.info(
             f"[scheduler] 5m exit scan {target_bucket:%m-%d %H:%M} 会话收盘边界"
             f"（水位 {covered}）→ 跳过本轮（CL-20261225-15）")
-        return {"exit_plan_failed": 0, "exit_plan_ok": 0, "exit_plan_eval": 0,
-                "exit_plan_failed_detail": [], "skipped": "session_close_boundary"}
+        return _skip_result("session_close_boundary")
     if wait_state != "ready":
         raise RuntimeError(
             f"[fail-loud] 5m exit scan 等待闭合桶 {target_bucket:%m-%d %H:%M} 水位就绪超时"

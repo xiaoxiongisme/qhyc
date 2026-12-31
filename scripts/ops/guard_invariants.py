@@ -216,6 +216,7 @@ from scripts.ops.guards.ops import (  # noqa: F401
     _c_l0_cross_src_quiet,
     _c_l0_replay_bounded,
     _c_exit_scan_fail,
+    _c_exit_scan_return_contract,
     _c_ops_qhyc_pipeline_off,
     _c_logger_bound,
     _c_auth_fail_closed,
@@ -735,6 +736,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # ★ 2026-12-15（CL-20261215-09）：离场失败不得静默降级。
     ("OPS-EXIT-SCAN-FAIL", "离场扫描最近失败后已连续成功 >=6 次且当前未停摆（CL-20261231-02 当下可判定）",
      "block", _c_exit_scan_fail),
+    ("OPS-EXIT-SCAN-RETURN-CONTRACT", "离场扫描跳过路径返回结构化结果且记账层禁写字符串 None（CL-20261231-03）",
+     "block", _c_exit_scan_return_contract),
     # CL-20261122-04：退场豁免是放宽判据，必须有真实引用断言锁住——
     # 既防「定义了没接线」，也防条件被悄悄放宽到放过采集坏值。
     ("OPS-MPR-EXIT-EXEMPTION-WIRED", "DCE 退场豁免真接线且坏值不放行",

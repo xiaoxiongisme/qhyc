@@ -878,7 +878,10 @@ def install_run_recorder(sched: Any) -> bool:
                     f"[task_registry] EVENT 配对丢失，DB 兜底收尾 job={job_id} run={run_id}")
         if status == "success":
             retval = getattr(event, "retval", None)
-            message = _truncate(repr(retval))
+            # CL-20261231-03：repr(None) 会落成字符串 'None'，让守卫与人工排障
+            # 无法区分「预期跳过」与「静默异常早退」。空返回值一律写空消息，
+            # 由 record_run/record_finish 统一落 DB NULL，绝不写字符串 'None'。
+            message = "" if retval is None else _truncate(repr(retval))
         else:
             exc = getattr(event, "exception", None)
             tb = getattr(event, "traceback", None)

@@ -187,6 +187,7 @@ GUARD_META: dict[str, GuardMeta] = {
     'OPS-DR-RESTORE-DRILL': GuardMeta("INVARIANT", expected_skip_reasons=("尚无演练记录",)),  # CL-20261226-204 已完成根因修复与收编，保留显式跳过理由登记
     'OPS-DR-RESTORE-DRILL-PRESENT': GuardMeta("INVARIANT"),
     'OPS-EXIT-SCAN-FAIL': GuardMeta("INVARIANT"),
+    'OPS-EXIT-SCAN-RETURN-CONTRACT': GuardMeta("INVARIANT"),
     'OPS-FACTOR-FRESHNESS-COVERAGE': GuardMeta("WIRING", dual_run_pytest=True),
     'OPS-FACTOR-MPR-COVERAGE': GuardMeta("INVARIANT"),
     'OPS-FACTOR-RETIRED-CONSIST': GuardMeta("INVARIANT"),
