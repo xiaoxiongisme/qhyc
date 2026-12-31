@@ -459,11 +459,17 @@ SMOKE_CASES_RAW = [{'key': 'BAR-GRID-VALID',
             "('five_min_exit_scan', 'five_min_exit_scan', 'smoke', 'crontab', '0 * * * *') ON CONFLICT "
             '(task_id) DO NOTHING',
             'INSERT INTO ops.scheduled_task_run (task_id, status, started_at, finished_at, duration_s, '
-            "message) VALUES ('five_min_exit_scan', 'success', now() - interval '10 minutes', now() - "
-            "interval '9 minutes', 60, 'exit_plan_failed: 0')"],
-  'dirty': ["UPDATE ops.scheduled_task_run SET message = 'exit_plan_failed: 4' WHERE "
-            "task_id='five_min_exit_scan'"],
-  'empty': [],
+            "message) VALUES "
+            "('five_min_exit_scan', 'success', now() - interval '30 minutes', now() - interval '29 minutes', 60, 'exit_plan_failed: 0'), "
+            "('five_min_exit_scan', 'success', now() - interval '25 minutes', now() - interval '24 minutes', 60, 'exit_plan_failed: 0'), "
+            "('five_min_exit_scan', 'success', now() - interval '20 minutes', now() - interval '19 minutes', 60, 'exit_plan_failed: 0'), "
+            "('five_min_exit_scan', 'success', now() - interval '15 minutes', now() - interval '14 minutes', 60, 'exit_plan_failed: 0'), "
+            "('five_min_exit_scan', 'success', now() - interval '10 minutes', now() - interval '9 minutes', 60, 'exit_plan_failed: 0'), "
+            "('five_min_exit_scan', 'success', now() - interval '5 minutes', now() - interval '4 minutes', 60, 'exit_plan_failed: 0')"],
+  'dirty': ['INSERT INTO ops.scheduled_task_run (task_id, status, started_at, finished_at, duration_s, '
+            "message) VALUES ('five_min_exit_scan', 'success', now() - interval '1 minute', now(), 60, "
+            "'exit_plan_failed: 4')"],
+  'empty': ["DELETE FROM ops.scheduled_task_run WHERE task_id='five_min_exit_scan'"],
   'expect_empty_false': False,
   'note': '离场失败',
   'wl': None,

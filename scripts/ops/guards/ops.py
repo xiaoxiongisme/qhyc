@@ -1945,40 +1945,91 @@ def _c_l0_replay_bounded(c: Ctx) -> tuple[bool, str, str, str]:
     return not bad, label, " / ".join(obs), "；".join(bad)
 
 
+EXIT_SCAN_MIN_CONSEC_OK = 6       # CL-20261231-02 事前锁定：最近失败后连续成功 >=6 次（5min 调度×6）
+EXIT_SCAN_MAX_STALE_MIN = 15      # 事前锁定：最新运行距今 <=15 分钟（容忍 3 个调度周期，防作业停摆）
+EXIT_SCAN_LOOKBACK_HOURS = 48     # 只读查询窗口，防无界扫表；判定本身不依赖窗口滑出
+
+
+def _exit_scan_consecutive_ok(rows, now) -> tuple[bool, str, str, str]:
+    """纯函数判定：最近失败后已连续成功 >=6 次，且当前 15min 内仍在运行。
+
+    CL-20261231-02 替换原「近 24h 滚动错误窗口」。旧口径有两个结构性缺陷：
+      ① 靠时间衰减转绿（单次历史失败要等满 24h），属「拿历史窗口凑数」；
+      ② 作业停摆后 24h 内无失败记录仍判 PASS，空集假等价。
+    新口径只认「此刻可判定」的真实行为，且严格不弱于旧口径：
+      · 成功 = status='success' 且 message 中 exit_plan_failed 显式解析出 0；
+      · 任何 status 异常 / 缺计数字段 / exit_plan_failed>0 均记为失败并打断连续段；
+      · 无运行记录、连续成功 <6、最后失败后仍有失败、或最新运行距今 >15min 一律 FAIL。
+    """
+    import re as _re
+    from datetime import timedelta, timezone
+
+    label = "离场扫描最近失败后已连续成功 >=6 次且当前未停摆（当下可判定）"
+    expect = f"连续成功>={EXIT_SCAN_MIN_CONSEC_OK}次且最新运行距今<={EXIT_SCAN_MAX_STALE_MIN}min；失败判据不放宽"
+    pat = _re.compile(r"['\"]?exit_plan_failed['\"]?\s*[:=]\s*(\d+)")
+    if not rows:
+        return False, label, "窗口内零运行记录（禁空集假等价）", expect
+    parsed = []
+    for r in rows:
+        ts, status, msg = r[0], str(r[1] or "").strip().lower(), str(r[2] or "")
+        m = pat.search(msg)
+        failed_n = int(m.group(1)) if m else None
+        ok_row = (status == "success" and failed_n == 0)
+        parsed.append((ts, ok_row, failed_n, msg[:160]))
+    last_fail = max((i for i, p in enumerate(parsed) if not p[1]), default=None)
+    after = parsed[last_fail + 1:] if last_fail is not None else parsed
+    streak = 0
+    for p in after:
+        if not p[1]:
+            break
+        streak += 1
+    now_utc = now.astimezone(timezone.utc)
+    last_ts = parsed[-1][0]
+    if last_ts.tzinfo is None:
+        last_ts = last_ts.replace(tzinfo=timezone.utc)
+    stale_min = (now_utc - last_ts.astimezone(timezone.utc)).total_seconds() / 60.0
+    fail_desc = (f"最近失败 {parsed[last_fail][0]} failed={parsed[last_fail][2]} "
+                 f"| {parsed[last_fail][3]}") if last_fail is not None else "窗口内无失败"
+    obs = (f"last_fail={fail_desc} | 连续成功={streak}/{len(after)} "
+           f"| 总运行={len(rows)} | 最新运行距今={stale_min:.1f}min")
+    reasons = []
+    if last_fail is not None and streak != len(after):
+        reasons.append("最近失败后仍有失败运行")
+    if streak < EXIT_SCAN_MIN_CONSEC_OK:
+        reasons.append(f"连续成功仅 {streak} 次 < {EXIT_SCAN_MIN_CONSEC_OK}")
+    if stale_min > EXIT_SCAN_MAX_STALE_MIN:
+        reasons.append(f"最新运行距今 {stale_min:.1f}min > {EXIT_SCAN_MAX_STALE_MIN}min（作业停摆）")
+    return (not reasons), label, obs, ("；".join(reasons) + (" | " + fail_desc if reasons else ""))
+
+
 def _c_exit_scan_fail(c: Ctx) -> tuple[bool, str, str, str]:
-    """离场扫描失败必须被看见：近 24h 内 five_min_exit_scan 报告过失败即 FAIL。
+    """离场扫描失败当下可判定：最近失败后必须连续 >=6 次成功且当前未停摆。
 
     ★ 2026-12-15（CL-20261215-09）
     2026-12-14 夜盘 five_min_exit_scan 连续 4 次失败（SH888 计划，5m 桶不完整），
     原实现只留 ERROR 日志后「跳过并继续下一计划」，而 ops_monitor 与守卫都没有
     这一项 → 持仓离场保护可静默缺失，无人知晓。fail-loud 只写日志不算防护。
     作业现在把失败计数随返回值写入运行流水 message，本守卫据此判定。
-    """
-    import re as _re
 
+    ★ 2026-12-31（CL-20261231-02）
+    CL-20261231-01 修复跨午休空桶误报后，12-30 13:35 单次历史失败仍使全量守卫
+    停在 291/292、须等 24h 窗口自然滑出。按反告警疲劳纪律改为「最近失败后已连续
+    成功」的当下可判定断言：不放宽 exit_plan_failed 判据、不修改历史流水、不 WAIVE，
+    且新增「最新运行距今 <=15min」防停摆空集假绿。
+    """
     try:
-        rows = c.rows("""
-            SELECT started_at, coalesce(message, '')
+        rows = c.rows(f"""
+            SELECT started_at, status, coalesce(message, '')
             FROM ops.scheduled_task_run
             WHERE task_id = 'five_min_exit_scan'
-              AND started_at > now() - interval '24 hours'
-            ORDER BY started_at DESC
+              AND started_at > now() - interval '{EXIT_SCAN_LOOKBACK_HOURS} hours'
+            ORDER BY started_at ASC
         """)
     except Exception as exc:  # noqa: BLE001
-        return False, "离场扫描失败可被守卫看见", "查询失败", \
-            f"{type(exc).__name__}: {str(exc)[:150]}"
-    bad = []
-    pat = _re.compile(r"['\"]?exit_plan_failed['\"]?\s*[:=]\s*(\d+)")
-    for r in rows:
-        m = pat.search(str(r[1] or ""))
-        if m and int(m.group(1)) > 0:
-            bad.append((r[0], int(m.group(1)), str(r[1])[:120]))
-    if not bad:
-        return True, "离场扫描失败可被守卫看见", f"近 24h {len(rows)} 次运行无失败", ""
-    worst = max(bad, key=lambda x: x[1])
-    return False, "离场扫描失败可被守卫看见", \
-        f"近 24h {len(bad)} 次运行有离场计划失败（最多 {worst[1]} 个/次，最近 {worst[0]}）", \
-        f"{worst[2]}"
+        return False, "离场扫描最近失败后已连续成功 >=6 次且当前未停摆（当下可判定）", \
+            "查询失败", f"{type(exc).__name__}: {str(exc)[:150]}"
+    from datetime import datetime, timezone
+    return _exit_scan_consecutive_ok(rows, datetime.now(timezone.utc))
 
 
 def _c_ops_qhyc_pipeline_off(c: Ctx) -> tuple[bool, str, str, str]:

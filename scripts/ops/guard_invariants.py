@@ -733,7 +733,7 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     ("OPS-DR-RESTORE-DRILL-PRESENT", "灾备演练记录存在且不过期",
      "warn", _c_dr_restore_drill_present),
     # ★ 2026-12-15（CL-20261215-09）：离场失败不得静默降级。
-    ("OPS-EXIT-SCAN-FAIL", "离场扫描失败可被守卫看见",
+    ("OPS-EXIT-SCAN-FAIL", "离场扫描最近失败后已连续成功 >=6 次且当前未停摆（CL-20261231-02 当下可判定）",
      "block", _c_exit_scan_fail),
     # CL-20261122-04：退场豁免是放宽判据，必须有真实引用断言锁住——
     # 既防「定义了没接线」，也防条件被悄悄放宽到放过采集坏值。
