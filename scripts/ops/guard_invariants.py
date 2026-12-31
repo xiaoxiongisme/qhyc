@@ -352,6 +352,7 @@ from scripts.ops.guards.misc_5m import (  # noqa: F401
     _c_exec_bridge_fill_units,
     _c_exec_fill_no_orphan,
     _c_flow_exec_gate,
+    _c_5m_exit_price_session_aware,
 )
 from scripts.ops.guards.misc_roll import (  # noqa: F401
     _c_bar_grid_valid,
@@ -1202,6 +1203,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_fund_source_grade),
     ("FUND-PUBLISH-CALENDAR", "基本面官方发布日历 >=20 条原文核验且零前视/零错配",
      "block", _c_fund_publish_calendar_verified),
+    # CL-20261231-01：离场取价按交易会话回看，禁跨午休空桶计数与陈旧价平仓
+    ("OPS-EXIT-PRICE-SESSION-AWARE", "离场合约参考价按交易会话回看（不跨休市、5/5 门不放松）",
+     "block", _c_5m_exit_price_session_aware),
 ]
 
 

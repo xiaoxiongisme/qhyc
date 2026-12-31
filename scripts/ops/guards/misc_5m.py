@@ -1088,7 +1088,8 @@ def _c_5m_scan_timing_wired(c: Ctx) -> tuple[bool, str, str, str]:
         "exit_gate_wired": ("is_bucket_close_boundary(" in exit_body
                             and "wait_closed_bucket_ready(" in exit_body
                             and "complete_bucket(" in exit_body
-                            and ("range(6)" in exit_body or "range(1, 6)" in exit_body)
+                            and ("candidate_contract_buckets(" in exit_body
+                                 or "range(6)" in exit_body or "range(1, 6)" in exit_body)
                             and "fail-loud" in exit_body),
         "mb_gate_wired": ("is_bucket_close_boundary(" in mb_body
                           and "workers=6" in mb_body
@@ -1642,3 +1643,46 @@ def _c_flow_exec_gate(c: Ctx) -> tuple[bool, str, str, str]:
     except Exception as exc:  # noqa: BLE001
         return False, "流畅策略实盘门禁", "查询失败", \
             f"{type(exc).__name__}: {str(exc)[:120]}"
+
+
+def _c_5m_exit_price_session_aware(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20261231-01：离场合约参考价必须按真实交易会话回看，禁跨休市陈旧价。
+
+    根因（2026-12-30 13:35 AP2705 / 2026-12-17 13:35 V2705 实证）：
+    旧实现按自然时间 ``latest_dt - 5*back`` 回退 6 桶，午后首桶 13:35 时
+    13:30/13:25/.../13:10 全落在 11:30~13:30 午休，空桶耗尽回看名额，
+    既制造「近 6 个合约 5m 桶均不完整」结构性误报，又可能跨休市取 2 小时前
+    的陈旧价发平仓单。本守卫做行为级对拍 + AST 真实接线断言，钉住新口径，
+    同时保留 load_contract_5m_close 的 5/5 完整性门与 fail-loud。
+    """
+    label = "离场合约参考价按交易会话回看（不跨休市、不放宽 5/5 完整性门）"
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from app.jobs.source_tree import get_function_source
+    from app.data.contract_price import candidate_contract_buckets
+
+    sh = ZoneInfo("Asia/Shanghai")
+    cases = {
+        "2026-12-30 13:35": ["13:35"],                       # 午后首桶：绝不跨午休
+        "2026-12-30 13:40": ["13:40", "13:35"],
+        "2026-12-30 10:35": ["10:35"],                       # 小节休市后首桶
+        "2026-12-30 14:05": ["14:05", "14:00", "13:55", "13:50", "13:45", "13:40"],
+        "2026-12-30 23:00": ["23:00", "22:55", "22:50", "22:45", "22:40", "22:35"],
+    }
+    obs = {}
+    bad = []
+    for stamp, want in cases.items():
+        dt = datetime.strptime(stamp, "%Y-%m-%d %H:%M").replace(tzinfo=sh)
+        got = [x.strftime("%H:%M") for x in candidate_contract_buckets(dt, max_buckets=6)]
+        obs[stamp[5:]] = ",".join(got) or "EMPTY"
+        if got != want:
+            bad.append(f"{stamp}: got={got} want={want}")
+    seg = get_function_source(_REPO_ROOT, "_five_min_exit_job")
+    wired = ("candidate_contract_buckets(" in seg
+             and "load_contract_5m_close(" in seg
+             and "range(1, 6)" not in seg
+             and "fail-loud" in seg)
+    if not wired:
+        bad.append("five_min_exit 未真实接线会话感知回看或回退自然空桶计数")
+    return not bad, label, f"wired={wired} cases={obs}", (
+        "；".join(bad) if bad else "")

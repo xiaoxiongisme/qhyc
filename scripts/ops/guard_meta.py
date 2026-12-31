@@ -79,6 +79,7 @@ GUARD_META: dict[str, GuardMeta] = {
     'FUND-PIT-NO-LOOKAHEAD': GuardMeta("INVARIANT"),
     'FUND-SOURCE-GRADE': GuardMeta("INVARIANT"),
     'FUND-PUBLISH-CALENDAR': GuardMeta("INVARIANT"),
+    'OPS-EXIT-PRICE-SESSION-AWARE': GuardMeta("INVARIANT"),
     'BS-ISOLATED-FROM-TRADING': GuardMeta("INVARIANT"),
     'BS-SCHEMA-WIRED': GuardMeta("INVARIANT"),
     'BT-B1-PENALTY-WIRED': GuardMeta("WIRING", dual_run_pytest=True),

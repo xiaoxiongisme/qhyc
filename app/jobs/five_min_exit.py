@@ -7,7 +7,7 @@ from __future__ import annotations
 
 
 import time
-from datetime import datetime, timedelta
+from datetime import datetime
 from app.core.db import session_scope
 from app.core.logging import logger
 from app.jobs.notify_format import (
@@ -38,7 +38,7 @@ def _five_min_exit_job() -> None:
         _norm_ts, complete_bucket, floor_5m, load_bar5m_max, load_minute_max,
         require_fresh_safe, wait_closed_bucket_ready,
     )
-    from app.data.contract_price import load_contract_5m_close
+    from app.data.contract_price import candidate_contract_buckets, load_contract_5m_close
     from app.data.cost import fee_yuan_per_lot
     from app.ingest.trading_window import is_bucket_close_boundary, is_hourly_collection_allowed
     from app.strategies.five_min import exit_executor
@@ -183,42 +183,43 @@ def _five_min_exit_job() -> None:
                 # 回看至多 2 桶（10 分钟）取最近一个完整合约桶收盘作参考价；
                 # 三桶皆缺仍 fail-loud 拒绝盲价平仓（完整性门不放松）。
                 order_price = None
-                # CL-20261215-10：合约层热路径改为每 5 分钟只采主力合约后，取价回看
-                # 窗口从 3 桶(15 分钟) 扩到 6 桶(30 分钟)——覆盖源侧缺分钟(如 13:41-13:45)
-                # 导致整桶不完整的情形；仍只取**完整 5/5** 桶，不放松完整性门。
-                # 热抓取与 5m 合成并行（边界后延迟 4s + 38 合约 ≈8s），若本进程先完成
-                # 水位等待，目标桶合约分钟可能还差最后 1-2 分钟落库；此时短等 ≤15s
-                # 当前完整桶，避免把上一桶收盘价当成本轮真实合约参考价。超时仍走
-                # 下方 6 桶回看兜底（不阻塞、不盲价）。
-                _deadline = time.monotonic() + 15.0
-                while True:
+                # CL-20261231-01：回看按真实交易桶枚举，遇休市桶即止，绝不跨午休/小节
+                # 取 2 小时前的陈旧价发平仓单；旧自然回退把 13:30/13:25/.../13:10
+                # 午休空桶误计为「不完整」，在 13:35 午后首桶耗尽 6 个名额（12-17 V2705
+                # 同形状复现）。仍只取**完整 5/5** 桶，不放松完整性门。
+                buckets = candidate_contract_buckets(latest_dt, max_buckets=6)
+                # 会话首桶（同会话仅 1 个候选桶，如 13:35）合约层热抓取与连续层合成
+                # 并行且滞后，等待预算对齐 wait_closed_bucket_ready(75s)；常规桶保持
+                # 15s 短等 + 同会话 6 桶回看，零行为回归。
+                wait_sec = 75.0 if len(buckets) == 1 else 15.0
+                _deadline = time.monotonic() + wait_sec
+                while buckets:
                     try:
                         with session_scope() as s:
                             order_price = load_contract_5m_close(
-                                s, plan["real_symbol"], bar_ts=latest_dt)
+                                s, plan["real_symbol"], bar_ts=buckets[0])
                         break
                     except ValueError:
                         if time.monotonic() >= _deadline:
                             break
                         time.sleep(0.5)
-                for back in range(1, 6):
+                for back, bts in enumerate(buckets[1:], start=1):
                     if order_price is not None:
                         break
                     try:
                         with session_scope() as s:
                             order_price = load_contract_5m_close(
-                                s, plan["real_symbol"],
-                                bar_ts=latest_dt - timedelta(minutes=5 * back))
-                        if back:
-                            logger.warning(
-                                f"[scheduler] 5m exit {sym} 最新合约桶不完整，"
-                                f"回看 {back * 5} 分钟取完整桶参考价 {order_price:g}")
+                                s, plan["real_symbol"], bar_ts=bts)
+                        logger.warning(
+                            f"[scheduler] 5m exit {sym} 最新合约桶不完整，"
+                            f"同会话回看 {back} 桶({bts:%H:%M})取完整桶参考价 {order_price:g}")
                         break
                     except ValueError:
                         continue
                 if order_price is None:
                     raise RuntimeError(
-                        f"[fail-loud] {plan['real_symbol']} 近 6 个合约 5m 桶均不完整，拒绝盲价平仓")
+                        f"[fail-loud] {plan['real_symbol']} 同会话 {len(buckets)} 个合约 5m 桶均不完整"
+                        f"（最新桶 {buckets[0] if buckets else latest_dt}，拒绝盲价平仓）")
                 spec = barstore.variety_spec(plan["real_symbol"])
                 tick = float(spec["tick_size"])
                 entry_date = entry_ts.date() if hasattr(entry_ts, "date") else date.today()
