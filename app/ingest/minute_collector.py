@@ -74,8 +74,14 @@ _MINUTE_BAR = table(
 )
 
 
-def _mask_first_cumulative(rows: list[dict]) -> int:
-    """CL-20261228-11：剔除新浪 1min 休市后首根 volume 中的跨休市累计量。
+def _sh_hm(ts) -> str:
+    """上海时间 HH:MM（ts 为 aware datetime；非 datetime 返回空串）。"""
+    return (ts.astimezone(_SH_TZ).strftime("%H:%M")
+            if hasattr(ts, "astimezone") else "")
+
+
+def first_cumulative_audit(rows: list[dict]) -> dict:
+    """CL-20261231-05：按自然日显式定位 09:01 日盘首根，输出剔除与起点截断审计。
 
     根因：futures_zh_minute_sina（主连 cf0 与其跟踪的具体合约）在休市后首根
     09:01 返回跨休市累计成交量（实测 CF888 2026-12-21 首根 175,475，盘立方
@@ -84,6 +90,13 @@ def _mask_first_cumulative(rows: list[dict]) -> int:
         first > 10 * median(当日其余分钟量) 且 first > 0.25 * 当日总量
     11/11 命中、0 误报。保守置 volume=0 并标 caliber_vol='first_cumulative_excluded'，
     保留 OHLC/OI 不臆造，避免下游 bar_60m 首小时虚增 2–3 倍。
+
+    CL-20261228-14：夜盘起点日不把 rn=1 当休市后日盘首根，只检 09:01。
+    CL-20261231-05：旧实现只检查 ``grp[0]`` 是否 09:01，当 ``--full-window``
+    起点恰落在 09:01 之后（生产实测 min_ts=10:56/10:58）时静默 ``continue``，
+    起点日是否漏检完全不可观测。现改为按 ``(symbol, day)`` 显式定位 09:01 行，
+    并如实输出 ``truncated_start_days``（该日最早分钟严格晚于 09:01 且早于
+    15:00，即 09:01 被窗口起点截断），供采集侧自动化断言消费。
     """
     by_day: dict = {}
     for r in rows:
@@ -91,30 +104,106 @@ def _mask_first_cumulative(rows: list[dict]) -> int:
         if ts is None:
             continue
         d = ts.astimezone(_SH_TZ).date() if hasattr(ts, "astimezone") else ts
-        by_day.setdefault(d, []).append(r)
-    n_mask = 0
-    for grp in by_day.values():
+        by_day.setdefault((r.get("symbol"), d), []).append(r)
+    masked_days: list[str] = []
+    truncated_start_days: list[str] = []
+    checked_days = 0
+    for (sym, d), grp in by_day.items():
         if len(grp) < 30:
             continue
         grp.sort(key=lambda r: r["ts"])
-        first = grp[0]
-        # CL-20261228-14：--full-window 的 rows 起点是 3 天前夜盘，窗口首日
-        # 的 rn=1 并非「休市后日盘首根」。只检查上海时间 09:01 的日盘首根，
-        # 避免把夜盘首分钟误标为跨休市累计量（CL-20261228-11 锚点 65 根全为 09:01）。
-        fts = first["ts"]
-        fhm = (fts.astimezone(_SH_TZ).strftime("%H:%M")
-               if hasattr(fts, "astimezone") else "")
-        if fhm != "09:01":
+        key = f"{sym or ''}:{d}"
+        first = next((r for r in grp if _sh_hm(r["ts"]) == "09:01"), None)
+        if first is None:
+            fhm = _sh_hm(grp[0]["ts"])
+            if "09:01" < fhm < "15:00":
+                truncated_start_days.append(key)
             continue
-        vols = sorted(float(r.get("volume") or 0) for r in grp[1:])
+        checked_days += 1
+        vols = sorted(float(r.get("volume") or 0) for r in grp if r is not first)
         med = vols[len(vols) // 2]
         tot = sum(float(r.get("volume") or 0) for r in grp)
         fv = float(first.get("volume") or 0)
         if fv > 10 * max(med, 1) and fv > 0.25 * max(tot, 1):
             first["volume"] = 0
             first["caliber_vol"] = "first_cumulative_excluded"
-            n_mask += 1
-    return n_mask
+            masked_days.append(key)
+    return {
+        "masked_days": masked_days,
+        "truncated_start_days": truncated_start_days,
+        "checked_days": checked_days,
+    }
+
+
+def _mask_first_cumulative(rows: list[dict]) -> int:
+    """CL-20261228-11：剔除新浪 1min 休市后首根 volume 中的跨休市累计量。"""
+    return len(first_cumulative_audit(rows)["masked_days"])
+
+
+def assert_first_cumulative_start_boundary(session, rows: list[dict]) -> dict:
+    """CL-20261231-05：起点日 09:01 被截断时，断言已由相邻重采覆盖且无漏网污染。
+
+    ``--full-window`` 受新浪 1023 根硬上限约束，起点常落在 10:56/10:58，
+    起点日 09:01 不在本轮窗口内。连续日重采虽在事实上覆盖了该日，但此前
+    没有任何自动化断言证明这一点。本函数对每个截断日查 DB 中 09:01 落库行：
+      - 缺失 → ``missing_start_days``（fail-loud）
+      - 已标 ``first_cumulative_excluded`` 且 volume=0 → 覆盖成立
+      - 否则按同源判据复算（以本轮 rows 该日其余分钟为 med/tot 基准）：
+        若仍命中累计量判据 → ``leaked_days``（fail-loud）
+    """
+    from sqlalchemy import text as _text
+
+    trunc = first_cumulative_audit(rows)["truncated_start_days"]
+    if not trunc:
+        return {"truncated_start_days": [], "missing_start_days": [],
+                "leaked_days": [], "covered_days": [], "ok": True}
+    by_key: dict = {}
+    for r in rows:
+        ts = r.get("ts")
+        if ts is None:
+            continue
+        d = ts.astimezone(_SH_TZ).date() if hasattr(ts, "astimezone") else ts
+        by_key.setdefault(f"{r.get('symbol') or ''}:{d}", []).append(r)
+    missing: list[str] = []
+    leaked: list[str] = []
+    covered: list[str] = []
+    for key in trunc:
+        sym, day = key.rsplit(":", 1)
+        row = session.execute(_text("""
+            SELECT count(*), max(volume), max(caliber_vol)
+            FROM l0_raw.minute_bar
+            WHERE src='akshare_1min' AND layer='continuous'
+              AND symbol = :sym
+              AND (ts AT TIME ZONE 'Asia/Shanghai')::date = :day::date
+              AND (ts AT TIME ZONE 'Asia/Shanghai')::time = '09:01:00'
+        """), {"sym": sym, "day": day}).first()
+        n, v, cvol = (int(row[0]), row[1], row[2]) if row else (0, None, None)
+        if n == 0:
+            missing.append(key)
+            continue
+        fv = float(v or 0)
+        if cvol == "first_cumulative_excluded" and fv == 0:
+            covered.append(key)
+            continue
+        others = [float(x.get("volume") or 0)
+                  for x in by_key.get(key, []) if _sh_hm(x["ts"]) != "09:01"]
+        if len(others) < 30:
+            missing.append(key)
+            continue
+        vols = sorted(others)
+        med = vols[len(vols) // 2]
+        tot = sum(others) + fv
+        if fv > 10 * max(med, 1) and fv > 0.25 * max(tot, 1):
+            leaked.append(key)
+        else:
+            covered.append(key)
+    return {
+        "truncated_start_days": trunc,
+        "missing_start_days": missing,
+        "leaked_days": leaked,
+        "covered_days": covered,
+        "ok": not missing and not leaked,
+    }
 
 
 def _parse_ak_minute_dt(s) -> datetime | None:
@@ -213,6 +302,25 @@ class MinuteCollector:
         """
         return dict(self._symbol_ohlc)
 
+    def _check_first_cum_boundary(self, rows: list[dict]) -> None:
+        """CL-20261231-05：串行路径调用，聚合起点日 09:01 截断断言到巡检审计。"""
+        audit = assert_first_cumulative_start_boundary(self.session, rows)
+        keys = ("truncated_start_days", "missing_start_days",
+                "leaked_days", "covered_days")
+        agg = self._guard.setdefault("first_cum_boundary", {k: [] for k in keys})
+        for k in keys:
+            agg[k] = sorted(set(agg[k]) | set(audit[k]))
+        if not audit["ok"]:
+            self._guard["guard_failed"] = True
+            logger.error(
+                f"[minute] 起点日 09:01 截断断言失败："
+                f"missing={audit['missing_start_days']} "
+                f"leaked={audit['leaked_days']}（CL-20261231-05）")
+        elif audit["truncated_start_days"]:
+            logger.warning(
+                f"[minute] --full-window 起点日 09:01 已截断，"
+                f"相邻重采覆盖成立：{audit['covered_days']}（CL-20261231-05）")
+
     # ---------- 公开 API ----------
     def collect_symbol(
         self, spec: MainContractSpec, data_length: int = 5000,
@@ -226,6 +334,8 @@ class MinuteCollector:
         if dry_run:
             logger.info(f"[minute] {spec.symbol} DRY-RUN 拉取 {len(rows)} 行（未写库）")
             return len(rows)
+        if full_window:
+            self._check_first_cum_boundary(rows)
         written = self._upsert(rows)
         logger.info(f"[minute] {spec.symbol} upserted {written}/{len(rows)}")
         return len(rows)
@@ -288,6 +398,8 @@ class MinuteCollector:
             # CL-20261228-14：区分实时裁切链路与收盘后 3 天窗口幂等重采，
             # 让 OPS-L0-REPLAY-BOUNDED 对两者分别断言，不混在同一 120 根上限里。
             "full_window": bool(full_window),
+            # CL-20261231-05：起点日 09:01 截断断言留痕，供守卫核对相邻重采覆盖
+            "first_cum_boundary": self._guard.get("first_cum_boundary"),
         }
         record_ingest_audit("continuous", self._guard, extra)
         # CL-20261226-06：旁路落取数元数据（独立事务，失败不影响采集）。
@@ -336,6 +448,8 @@ class MinuteCollector:
             if dry_run:
                 results.append({"symbol": spec.symbol, "rows": len(rows)})
                 continue
+            if full_window:
+                self._check_first_cum_boundary(rows)
             try:
                 self._upsert(rows)
                 results.append({"symbol": spec.symbol, "rows": len(rows)})
@@ -439,6 +553,12 @@ class MinuteCollector:
             logger.warning(
                 f"[minute] {spec.symbol} 剔除 {n_first_cum} 根跨休市累计量首根 volume"
                 f"（CL-20261228-11）")
+        # CL-20261231-05：起点日 09:01 被截断时不再静默跳过，显式留痕
+        trunc = first_cumulative_audit(rows)["truncated_start_days"]
+        if trunc:
+            logger.warning(
+                f"[minute] {spec.symbol} 窗口起点截断 09:01 日盘首根：{trunc}"
+                f"（CL-20261231-05，须由相邻重采覆盖并经断言核验）")
         if n_offhour:
             logger.warning(
                 f"[minute] {spec.symbol} 丢弃 {n_offhour} 根非交易时段 bar"

@@ -47,5 +47,9 @@ def test_true_cumulative_first_bar_still_detected():
 
 def test_collector_first_bar_rule_alignment():
     src = (ROOT / "app/ingest/minute_collector.py").read_text(encoding="utf-8")
-    assert 'if fhm != "09:01":' in src
+    # CL-20261231-05：采集侧改为按自然日显式定位 09:01 并输出起点截断审计，
+    # 不再依赖 grp[0] 是否 09:01 的静默跳过。
+    assert '"09:01" < fhm < "15:00"' in src
+    assert "def first_cumulative_audit(" in src
+    assert "def assert_first_cumulative_start_boundary(" in src
     assert "_mask_first_cumulative(" in src
