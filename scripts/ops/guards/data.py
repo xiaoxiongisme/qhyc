@@ -1980,15 +1980,51 @@ def _c_data_chunk_baseline_pinned(c: Ctx) -> tuple[bool, str, str, str]:
     ), "; ".join(bad)
 
 
+# CL-20261231-04：首根累计量守卫 SQL 与采集侧 _mask_first_cumulative 口径逐位对齐。
+# ① 窗口按上海自然日对齐：旧版 now()-interval '7 days' 从自然时刻截断，
+#    12-31 17:xx 运行时把 12-24 00:00~17:xx 截掉，使 rn=1 错位为 21:01 夜盘首根
+#    且 med/tot 分母缩小，制造 AO888/C888 2 行假阳；
+# ② 首根锚定 09:01 日盘首根：与采集侧 fhm != "09:01" 限定一致，
+#    不把窗口起点夜盘（CL-20261228-14 有意排除）当成休市后日盘首根。
+FIRST_BAR_CUMULATIVE_SQL = """
+        WITH b AS (
+          SELECT symbol,
+                 (ts AT TIME ZONE 'Asia/Shanghai')::date AS d,
+                 (ts AT TIME ZONE 'Asia/Shanghai')::time AS t,
+                 volume, caliber_vol
+          FROM l0_raw.minute_bar
+          WHERE src='akshare_1min' AND layer='continuous'
+            AND ts >= ((date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai')
+                        - interval '7 days') AT TIME ZONE 'Asia/Shanghai')
+            AND ts < now()
+        ), f AS (
+          SELECT symbol, d,
+            max(volume) FILTER (WHERE t = '09:01:00') AS first,
+            percentile_cont(0.5) WITHIN GROUP (ORDER BY volume)
+              FILTER (WHERE t <> '09:01:00') AS med,
+            sum(volume) AS tot, count(*) AS n,
+            max(caliber_vol) FILTER (WHERE t = '09:01:00') AS cvol
+          FROM b GROUP BY 1,2
+        )
+        SELECT count(*) FROM f
+        WHERE n>=30
+          AND first > 10*greatest(med,1) AND first > 0.25*greatest(tot,1)
+          AND (first > 0 OR cvol IS DISTINCT FROM 'first_cumulative_excluded')
+"""
+
+
 def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261228-11：新浪 1min 休市后首根跨休市累计量已剔除且源头防线接线。
 
     判据（盘立方 8 品种 70 格锚点 11/11 命中、0 误报）：
-        first > 10 * median(当日其余分钟量) 且 first > 0.25 * 当日总量
+        first(09:01 日盘首根) > 10 * median(当日其余分钟量)
+        且 first > 0.25 * 当日总量
     命中行须 volume=0 且 caliber_vol='first_cumulative_excluded'。
-    窗口化近 7 天，此刻可判定，不依赖历史流水凑数。
+    CL-20261231-04：窗口按上海自然日对齐、首根锚定 09:01，与采集侧
+    _mask_first_cumulative 逐位一致，消除自然时刻截断导致的夜盘首根假阳。
+    窗口化近 7 个自然日，此刻可判定，不依赖历史流水凑数。
     """
-    label = "新浪1min首根跨休市累计量防线与剔除（CL-20261228-11）"
+    label = "新浪1min首根跨休市累计量防线与剔除（CL-20261228-11 / CL-20261231-04）"
     from pathlib import Path
     src = (Path(__file__).resolve().parents[2] / "app/ingest/minute_collector.py").read_text(
         encoding="utf-8")
@@ -2029,29 +2065,7 @@ def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append("缺 _upsert 首根剔除标记保护")
     if not reclaim_ok:
         bad.append("cron_reclaim_3d_minute_revision 未在字典启用")
-    n_bad = c.scalar("""
-        WITH b AS (
-          SELECT symbol, (ts AT TIME ZONE 'Asia/Shanghai')::date AS d, volume,
-                 caliber_vol,
-                 row_number() OVER (
-                   PARTITION BY symbol, (ts AT TIME ZONE 'Asia/Shanghai')::date
-                   ORDER BY ts) AS rn
-          FROM l0_raw.minute_bar
-          WHERE src='akshare_1min' AND layer='continuous'
-            AND ts >= now() - interval '7 days' AND ts < now()
-        ), f AS (
-          SELECT symbol, d,
-            max(volume) FILTER (WHERE rn=1) AS first,
-            percentile_cont(0.5) WITHIN GROUP (ORDER BY volume) FILTER (WHERE rn>1) AS med,
-            sum(volume) AS tot, count(*) AS n,
-            max(caliber_vol) FILTER (WHERE rn=1) AS cvol
-          FROM b GROUP BY 1,2
-        )
-        SELECT count(*) FROM f
-        WHERE n>=30
-          AND first > 10*greatest(med,1) AND first > 0.25*greatest(tot,1)
-          AND (first > 0 OR cvol IS DISTINCT FROM 'first_cumulative_excluded')
-    """)
+    n_bad = c.scalar(FIRST_BAR_CUMULATIVE_SQL)
     if n_bad:
         bad.append(f"近7天仍有 {n_bad} 个未剔除的累计量首根")
     return (not bad), label, (
