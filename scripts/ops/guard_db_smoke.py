@@ -654,14 +654,11 @@ def run_host_smoke(
             "SELECT trade_date::text || '|' || replace(source, '|', ' ') "
             "FROM l3_ref.trade_date_calendar ORDER BY trade_date"
         )
-        # CL-20270101-03：通用 fixture 对 date 列统一填 CURRENT_DATE；
-        # 跨年当天若恰逢法定节假日（2027-01-01 元旦），占位行会与生产拷贝的
-        # 节假日表冲突，并令 is_futures_trading_day(2027-01-01)=True。
-        # 权威日历参考表必须以生产拷贝为准，先清掉自动占位行。
-        ref_sqls: list[str] = [
-            "DELETE FROM l3_ref.calendar_holiday WHERE holiday_date = CURRENT_DATE;",
-            "DELETE FROM l3_ref.trade_date_calendar WHERE trade_date = CURRENT_DATE;",
-        ]
+        # CL-20270101-03：通用 BASE_SQL 用 generate_series(CURRENT_DATE±N) 按工作日
+        # 派生 futures_rule，且通用 fixture 对 date 列填 CURRENT_DATE；执行 BASE_SQL 时
+        # holiday 表尚未拷贝，跨年当天若恰逢法定节假日（2027-01-01 元旦）会被派生为交易日。
+        # 生产 holiday 拷贝完成后，以权威法定节假日为准清除冲突的派生/占位行。
+        ref_sqls: list[str] = []
         if hol_rows:
             vals = []
             for ln in hol_rows:
@@ -671,6 +668,15 @@ def run_host_smoke(
                 "INSERT INTO l3_ref.calendar_holiday (holiday_date, name, source) VALUES "
                 + ",".join(vals) + " ON CONFLICT (holiday_date) DO NOTHING;"
             )
+            ref_sqls.extend([
+                "DELETE FROM public.futures_rule WHERE trade_date IN "
+                "(SELECT holiday_date FROM l3_ref.calendar_holiday);",
+                "DELETE FROM l3_ref.trade_date_calendar WHERE trade_date IN "
+                "(SELECT holiday_date FROM l3_ref.calendar_holiday);",
+                "DELETE FROM l3_ref.calendar_holiday WHERE holiday_date = CURRENT_DATE "
+                "AND source = 'x';",
+                "DELETE FROM l3_ref.trade_date_calendar WHERE source = 'x';",
+            ])
         if cal_rows:
             vals = []
             for ln in cal_rows:
