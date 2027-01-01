@@ -654,7 +654,14 @@ def run_host_smoke(
             "SELECT trade_date::text || '|' || replace(source, '|', ' ') "
             "FROM l3_ref.trade_date_calendar ORDER BY trade_date"
         )
-        ref_sqls: list[str] = []
+        # CL-20270101-03：通用 fixture 对 date 列统一填 CURRENT_DATE；
+        # 跨年当天若恰逢法定节假日（2027-01-01 元旦），占位行会与生产拷贝的
+        # 节假日表冲突，并令 is_futures_trading_day(2027-01-01)=True。
+        # 权威日历参考表必须以生产拷贝为准，先清掉自动占位行。
+        ref_sqls: list[str] = [
+            "DELETE FROM l3_ref.calendar_holiday WHERE holiday_date = CURRENT_DATE;",
+            "DELETE FROM l3_ref.trade_date_calendar WHERE trade_date = CURRENT_DATE;",
+        ]
         if hol_rows:
             vals = []
             for ln in hol_rows:
