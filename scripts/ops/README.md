@@ -44,7 +44,7 @@
 | `fund_blindtest_key.py` | Q1 | CL-20261230-03：门槛 B 独立答案键（A 级单合约/公告锚点推导，与归因卡隔离） |
 | `fund_blindtest_score.py` | Q1 | CL-20261230-03：门槛 B 归因卡落库与独立判分（守卫钉住(fund.py)） |
 | `fund_publish_calendar_verify.py` | Q1 | CL-20261230-03：门槛 A3 官方发布日历 >=20 条原文抽样核验（守卫钉住(fund.py)） |
-| `fund_calendar_deviation_audit.py` | Q1 | CL-20270101-01：iFinD/Wind 实际海关序列首次出现日 vs 官方日历偏差巡检（守卫钉住(fund.py)） |
+| `fund_calendar_deviation_audit.py` | Q1 | CL-20270101-01/04：3 主线（海关快讯/统计局 CPI/PPI）× 7 源 iFinD/Wind 实际首次出现日 vs 官方日历偏差巡检（守卫钉住(fund.py)） |
 | `fund_shadow_verify.py` | Q1 | CL-20261230-03：基本面影子库播种与 M1-M4 反向证伪验证（守卫钉住(fund.py)） |
 | `guard_db_smoke.py` | Q1 | G-3 真库冒烟编排器/驱动（被 guard_invariants.py --db-smoke 调用，亦支持宿主独立 CLI） |
 | `guard_db_smoke_cases.py` | Q1 | 被 guard_db_smoke.py 直接 import 的 Top60 fixture 与用例数据模块 |

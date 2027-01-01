@@ -3,7 +3,8 @@
 
 一手来源（A 级，单一事实源见 app.data.fund_publish_calendar.OFFICIAL_CALENDAR_LOCK）：
   1. 国家统计局官方发布日程表（29 条）：
-     2026 年 https://www.stats.gov.cn/sj/fbrc/
+     2026 年 https://www.stats.gov.cn/xxgk/sjfb/fbrcb/202512/t20251224_1962137.html
+     （2026年主要统计信息发布日程表，成文 2025-12-25，索引号 410A04-0401-202512-0001）
      2025 年 https://www.stats.gov.cn/sj/fbrc/ljxxfb/202412/t20241230_1957931.html
   2. 海关总署公告2025年第240号《2026年中国海关统计数据公布时间表》（34 条）：
      http://www.customs.gov.cn/customs/2026-03/11/article_2026031116150585435.html
@@ -48,7 +49,7 @@ from app.data.fund_publish_calendar import (
 from app.data.fundamentals_store import FundArchiveStore
 
 _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
-CAL_2026 = "https://www.stats.gov.cn/sj/fbrc/"
+CAL_2026 = "https://www.stats.gov.cn/xxgk/sjfb/fbrcb/202512/t20251224_1962137.html"
 CAL_2025 = "https://www.stats.gov.cn/sj/fbrc/ljxxfb/202412/t20241230_1957931.html"
 CUSTOMS_CAL_2026 = CUSTOMS_2026_ANNOUNCEMENT["url"]
 OFFICIAL_SAMPLE = OFFICIAL_CALENDAR_LOCK

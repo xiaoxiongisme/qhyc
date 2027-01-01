@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""CL-20270101-01：实际海关序列首次出现日 vs 官方发布日历偏差巡检。
+"""CL-20270101-01 / CL-20270101-04：实际序列首次出现日 vs 官方发布日历偏差巡检。
 
-数据源取数由 WorkBuddy 会话侧 MCP 工具（iFinD / Wind）完成，本脚本消费其
+覆盖 3 条主线（CUSTOMS_GOV:CUSTOMS_FLASH、STATS_GOV:NBS_CPI、STATS_GOV:NBS_PPI）
+共 7 个 Wind/iFinD 源；数据源取数由 WorkBuddy 会话侧 MCP 工具完成，本脚本消费
 标准化观测 JSON 并落库到 fund_shadow.fund_calendar_observation，再与
-fund_shadow.fund_publish_calendar 对拍分类。
+fund_shadow.fund_publish_calendar 按主线对拍分类。
 
 观测 JSON 格式（list）：
     [
@@ -30,6 +31,7 @@ from sqlalchemy import text
 from app.core.db import session_scope
 from app.data.fund_calendar_deviation import (
     OBSERVED_SOURCES,
+    TRACKS,
     classify_deviation,
     upsert_observation,
 )
@@ -69,7 +71,9 @@ def _read_state(session) -> tuple[list[dict], list[dict]]:
                value_text, series_update_date, baseline
           FROM fund_shadow.fund_calendar_observation
     """)).mappings().all()]
-    cal = FundArchiveStore.publish_calendar(session, source_code="CUSTOMS_GOV")
+    # CL-20270101-04：多主线全量日历（含 STATS_GOV NBS_CPI/NBS_PPI 与 CUSTOMS_GOV），
+    # 按 (source_code, series_code, report_period) 在 classify_deviation 内部分线对拍。
+    cal = FundArchiveStore.publish_calendar(session)
     return obs, cal
 
 
@@ -80,6 +84,7 @@ def check_only() -> dict:
     res["mode"] = "read_only_check"
     res["checked_at"] = datetime.now(SH_TZ).isoformat(timespec="seconds")
     res["n_calendar_rows"] = len(cal)
+    res["registered_tracks"] = [f"{s}:{ser}" for s, ser in TRACKS]
     return res
 
 
@@ -88,10 +93,16 @@ def write_observations(path: str, init_baseline: bool = False,
     rows = _load_observations(path)
     obs_at = observed_at or datetime.now(SH_TZ)
     with session_scope() as s:
-        existing = s.execute(text(
-            "SELECT count(*) FROM fund_shadow.fund_calendar_observation")).scalar()
-        if init_baseline and existing:
-            raise ValueError("观测台账非空，禁止 --init-baseline：会掩盖真实新期")
+        if init_baseline:
+            codes = {r["vendor_code"] for r in rows}
+            existing_codes = {r[0] for r in s.execute(text(
+                "SELECT DISTINCT vendor_code FROM fund_shadow.fund_calendar_observation"
+            )).all()}
+            overlap = codes & existing_codes
+            if overlap:
+                raise ValueError(
+                    "--init-baseline 仅允许初始化尚未接入的新源；已有源禁止重标基线："
+                    + ",".join(sorted(overlap)))
         actions = []
         for rec in rows:
             a = upsert_observation(
@@ -107,14 +118,15 @@ def write_observations(path: str, init_baseline: bool = False,
     res["written"] = len(actions)
     res["actions"] = actions
     res["n_calendar_rows"] = len(cal)
+    res["registered_tracks"] = [f"{s}:{ser}" for s, ser in TRACKS]
     return res
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="CL-20270101-01 实际海关序列偏差巡检")
+    ap = argparse.ArgumentParser(description="CL-20270101-04 多主线实际序列偏差巡检")
     ap.add_argument("--observations", help="MCP 取数生成的观测 JSON 路径")
     ap.add_argument("--init-baseline", action="store_true",
-                    help="首次接入基线（仅空表允许；历史期不参与偏差判定）")
+                    help="首次接入基线（仅允许未接入的新源；历史期不参与偏差判定）")
     ap.add_argument("--write", action="store_true", help="写入观测并输出偏差判定")
     ap.add_argument("--check", action="store_true", help="只读输出偏差判定")
     args = ap.parse_args()

@@ -69,8 +69,26 @@ RULES: dict[str, dict[str, Any]] = {
 # 每条 dict 严格保持 5 键，与 fund_shadow.fund_publish_calendar.content_sha256
 # 的既有算法 json.dumps(row, ensure_ascii=False, sort_keys=True) 逐位一致。
 # ---------------------------------------------------------------------------
-NBS_CAL_2026 = "https://www.stats.gov.cn/sj/fbrc/"
+# CL-20270101-04：统计局发布日程改为静态公告原文 URL 留证。
+# 原动态首页 https://www.stats.gov.cn/sj/fbrc/ 在 2027-01-01 已切换为 2027 年日程表，
+# 若继续作为 2026 年行的 evidence_url 会造成「原文留证静默漂移」。
+NBS_CAL_LATEST = "https://www.stats.gov.cn/sj/fbrc/"
+NBS_CAL_2026 = "https://www.stats.gov.cn/xxgk/sjfb/fbrcb/202512/t20251224_1962137.html"
 NBS_CAL_2025 = "https://www.stats.gov.cn/sj/fbrc/ljxxfb/202412/t20241230_1957931.html"
+NBS_CAL_2026_ANNOUNCEMENT: dict[str, str] = {
+    "issuer": "国家统计局",
+    "title": "2026年国家统计局主要统计信息发布日程表",
+    "index_no": "410A04-0401-202512-0001",
+    "signed_at": "2025-12-25",
+    "validity": "有效（2026年度）",
+    "url": NBS_CAL_2026,
+    "fetched_at": "2027-01-01 13:30+08",
+    "period_basis": (
+        "第5行居民消费价格指数月度报告与第6行工业生产者价格指数月度报告"
+        "12个月逐月同日09:30发布（1/9、2/11、3/9、4/10、5/11、6/10、"
+        "7/9、8/9、9/9、10/14、11/9、12/9）；表内N月行发布上月数据"
+    ),
+}
 CUSTOMS_CAL_2026 = (
     "http://www.customs.gov.cn/customs/2026-03/11/article_2026031116150585435.html"
 )
@@ -153,9 +171,13 @@ def _nbs_rows() -> list[dict[str, str]]:
         ("2026-03", "2026-04-16 10:00"), ("2026-04", "2026-05-18 10:00"),
         ("2026-05", "2026-06-16 10:00"),
     ]
+    # CL-20270101-04：2026 年官方日程表第 5/6 行证实 CPI 与 PPI 逐月同日 09:30，
+    # 此前仅 NBS_PPI 挂 2026 年 12 期、NBS_CPI 挂 2025 年 12 期，致 CPI 2026 无 A 级锚。
     return (
         [dict(source_code="STATS_GOV", series_code="NBS_PPI", report_period=rp,
               published_at=pub, evidence_url=NBS_CAL_2026) for rp, pub in dates_2026]
+        + [dict(source_code="STATS_GOV", series_code="NBS_CPI", report_period=rp,
+                published_at=pub, evidence_url=NBS_CAL_2026) for rp, pub in dates_2026]
         + [dict(source_code="STATS_GOV", series_code="NBS_CPI", report_period=rp,
                 published_at=pub, evidence_url=NBS_CAL_2025) for rp, pub in dates_2025_cpi]
         + [dict(source_code="STATS_GOV", series_code="NBS_MACRO", report_period=rp,

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CL-20261230-03 / CL-20270101-01：基本面记录模块守卫（6 条，全部 block）。
+"""CL-20261230-03 / CL-20270101-01/04：基本面记录模块守卫（6 条，全部 block）。
 
 对应《Phase 1 双门槛验收契约》门槛 A：
   · FUND-PIT-NO-LOOKAHEAD  PIT 双锁 + effective_at 一致性 + 回填隔离
@@ -7,7 +7,7 @@
   · FUND-COVERAGE-DENOM    覆盖矩阵分母非空（120 格）且缺年显式 NO_COVERAGE
   · FUND-SOURCE-GRADE      每条档案四时点/source_grade/快照哈希齐全且非空表
   · FUND-PUBLISH-CALENDAR  官方发布日历 >=20 条原文核验且零前视/零错配
-  · FUND-CALENDAR-DEVIATION-CHECKED  iFinD/Wind 实际首次出现日 vs 官方日历零提前泄露
+  · FUND-CALENDAR-DEVIATION-CHECKED  3 主线×7 源实际首次出现日 vs 官方日历零提前泄露
 """
 from __future__ import annotations
 
@@ -192,41 +192,63 @@ def _c_fund_publish_calendar_verified(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_fund_calendar_deviation_checked(c: Ctx) -> tuple[bool, str, str, str]:
-    """CL-20270101-01：实际海关序列观测台账已接线且无未处置提前泄露（EARLY_LEAK）。"""
+    """CL-20270101-01/04：3 主线 × 7 源实际观测已接线、分线非空且无 EARLY_LEAK。"""
     import importlib.util as _ilu
 
     spec = _ilu.spec_from_file_location(
         "_fund_cal_dev", str(_ROOT / "app/data/fund_calendar_deviation.py"))
     mod = _ilu.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    codes = {s["vendor_code"] for s in mod.OBSERVED_SOURCES}
+    sources = mod.OBSERVED_SOURCES
+    tracks = mod.TRACKS
+    codes = {s["vendor_code"] for s in sources}
     audit_src = (_ROOT / "scripts/ops/fund_calendar_deviation_audit.py").read_text(
         encoding="utf-8", errors="replace")
     wired = ("classify_deviation" in audit_src and "upsert_observation" in audit_src
-             and "OBSERVED_SOURCES" in audit_src)
-    n_match, n_base, n_sources, n_leak = c.rows("""
-        SELECT count(*),
-               count(*) FILTER (WHERE o.baseline),
-               count(DISTINCT o.vendor_code),
-               count(*) FILTER (
-                   WHERE NOT o.baseline
-                     AND (o.first_observed_at AT TIME ZONE 'Asia/Shanghai')::date
-                         < (c.published_at AT TIME ZONE 'Asia/Shanghai')::date)
-          FROM fund_shadow.fund_calendar_observation o
-          JOIN fund_shadow.fund_publish_calendar c
-            ON c.source_code = 'CUSTOMS_GOV'
-           AND c.series_code = 'CUSTOMS_FLASH'
-           AND c.report_period = date_trunc('month', o.report_period)::date
-         WHERE o.vendor_code IN ('M0000604', 'M006701958', 'S005915532')
-    """)[0]
-    n_match, n_base, n_sources, n_leak = (int(x) for x in (
-        n_match, n_base, n_sources, n_leak))
-    decidable = n_match - n_base
-    ok = (len(codes) >= 3 and wired and n_sources >= 3
-          and n_match >= 3 and n_leak == 0)
-    exp = ("3 个 iFinD/Wind 海关源观测接线、对拍行>=3（禁空集假等价）、"
-           "EARLY_LEAK=0；基线期显式标注不参与判定")
+             and "OBSERVED_SOURCES" in audit_src and "TRACKS" in audit_src)
+
+    track_obs = []
+    for src, ser in tracks:
+        t_codes = sorted(s["vendor_code"] for s in sources
+                         if (s["calendar_source"], s["calendar_series"]) == (src, ser))
+        in_list = ", ".join("'" + x + "'" for x in t_codes)
+        row = c.rows(f"""
+            SELECT count(*),
+                   count(*) FILTER (WHERE o.baseline),
+                   count(DISTINCT o.vendor_code),
+                   count(*) FILTER (
+                       WHERE NOT o.baseline
+                         AND (o.first_observed_at AT TIME ZONE 'Asia/Shanghai')::date
+                             < (c.published_at AT TIME ZONE 'Asia/Shanghai')::date)
+              FROM fund_shadow.fund_calendar_observation o
+              JOIN fund_shadow.fund_publish_calendar c
+                ON c.source_code = '{src}'
+               AND c.series_code = '{ser}'
+               AND c.report_period = date_trunc('month', o.report_period)::date
+             WHERE o.vendor_code IN ({in_list})
+        """)[0]
+        n_match, n_base, n_sources, n_leak = (int(x) for x in row)
+        track_obs.append({
+            "track": f"{src}:{ser}", "matched": n_match, "baseline": n_base,
+            "decidable": n_match - n_base, "sources": n_sources, "leak": n_leak,
+        })
+    n_match = sum(t["matched"] for t in track_obs)
+    n_base = sum(t["baseline"] for t in track_obs)
+    n_leak = sum(t["leak"] for t in track_obs)
+    n_sources = len({s["vendor_code"] for s in mod.OBSERVED_SOURCES})
+    need_tracks = {"CUSTOMS_GOV:CUSTOMS_FLASH", "STATS_GOV:NBS_CPI", "STATS_GOV:NBS_PPI"}
+    got_tracks = {t["track"] for t in track_obs}
+    all_tracks_ok = all(t["matched"] >= 3 and t["sources"] >= 1 and t["leak"] == 0
+                        for t in track_obs)
+    ok = (len(codes) >= 7 and wired and need_tracks <= got_tracks
+          and all_tracks_ok and n_match >= 3 and n_leak == 0)
+    exp = ("3 主线(CUSTOMS_FLASH/NBS_CPI/NBS_PPI)×7 源观测接线、每主线对拍行>=3、"
+           "每主线至少 1 源、EARLY_LEAK=0（主线隔离，禁跨主线掩盖）；基线期显式标注")
+    detail = " | ".join(
+        f"{t['track']}(n={t['matched']},base={t['baseline']},"
+        f"decidable={t['decidable']},src={t['sources']},leak={t['leak']})"
+        for t in track_obs)
     obs = (f"sources={n_sources} matched={n_match} baseline={n_base} "
-           f"decidable={decidable} early_leak={n_leak} wired={wired} "
-           f"baseline_only={decidable == 0}")
-    return ok, exp, obs, "CL-20270101-01 实际首次出现日 vs 官方日历偏差守卫"
+           f"decidable={n_match - n_base} early_leak={n_leak} wired={wired} "
+           f"tracks={detail}")
+    return ok, exp, obs, "CL-20270101-01/04 多主线实际首次出现日 vs 官方日历偏差守卫"

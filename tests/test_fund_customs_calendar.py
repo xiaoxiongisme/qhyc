@@ -71,9 +71,9 @@ def _as_db_row(t):
 
 
 def test_customs_announcement_33_monthly_plus_1_yearbook():
-    assert len(NBS_OFFICIAL_SAMPLE) == 29
+    assert len(NBS_OFFICIAL_SAMPLE) == 41  # CL-20270101-04：补 NBS_CPI 2026 年 12 期
     assert len(CUSTOMS_OFFICIAL_SAMPLE) == 34
-    assert len(OFFICIAL_CALENDAR_LOCK) == 63
+    assert len(OFFICIAL_CALENDAR_LOCK) == 75
     assert len({r["published_at"][:10] for r in CUSTOMS_OFFICIAL_SAMPLE
                 if r["series_code"] != "CUSTOMS_YEARBOOK"}) == 33
     assert all("2026-02-" not in r["published_at"] for r in CUSTOMS_OFFICIAL_SAMPLE)
@@ -99,9 +99,9 @@ def test_customs_weekdays_cross_check_against_announcement():
     assert v["passed"] is True
     assert v["weekday_violations"] == []
     assert v["pit_violations"] == []
-    assert v["by_source"] == {"STATS_GOV": 29, "CUSTOMS_GOV": 34}
+    assert v["by_source"] == {"STATS_GOV": 41, "CUSTOMS_GOV": 34}
     assert v["default_rule_mismatch"] == len(OFFICIAL_CALENDAR_LOCK)
-    assert v["default_rule_mismatch_by_source"] == {"STATS_GOV": 29, "CUSTOMS_GOV": 34}
+    assert v["default_rule_mismatch_by_source"] == {"STATS_GOV": 41, "CUSTOMS_GOV": 34}
 
 
 def test_customs_default_rules_are_drafts_forbidden_to_store():
