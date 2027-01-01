@@ -266,3 +266,52 @@ def _c_fund_calendar_deviation_checked(c: Ctx) -> tuple[bool, str, str, str]:
            f"decidable={n_match - n_base} early_leak={n_leak} wired={wired} "
            f"tracks={detail}")
     return ok, exp, obs, "CL-20270101-01/04 多主线实际首次出现日 vs 官方日历偏差守卫"
+
+
+def _c_fund_nbs_schedule_drift_checked(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20270101-08：近 10 天内统计局两页均已巡检，结构化日历哈希与锁定清单逐位一致。"""
+    import importlib.util as _ilu
+
+    spec = _ilu.spec_from_file_location(
+        "_nbs_schedule_drift", str(_ROOT / "app/data/nbs_schedule_drift.py"))
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    targets = mod.NBS_DRIFT_TARGETS
+    audit_src = (_ROOT / "scripts/ops/nbs_schedule_drift_check.py").read_text(
+        encoding="utf-8", errors="replace")
+    wired = ("evaluate_page" in audit_src
+             and "INSERT INTO fund_shadow.fund_nbs_schedule_audit" in audit_src
+             and "UPDATE fund_shadow.fund_publish_calendar" not in audit_src
+             and "DELETE FROM fund_shadow.fund_publish_calendar" not in audit_src)
+
+    details = []
+    all_ok = bool(wired and len(targets) >= 2)
+    for url, meta in sorted(targets.items()):
+        u_lit = "'" + url.replace("'", "''") + "'"
+        row = c.rows(f"""
+            SELECT status, page_sha256, page_calendar_sha256,
+                   lock_calendar_sha256, n_page, n_lock,
+                   (checked_at > now() - interval '10 days') AS fresh
+              FROM fund_shadow.fund_nbs_schedule_audit
+             WHERE url = {u_lit}
+             ORDER BY checked_at DESC, check_id DESC LIMIT 1
+        """)
+        if not row:
+            details.append(f"{meta['year']}:MISSING")
+            all_ok = False
+            continue
+        status, page_sha, cal_sha, lock_sha, n_page, n_lock, fresh = row[0]
+        ok_row = (status in ("DRIFT_NONE", "PAGE_CHANGED_CALENDAR_STABLE")
+                  and bool(fresh) and bool(cal_sha) and cal_sha == lock_sha
+                  and int(n_page) == 24 and int(n_lock) == 24)
+        all_ok = all_ok and ok_row
+        details.append(
+            f"{meta['year']}:{status}(fresh={bool(fresh)},"
+            f"hash_eq={cal_sha == lock_sha},n={n_page}/{n_lock},"
+            f"page_sha={str(page_sha)[:12]})")
+    exp = ("统计局 2026+2027 静态公告近 10 天内巡检各 >=1 条，"
+           "status∈{DRIFT_NONE,PAGE_CHANGED_CALENDAR_STABLE}，"
+           "结构化日历 SHA256 与 OFFICIAL_CALENDAR_LOCK 逐位一致，"
+           "24 期齐全；巡检脚本禁自动改写锁定清单")
+    obs = f"wired={wired} " + " | ".join(details)
+    return all_ok, exp, obs, "CL-20270101-08 统计局日程表页面变更 vs 锁定清单哈希守卫"
