@@ -27,7 +27,7 @@ def test_guard_meta_exact_coverage_and_kinds():
     validate_guard_meta(INVARIANTS)
     counts = {k: sum(1 for m in GUARD_META.values() if m.guard_kind == k) for k in
               ("INVARIANT", "WIRING", "MILESTONE", "OBSERVABILITY")}
-    assert sum(counts.values()) == len(INVARIANTS) == 294  # CL-20261230-03 FUND-* 5 条 + CL-20261231-01/02/03 离场 3 条 + CL-20270101-01 偏差守卫 1 条
+    assert sum(counts.values()) == len(INVARIANTS) == 295  # CL-20261230-03 FUND-* 5 条 + CL-20261231-01/02/03 离场 3 条 + CL-20270101-01/08 日历守卫 2 条
     assert counts["WIRING"] >= 80
     # MILESTONE 缺 cl_id 或 expires_after 必须在实例化时拒绝
     with pytest.raises(ValueError):

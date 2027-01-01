@@ -159,11 +159,25 @@ def parse_nbs_schedule_html(html_text: str, year: int, url: str = "") -> dict:
         if entries:
             blocks.append(entries)
 
-    # 2027 页面存在重复渲染的同一张表；若多块互相矛盾必须 fail-loud。
-    canon_blocks = {canonical_calendar_sha256(b) for b in blocks}
-    if len(canon_blocks) > 1:
-        errs.append(f"页面重复表格互相矛盾: {len(canon_blocks)} 种不同日历")
-    entries = blocks[0] if blocks else []
+    # 2027 页面存在重复渲染的同一张表；按 series 分组比较，
+    # 若同一 series 出现多份互相矛盾的日历必须 fail-loud（CPI 与 PPI 本就不同，不混判）。
+    by_series: dict[str, set[str]] = {}
+    for b in blocks:
+        ser = b[0]["series_code"]
+        by_series.setdefault(ser, set()).add(canonical_calendar_sha256(b))
+    for ser, shas in sorted(by_series.items()):
+        if len(shas) > 1:
+            errs.append(f"页面重复表格互相矛盾: {ser} 有 {len(shas)} 种不同日历")
+    for ser in ("NBS_CPI", "NBS_PPI"):
+        if len(by_series.get(ser, ())) != 1:
+            errs.append(f"{ser} 缺少唯一解析块: {len(by_series.get(ser, ()))}")
+    # 同一 series 的多份一致渲染块只取一份（2027 页面重复渲染同一张表）
+    chosen: list[dict[str, str]] = []
+    for ser in ("NBS_CPI", "NBS_PPI"):
+        matches = [b for b in blocks if b[0]["series_code"] == ser]
+        if matches:
+            chosen.extend(matches[0])
+    entries = chosen
     if len(entries) != 24:
         errs.append(f"解析期数={len(entries)}，期望 24（CPI/PPI 各 12 期）")
     return {

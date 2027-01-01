@@ -101,6 +101,14 @@ def test_weekday_mismatch_fail_loud():
     assert any("公告星期" in e for e in result["parse_errors"])
 
 
+def test_duplicate_identical_render_is_deduped():
+    # 2027 静态公告页面重复渲染同一张表，必须去重而非误报矛盾
+    html = _html_table(2027, NBS_2027_DAYS) * 2
+    result = evaluate_page(html, NBS_CAL_2027)
+    assert result["status"] == "DRIFT_NONE"
+    assert result["n_page"] == 24
+
+
 def test_duplicate_conflicting_tables_fail_loud():
     html = _html_table(2027, NBS_2027_DAYS) + _html_table(2027, [10] + NBS_2027_DAYS[1:])
     result = evaluate_page(html, NBS_CAL_2027)
@@ -112,11 +120,18 @@ class _CtxRows:
     def __init__(self, rows_by_url):
         self._m = rows_by_url
 
-    def rows(self, sql, params=None):
+    def execute(self, sql, params=None):
         for url, rows in self._m.items():
-            if f"'{url}'" in sql:
-                return rows
-        return []
+            if f"'{url}'" in str(sql):
+                return self._Result(rows)
+        return self._Result([])
+
+    class _Result:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def fetchall(self):
+            return self._rows
 
 
 def _clean_row(url: str, status: str = "DRIFT_NONE", fresh: bool = True):
