@@ -44,7 +44,7 @@ from app.core.db import session_scope
 from app.data.fund_publish_calendar import (
     CUSTOMS_2026_ANNOUNCEMENT,
     CUSTOMS_2026_WEEKDAYS,
-    NBS_2027_ANNOUNCEMENT,
+    NBS_CAL_2027_ANNOUNCEMENT,
     NBS_2027_WEEKDAYS,
     OFFICIAL_CALENDAR_LOCK,
     OFFICIAL_RULE_BY_SERIES,
@@ -56,7 +56,7 @@ from app.data.fundamentals_store import FundArchiveStore
 _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 CAL_2026 = "https://www.stats.gov.cn/xxgk/sjfb/fbrcb/202512/t20251224_1962137.html"
 CAL_2025 = "https://www.stats.gov.cn/sj/fbrc/ljxxfb/202412/t20241230_1957931.html"
-CAL_2027 = NBS_2027_ANNOUNCEMENT["url"]
+CAL_2027 = NBS_CAL_2027_ANNOUNCEMENT["url"]
 CUSTOMS_CAL_2026 = CUSTOMS_2026_ANNOUNCEMENT["url"]
 OFFICIAL_SAMPLE = OFFICIAL_CALENDAR_LOCK
 # 公告原文中文星期交叉字典：海关 2026（34 日）+ 统计局 2027（12 日）
