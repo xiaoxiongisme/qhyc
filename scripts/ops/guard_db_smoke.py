@@ -368,6 +368,20 @@ def _run_driver(cname: str, out_path: str, expected_hypertables: int) -> int:
     exec_sql_tolerant(conn, BASE_SQL, collect_errors=True)
     conn.commit()
 
+    # CL-20270101-03：宿主阶段已拷贝生产法定节假日表；BASE_SQL 按工作日派生
+    # futures_rule 时该表尚为空，跨年若恰逢法定节假日（2027-01-01 元旦）会派生为交易日。
+    # 必须在 driver 内（BASE_SQL 之后、守卫执行之前）以权威节假日表为准清除冲突行。
+    for _sql in (
+        "DELETE FROM public.futures_rule WHERE trade_date IN "
+        "(SELECT holiday_date FROM l3_ref.calendar_holiday)",
+        "DELETE FROM l3_ref.trade_date_calendar WHERE trade_date IN "
+        "(SELECT holiday_date FROM l3_ref.calendar_holiday)",
+        "DELETE FROM l3_ref.trade_date_calendar WHERE source = 'x'",
+        "DELETE FROM l3_ref.calendar_holiday WHERE holiday_date = CURRENT_DATE AND source = 'x'",
+    ):
+        conn.exec_driver_sql(_sql)
+    conn.commit()
+
     fixture_tables_nonempty = {}
     for t, _mn in CORE_MIN_ROWS.items():
         fixture_tables_nonempty[t] = int(conn.execute(text(f"SELECT count(*) FROM {t}")).scalar() or 0)
