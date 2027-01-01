@@ -406,6 +406,7 @@ from scripts.ops.guards.fund import (  # noqa: F401
     _c_fund_coverage_denom,
     _c_fund_source_grade,
     _c_fund_publish_calendar_verified,
+    _c_fund_calendar_deviation_checked,
 )
 
 
@@ -1206,6 +1207,8 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_fund_source_grade),
     ("FUND-PUBLISH-CALENDAR", "基本面官方发布日历 >=20 条原文核验且零前视/零错配",
      "block", _c_fund_publish_calendar_verified),
+    ("FUND-CALENDAR-DEVIATION-CHECKED", "iFinD/Wind 实际海关序列首次出现日 vs 官方日历零提前泄露",
+     "block", _c_fund_calendar_deviation_checked),
     # CL-20261231-01：离场取价按交易会话回看，禁跨午休空桶计数与陈旧价平仓
     ("OPS-EXIT-PRICE-SESSION-AWARE", "离场合约参考价按交易会话回看（不跨休市、5/5 门不放松）",
      "block", _c_5m_exit_price_session_aware),

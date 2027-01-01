@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""CL-20261230-03：基本面记录模块 Phase 1 守卫（5 条，全部 block）。
+"""CL-20261230-03 / CL-20270101-01：基本面记录模块守卫（6 条，全部 block）。
 
 对应《Phase 1 双门槛验收契约》门槛 A：
   · FUND-PIT-NO-LOOKAHEAD  PIT 双锁 + effective_at 一致性 + 回填隔离
@@ -7,6 +7,7 @@
   · FUND-COVERAGE-DENOM    覆盖矩阵分母非空（120 格）且缺年显式 NO_COVERAGE
   · FUND-SOURCE-GRADE      每条档案四时点/source_grade/快照哈希齐全且非空表
   · FUND-PUBLISH-CALENDAR  官方发布日历 >=20 条原文核验且零前视/零错配
+  · FUND-CALENDAR-DEVIATION-CHECKED  iFinD/Wind 实际首次出现日 vs 官方日历零提前泄露
 """
 from __future__ import annotations
 
@@ -188,3 +189,44 @@ def _c_fund_publish_calendar_verified(c: Ctx) -> tuple[bool, str, str, str]:
     obs = (f"n={n} bad={bad} series={series} periods={periods} sources={sources} "
            f"lock_missing={missing} lock_extra={extra} src_ok={src_ok}")
     return ok, exp, obs, "CL-20261230-03/CL-20261231-07 门槛 A3 官方发布日历逐条零错配"
+
+
+def _c_fund_calendar_deviation_checked(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20270101-01：实际海关序列观测台账已接线且无未处置提前泄露（EARLY_LEAK）。"""
+    import importlib.util as _ilu
+
+    spec = _ilu.spec_from_file_location(
+        "_fund_cal_dev", str(_ROOT / "app/data/fund_calendar_deviation.py"))
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    codes = {s["vendor_code"] for s in mod.OBSERVED_SOURCES}
+    audit_src = (_ROOT / "scripts/ops/fund_calendar_deviation_audit.py").read_text(
+        encoding="utf-8", errors="replace")
+    wired = ("classify_deviation" in audit_src and "upsert_observation" in audit_src
+             and "OBSERVED_SOURCES" in audit_src)
+    n_match, n_base, n_sources, n_leak = c.rows("""
+        SELECT count(*),
+               count(*) FILTER (WHERE o.baseline),
+               count(DISTINCT o.vendor_code),
+               count(*) FILTER (
+                   WHERE NOT o.baseline
+                     AND (o.first_observed_at AT TIME ZONE 'Asia/Shanghai')::date
+                         < (c.published_at AT TIME ZONE 'Asia/Shanghai')::date)
+          FROM fund_shadow.fund_calendar_observation o
+          JOIN fund_shadow.fund_publish_calendar c
+            ON c.source_code = 'CUSTOMS_GOV'
+           AND c.series_code = 'CUSTOMS_FLASH'
+           AND c.report_period = date_trunc('month', o.report_period)::date
+         WHERE o.vendor_code IN ('M0000604', 'M006701958', 'S005915532')
+    """)[0]
+    n_match, n_base, n_sources, n_leak = (int(x) for x in (
+        n_match, n_base, n_sources, n_leak))
+    decidable = n_match - n_base
+    ok = (len(codes) >= 3 and wired and n_sources >= 3
+          and n_match >= 3 and n_leak == 0)
+    exp = ("3 个 iFinD/Wind 海关源观测接线、对拍行>=3（禁空集假等价）、"
+           "EARLY_LEAK=0；基线期显式标注不参与判定")
+    obs = (f"sources={n_sources} matched={n_match} baseline={n_base} "
+           f"decidable={decidable} early_leak={n_leak} wired={wired} "
+           f"baseline_only={decidable == 0}")
+    return ok, exp, obs, "CL-20270101-01 实际首次出现日 vs 官方日历偏差守卫"
