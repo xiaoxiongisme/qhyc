@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from scripts.ops.guards.data import FIRST_BAR_CUMULATIVE_SQL
+from scripts.ops.guards.data import (
+    FIRST_BAR_CUMULATIVE_SQL,
+    FIRST_CUM_BOUNDARY_AUDIT_SQL,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,3 +56,44 @@ def test_collector_first_bar_rule_alignment():
     assert "def first_cumulative_audit(" in src
     assert "def assert_first_cumulative_start_boundary(" in src
     assert "_mask_first_cumulative(" in src
+
+
+def test_boundary_audit_sql_stratified_by_mode_not_flooded_by_realtime():
+    """CL-20270101-06：按模式分层取数，消除高频 realtime 挤出 full_window 的采样假阳。"""
+    sql = FIRST_CUM_BOUNDARY_AUDIT_SQL
+    assert "PARTITION BY extra->>'full_window' ORDER BY run_at DESC" in sql
+    assert "WHERE rn <= 10" in sql
+    assert "jsonb_typeof(extra->'first_cum_boundary') = 'object'" in sql
+    assert "date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai')" in sql
+    assert "ORDER BY run_at DESC LIMIT 10" not in sql
+    # 判据不放宽：仍要求双路径 + 截断日覆盖成立 + 零泄露
+    guard_src = (ROOT / "scripts/ops/guards/data.py").read_text(encoding="utf-8")
+    assert 'if not {"full_window", "realtime"}.issubset(b_modes):' in guard_src
+    assert "if b.get(\"missing_start_days\") or b.get(\"leaked_days\")" in guard_src
+    assert "if b.get(\"truncated_start_days\") and b.get(\"covered_days\")" in guard_src
+
+
+def test_stratified_sampling_reproduces_old_false_positive_and_detects_missing_mode():
+    """复现组：旧 LIMIT 10 必漏 full_window；实验组：分层含双路径；缺任一模式仍 FAIL。"""
+    fw = {"fw": "true", "boundary": {"truncated_start_days": 17, "covered_days": ["X"],
+                                     "missing_start_days": [], "leaked_days": []}}
+    rt = {"fw": "false", "boundary": {"truncated_start_days": 53, "covered_days": ["X"],
+                                      "missing_start_days": [], "leaked_days": []}}
+    rows = [fw] + [rt] * 15  # 高频 realtime 15 条 + 1 条 full_window
+
+    def modes_of(sample):
+        return {"full_window" if r["fw"] == "true" else "realtime" for r in sample}
+
+    old_sample = rows[:10]
+    assert not {"full_window", "realtime"}.issubset(modes_of(old_sample)), "旧口径未复现假阳"
+    per_mode: dict[str, int] = {}
+    stratified = []
+    for r in rows:
+        n = per_mode.get(r["fw"], 0) + 1
+        per_mode[r["fw"]] = n
+        if n <= 10:
+            stratified.append(r)
+    assert {"full_window", "realtime"}.issubset(modes_of(stratified)), "实验组未覆盖双路径"
+    # 反向证伪：任一模式完全缺失时，分层采样也必须 FAIL（非空集假等价）
+    for only in ([fw], [rt]):
+        assert not {"full_window", "realtime"}.issubset(modes_of(only))

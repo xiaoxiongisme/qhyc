@@ -2013,6 +2013,28 @@ FIRST_BAR_CUMULATIVE_SQL = """
 """
 
 
+# CL-20270101-06：起点日 09:01 边界审计按模式分层取数。
+# 旧版 ORDER BY run_at DESC LIMIT 10 会被每 5 分钟一次的 realtime 记录占满，
+# 把当日 full_window 重采实证挤出采样窗口制造假阳；分层后判据强度不变，
+# 任一模式缺失仍 FAIL（空集/缺路不得假等价）。
+FIRST_CUM_BOUNDARY_AUDIT_SQL = """
+        WITH ranked AS (
+          SELECT extra->>'full_window' AS fw,
+                 extra->'first_cum_boundary' AS boundary,
+                 run_at,
+                 row_number() OVER (
+                     PARTITION BY extra->>'full_window' ORDER BY run_at DESC) AS rn
+            FROM ops.l0_ingest_audit
+           WHERE jsonb_typeof(extra->'first_cum_boundary') = 'object'
+             AND run_at >= ((date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai')
+                             - interval '7 days') AT TIME ZONE 'Asia/Shanghai')
+        )
+        SELECT fw, boundary FROM ranked
+         WHERE rn <= 10
+         ORDER BY run_at DESC
+"""
+
+
 def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261228-11：新浪 1min 休市后首根跨休市累计量已剔除且源头防线接线。
 
@@ -2067,14 +2089,7 @@ def _c_data_l0_first_bar_cumulative(c: Ctx) -> tuple[bool, str, str, str]:
         and 'mode="full_window" if full_window else "realtime"' in src
     )
     import json as _json
-    boundary_rows = c.rows("""
-        SELECT extra->>'full_window', extra->'first_cum_boundary'
-        FROM ops.l0_ingest_audit
-        WHERE jsonb_typeof(extra->'first_cum_boundary') = 'object'
-          AND run_at >= ((date_trunc('day', now() AT TIME ZONE 'Asia/Shanghai')
-                          - interval '7 days') AT TIME ZONE 'Asia/Shanghai')
-        ORDER BY run_at DESC LIMIT 10
-    """) or []
+    boundary_rows = c.rows(FIRST_CUM_BOUNDARY_AUDIT_SQL) or []
     b_objs = []
     b_modes: set[str] = set()
     for fw, raw in boundary_rows:
