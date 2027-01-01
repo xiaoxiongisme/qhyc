@@ -138,7 +138,10 @@ def _load_replay_module():
 
 
 def _write_spool(spool_dir: Path, title: str, content: str, source: str = "alert",
-                 first_seen: str = "2026-12-28T20:00:00+08:00") -> Path:
+                 first_seen: str | None = None) -> Path:
+    # CL-20270101-02：相对当前时间生成，避免硬编码历史时刻跨过 SPOOL_MAX_AGE_HOURS
+    if first_seen is None:
+        first_seen = (datetime.now(CST) - timedelta(hours=2)).isoformat(timespec="seconds")
     spool_dir.mkdir(parents=True, exist_ok=True)
     p = spool_dir / f"{pushplus._spool_id(title, content)}.json"
     p.write_text(json.dumps({"title": title, "content": content, "source": source,
@@ -183,14 +186,15 @@ def test_replay_paused_zero_sends(replay_env, monkeypatch):
 
 def test_replay_supersedes_same_title_alert_snapshots(replay_env):
     spool, state = replay_env
+    t0 = datetime.now(CST) - timedelta(hours=2)
     _write_spool(spool, "[qhyc] CRIT 告警汇总 3 项", "old-1", source="alert",
-                 first_seen="2026-12-28T20:50:00+08:00")
+                 first_seen=(t0 - timedelta(minutes=10)).isoformat(timespec="seconds"))
     _write_spool(spool, "[qhyc] CRIT 告警汇总 3 项", "old-2", source="alert",
-                 first_seen="2026-12-28T21:00:00+08:00")
+                 first_seen=(t0 - timedelta(minutes=5)).isoformat(timespec="seconds"))
     newest = _write_spool(spool, "[qhyc] CRIT 告警汇总 3 项", "new-3", source="alert",
-                          first_seen="2026-12-28T21:10:00+08:00")
+                          first_seen=(t0 - timedelta(minutes=1)).isoformat(timespec="seconds"))
     _write_spool(spool, "融合策略 10:00 信号1", "sig", source="s5",
-                 first_seen="2026-12-28T21:05:00+08:00")
+                 first_seen=(t0 - timedelta(minutes=3)).isoformat(timespec="seconds"))
     mod = _load_replay_module()
     stat = mod.replay()
     # CL-20261229-04：同标题旧快照归档 + 剩余过期告警折叠为一条历史补发汇总
@@ -209,7 +213,8 @@ def test_replay_fail_fast_stops_after_first_failure(replay_env, monkeypatch):
     spool, state = replay_env
     for i in range(3):
         _write_spool(spool, f"[qhyc] CRIT 告警汇总 {i} 项", f"b{i}", source="alert",
-                     first_seen=f"2026-12-28T2{i}:00:00+08:00")
+                     first_seen=(datetime.now(CST) - timedelta(hours=2, minutes=i * 10))
+                     .isoformat(timespec="seconds"))
     calls = []
     monkeypatch.setattr(pushplus, "send_notify",
                         lambda *a, **k: calls.append(1) or (False, "spool"))
