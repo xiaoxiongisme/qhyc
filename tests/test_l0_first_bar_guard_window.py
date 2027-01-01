@@ -79,16 +79,16 @@ def test_stratified_sampling_reproduces_old_false_positive_and_detects_missing_m
                                      "missing_start_days": [], "leaked_days": []}}
     rt = {"fw": "false", "boundary": {"truncated_start_days": 53, "covered_days": ["X"],
                                       "missing_start_days": [], "leaked_days": []}}
-    rows = [fw] + [rt] * 15  # 高频 realtime 15 条 + 1 条 full_window
+    rows = [rt] * 15 + [fw]  # rows 按 run_at 升序：15 条较新 realtime + 1 条较早 full_window
 
     def modes_of(sample):
         return {"full_window" if r["fw"] == "true" else "realtime" for r in sample}
 
-    old_sample = rows[:10]
+    old_sample = rows[-10:]  # ORDER BY run_at DESC LIMIT 10 → 取最新 10 条
     assert not {"full_window", "realtime"}.issubset(modes_of(old_sample)), "旧口径未复现假阳"
     per_mode: dict[str, int] = {}
     stratified = []
-    for r in rows:
+    for r in reversed(rows):  # 按 run_at DESC 每个模式各取最近 10 条
         n = per_mode.get(r["fw"], 0) + 1
         per_mode[r["fw"]] = n
         if n <= 10:
