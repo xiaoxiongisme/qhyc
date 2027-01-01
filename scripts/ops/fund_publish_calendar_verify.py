@@ -2,7 +2,9 @@
 """CL-20261230-03 / CL-20261231-07：官方发布日历原文核验、写入与定期巡检。
 
 一手来源（A 级，单一事实源见 app.data.fund_publish_calendar.OFFICIAL_CALENDAR_LOCK）：
-  1. 国家统计局官方发布日程表（29 条）：
+  1. 国家统计局官方发布日程表（65 条，含 CL-20270101-05 新增 2027 年 CPI/PPI 24 条）：
+     2027 年 https://www.stats.gov.cn/xw/tjxw/tzgg/202612/t20261227_1966161.html
+     （2026-12-28 09:30 发布；英文版 t20261229_1966201.html 双源逐位交叉核对）
      2026 年 https://www.stats.gov.cn/xxgk/sjfb/fbrcb/202512/t20251224_1962137.html
      （2026年主要统计信息发布日程表，成文 2025-12-25，索引号 410A04-0401-202512-0001）
      2025 年 https://www.stats.gov.cn/sj/fbrc/ljxxfb/202412/t20241230_1957931.html
@@ -10,6 +12,7 @@
      http://www.customs.gov.cn/customs/2026-03/11/article_2026031116150585435.html
      发布时间 2026-03-11 16:09，落款 2025-12-05，现行有效（2026年度）；
      33 个月度快讯/月刊/在线查询日期 + 1 个 2025 年度年鉴日期。
+  星期交叉字典：海关 2026（34 日）+ 统计局 2027（12 日）逐条对拍公告中文星期。
 
 核验逻辑（非自证）：
   1. 先用各来源默认规则（gov_monthly / customs_monthly / customs_annual）对拍官方日，
@@ -41,6 +44,8 @@ from app.core.db import session_scope
 from app.data.fund_publish_calendar import (
     CUSTOMS_2026_ANNOUNCEMENT,
     CUSTOMS_2026_WEEKDAYS,
+    NBS_2027_ANNOUNCEMENT,
+    NBS_2027_WEEKDAYS,
     OFFICIAL_CALENDAR_LOCK,
     OFFICIAL_RULE_BY_SERIES,
     check_sample,
@@ -51,8 +56,12 @@ from app.data.fundamentals_store import FundArchiveStore
 _WEEKDAY_CN = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 CAL_2026 = "https://www.stats.gov.cn/xxgk/sjfb/fbrcb/202512/t20251224_1962137.html"
 CAL_2025 = "https://www.stats.gov.cn/sj/fbrc/ljxxfb/202412/t20241230_1957931.html"
+CAL_2027 = NBS_2027_ANNOUNCEMENT["url"]
 CUSTOMS_CAL_2026 = CUSTOMS_2026_ANNOUNCEMENT["url"]
 OFFICIAL_SAMPLE = OFFICIAL_CALENDAR_LOCK
+# 公告原文中文星期交叉字典：海关 2026（34 日）+ 统计局 2027（12 日）
+OFFICIAL_WEEKDAYS: dict[str, str] = {**CUSTOMS_2026_WEEKDAYS, **NBS_2027_WEEKDAYS}
+NBS_2027_DAYS = set(NBS_2027_WEEKDAYS)
 
 
 def _sha(s: str) -> str:
@@ -77,6 +86,7 @@ def verify() -> dict:
     override_rows = []
     violations = []
     weekday_violations = []
+    nbs_2027_seen: set[str] = set()
     for row in OFFICIAL_CALENDAR_LOCK:
         rp = row["report_period"] + "-01"
         official = datetime.fromisoformat(row["published_at"])
@@ -90,15 +100,19 @@ def verify() -> dict:
                 "rule": rule, "default_published_at": d["published_at"],
                 "official_published_at": row["published_at"],
             })
-        if row["source_code"] == "CUSTOMS_GOV":
-            day = official.date().isoformat()
-            want_wd = CUSTOMS_2026_WEEKDAYS.get(day)
+        day = official.date().isoformat()
+        if (row["source_code"] == "CUSTOMS_GOV" and day in CUSTOMS_2026_WEEKDAYS) or (
+            row["source_code"] == "STATS_GOV" and day in NBS_2027_WEEKDAYS
+        ):
+            want_wd = OFFICIAL_WEEKDAYS.get(day)
             got_wd = _WEEKDAY_CN[official.weekday()]
             if want_wd != got_wd:
                 weekday_violations.append({
                     "day": day, "expected_from_announcement": want_wd,
-                    "computed": got_wd,
+                    "computed": got_wd, "source": row["source_code"],
                 })
+        if row["source_code"] == "STATS_GOV" and day in NBS_2027_DAYS:
+            nbs_2027_seen.add(day)
         o = derive(row["source_code"], rp, rule=rule,
                    override={"published_at": row["published_at"],
                              "evidence_url": row["evidence_url"]})
@@ -125,13 +139,15 @@ def verify() -> dict:
         "default_rule_verdict": "默认规则未匹配官方发布日，禁直接入库；须逐期官方日历覆盖",
         "default_rule_mismatch_examples": default_mismatch[:3],
         "weekday_violations": weekday_violations,
+        "nbs_2027_days_covered": len(nbs_2027_seen),
         "override_sample_check": {k: v for k, v in sample.items() if k != "bad"},
         "pit_violations": violations,
         "passed": (sample["ok"] and not violations and not weekday_violations
                    and len(OFFICIAL_CALENDAR_LOCK) >= 20
                    and len(by_series) >= 2
                    and by_source.get("STATS_GOV", 0) >= 20
-                   and by_source.get("CUSTOMS_GOV", 0) >= 20),
+                   and by_source.get("CUSTOMS_GOV", 0) >= 20
+                   and nbs_2027_seen == NBS_2027_DAYS),
     }
 
 

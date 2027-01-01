@@ -75,6 +75,27 @@ RULES: dict[str, dict[str, Any]] = {
 NBS_CAL_LATEST = "https://www.stats.gov.cn/sj/fbrc/"
 NBS_CAL_2026 = "https://www.stats.gov.cn/xxgk/sjfb/fbrcb/202512/t20251224_1962137.html"
 NBS_CAL_2025 = "https://www.stats.gov.cn/sj/fbrc/ljxxfb/202412/t20241230_1957931.html"
+# CL-20270101-05：2027 年静态公告原文，中文版与英文版双源逐位交叉核对。
+# 同样不使用动态首页 NBS_CAL_LATEST，避免原文留证静默漂移。
+NBS_CAL_2027 = "https://www.stats.gov.cn/xw/tjxw/tzgg/202612/t20261227_1966161.html"
+NBS_CAL_2027_EN = (
+    "https://www.stats.gov.cn/english/PressRelease/ReleaseCalendar/202612/t20261229_1966201.html"
+)
+NBS_CAL_2027_ANNOUNCEMENT: dict[str, str] = {
+    "issuer": "国家统计局",
+    "title": "2027年国家统计局主要统计信息发布日程表",
+    "published_at": "2026-12-28 09:30+08",
+    "validity": "有效（2027年度，初步计划，届时可能调整）",
+    "url": NBS_CAL_2027,
+    "cross_check_url": NBS_CAL_2027_EN,
+    "cross_check_published_at": "2026-12-29 09:30+08",
+    "fetched_at": "2027-01-01 14:10+08",
+    "period_basis": (
+        "第5行居民消费价格指数月度报告与第6行工业生产者价格指数月度报告"
+        "12个月逐月同日09:30发布（1/9、2/16、3/10、4/9、5/12、6/9、"
+        "7/9、8/9、9/9、10/14、11/10、12/9）；按注2，表内N月行发布上月数据"
+    ),
+}
 NBS_CAL_2026_ANNOUNCEMENT: dict[str, str] = {
     "issuer": "国家统计局",
     "title": "2026年国家统计局主要统计信息发布日程表",
@@ -124,7 +145,14 @@ OFFICIAL_RULE_BY_SERIES: dict[str, str] = {
     "CUSTOMS_YEARBOOK": "customs_annual",
 }
 
-# 海关公告原文列示的日期与中文星期（用于抄录正确性交叉校验，非 PIT 锚）
+# 公告原文列示的日期与中文星期（用于抄录正确性交叉校验，非 PIT 锚）
+# CL-20270101-05：统计局 2027 年日程同样逐条抄录中文星期，与公告原文对拍防错位。
+NBS_2027_WEEKDAYS: dict[str, str] = {
+    "2027-01-09": "星期六", "2027-02-16": "星期二", "2027-03-10": "星期三",
+    "2027-04-09": "星期五", "2027-05-12": "星期三", "2027-06-09": "星期三",
+    "2027-07-09": "星期五", "2027-08-09": "星期一", "2027-09-09": "星期四",
+    "2027-10-14": "星期四", "2027-11-10": "星期三", "2027-12-09": "星期四",
+}
 CUSTOMS_2026_WEEKDAYS: dict[str, str] = {
     "2026-01-14": "星期三", "2026-01-18": "星期日", "2026-01-20": "星期二",
     "2026-03-10": "星期二", "2026-03-18": "星期三", "2026-03-20": "星期五",
@@ -171,6 +199,16 @@ def _nbs_rows() -> list[dict[str, str]]:
         ("2026-03", "2026-04-16 10:00"), ("2026-04", "2026-05-18 10:00"),
         ("2026-05", "2026-06-16 10:00"),
     ]
+    # CL-20270101-05：2027 年官方日程表第 5/6 行 CPI/PPI 逐月同日 09:30；
+    # 按注2，N 月行发布上月数据，故 2027-01-09 对应 report_period=2026-12。
+    dates_2027 = [
+        ("2026-12", "2027-01-09 09:30"), ("2027-01", "2027-02-16 09:30"),
+        ("2027-02", "2027-03-10 09:30"), ("2027-03", "2027-04-09 09:30"),
+        ("2027-04", "2027-05-12 09:30"), ("2027-05", "2027-06-09 09:30"),
+        ("2027-06", "2027-07-09 09:30"), ("2027-07", "2027-08-09 09:30"),
+        ("2027-08", "2027-09-09 09:30"), ("2027-09", "2027-10-14 09:30"),
+        ("2027-10", "2027-11-10 09:30"), ("2027-11", "2027-12-09 09:30"),
+    ]
     # CL-20270101-04：2026 年官方日程表第 5/6 行证实 CPI 与 PPI 逐月同日 09:30，
     # 此前仅 NBS_PPI 挂 2026 年 12 期、NBS_CPI 挂 2025 年 12 期，致 CPI 2026 无 A 级锚。
     return (
@@ -182,6 +220,10 @@ def _nbs_rows() -> list[dict[str, str]]:
                 published_at=pub, evidence_url=NBS_CAL_2025) for rp, pub in dates_2025_cpi]
         + [dict(source_code="STATS_GOV", series_code="NBS_MACRO", report_period=rp,
                 published_at=pub, evidence_url=NBS_CAL_2026) for rp, pub in dates_2026_macro]
+        + [dict(source_code="STATS_GOV", series_code="NBS_PPI", report_period=rp,
+                published_at=pub, evidence_url=NBS_CAL_2027) for rp, pub in dates_2027]
+        + [dict(source_code="STATS_GOV", series_code="NBS_CPI", report_period=rp,
+                published_at=pub, evidence_url=NBS_CAL_2027) for rp, pub in dates_2027]
     )
 
 

@@ -160,6 +160,8 @@ def _c_fund_publish_calendar_verified(c: Ctx) -> tuple[bool, str, str, str]:
     mod = _ilu.module_from_spec(spec)
     spec.loader.exec_module(mod)
     expect = set()
+    nbs_2027_cpi = nbs_2027_ppi = 0
+    nbs_2027_days = set()
     for row in mod.OFFICIAL_CALENDAR_LOCK:
         rp = row["report_period"] + "-01"
         pub = _dt.fromisoformat(row["published_at"])
@@ -169,6 +171,12 @@ def _c_fund_publish_calendar_verified(c: Ctx) -> tuple[bool, str, str, str]:
         expect.add((row["source_code"], row["series_code"], rp,
                     pub.isoformat(timespec="seconds"), eff.isoformat(timespec="seconds"),
                     row["evidence_url"], sha))
+        if row["source_code"] == "STATS_GOV" and row["published_at"].startswith("2027-"):
+            nbs_2027_days.add(row["published_at"][:10])
+            if row["series_code"] == "NBS_CPI":
+                nbs_2027_cpi += 1
+            elif row["series_code"] == "NBS_PPI":
+                nbs_2027_ppi += 1
     raw = c.rows("""
         SELECT source_code, series_code, report_period::text,
                published_at, effective_at, evidence_url, content_sha256
@@ -182,13 +190,19 @@ def _c_fund_publish_calendar_verified(c: Ctx) -> tuple[bool, str, str, str]:
     src_set = {r[0] for r in raw}
     need_src = {"STATS_GOV", "CUSTOMS_GOV"}
     src_ok = need_src <= src_set
+    # CL-20270101-05：2027 年逐期 CPI/PPI 12 日双序列锁定，防止跨年后无 A 级 override
+    nbs_2027_ok = (nbs_2027_cpi == 12 and nbs_2027_ppi == 12
+                   and nbs_2027_days == set(mod.NBS_2027_WEEKDAYS))
     ok = (n >= 20 and bad == 0 and series >= 2 and periods >= 12
-          and sources >= 2 and src_ok and missing == 0 and extra == 0)
+          and sources >= 2 and src_ok and missing == 0 and extra == 0 and nbs_2027_ok)
     exp = ("n>=20, series>=2, periods>=12, bad=0（verified/URL/哈希/无前视/T+1）, "
-           "STATS_GOV+CUSTOMS_GOV 双来源, 与一手公告锁定清单逐条全字段一致")
+           "STATS_GOV+CUSTOMS_GOV 双来源, 2027 CPI/PPI 各 12 期且与公告 12 日期一致, "
+           "与一手公告锁定清单逐条全字段一致")
     obs = (f"n={n} bad={bad} series={series} periods={periods} sources={sources} "
-           f"lock_missing={missing} lock_extra={extra} src_ok={src_ok}")
-    return ok, exp, obs, "CL-20261230-03/CL-20261231-07 门槛 A3 官方发布日历逐条零错配"
+           f"lock_missing={missing} lock_extra={extra} src_ok={src_ok} "
+           f"nbs_2027_cpi={nbs_2027_cpi} nbs_2027_ppi={nbs_2027_ppi} "
+           f"nbs_2027_days={len(nbs_2027_days)} nbs_2027_ok={nbs_2027_ok}")
+    return ok, exp, obs, "CL-20261230-03/CL-20261231-07/CL-20270101-05 门槛 A3 官方发布日历逐条零错配"
 
 
 def _c_fund_calendar_deviation_checked(c: Ctx) -> tuple[bool, str, str, str]:

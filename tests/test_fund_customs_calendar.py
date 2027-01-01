@@ -16,6 +16,11 @@ from app.data.fund_publish_calendar import (
     CUSTOMS_2026_WEEKDAYS,
     CUSTOMS_OFFICIAL_SAMPLE,
     CUSTOMS_2026_PERIOD_NOTES,
+    NBS_2027_ANNOUNCEMENT,
+    NBS_2027_WEEKDAYS,
+    NBS_CAL_2026,
+    NBS_CAL_2027,
+    NBS_CAL_LATEST,
     NBS_OFFICIAL_SAMPLE,
     OFFICIAL_CALENDAR_LOCK,
     OFFICIAL_RULE_BY_SERIES,
@@ -71,9 +76,9 @@ def _as_db_row(t):
 
 
 def test_customs_announcement_33_monthly_plus_1_yearbook():
-    assert len(NBS_OFFICIAL_SAMPLE) == 41  # CL-20270101-04：补 NBS_CPI 2026 年 12 期
+    assert len(NBS_OFFICIAL_SAMPLE) == 65  # CL-20270101-05：补 2027 CPI/PPI 24 期
     assert len(CUSTOMS_OFFICIAL_SAMPLE) == 34
-    assert len(OFFICIAL_CALENDAR_LOCK) == 75
+    assert len(OFFICIAL_CALENDAR_LOCK) == 99
     assert len({r["published_at"][:10] for r in CUSTOMS_OFFICIAL_SAMPLE
                 if r["series_code"] != "CUSTOMS_YEARBOOK"}) == 33
     assert all("2026-02-" not in r["published_at"] for r in CUSTOMS_OFFICIAL_SAMPLE)
@@ -99,9 +104,35 @@ def test_customs_weekdays_cross_check_against_announcement():
     assert v["passed"] is True
     assert v["weekday_violations"] == []
     assert v["pit_violations"] == []
-    assert v["by_source"] == {"STATS_GOV": 41, "CUSTOMS_GOV": 34}
+    assert v["by_source"] == {"STATS_GOV": 65, "CUSTOMS_GOV": 34}
     assert v["default_rule_mismatch"] == len(OFFICIAL_CALENDAR_LOCK)
-    assert v["default_rule_mismatch_by_source"] == {"STATS_GOV": 41, "CUSTOMS_GOV": 34}
+    assert v["default_rule_mismatch_by_source"] == {"STATS_GOV": 65, "CUSTOMS_GOV": 34}
+    assert v["nbs_2027_days_covered"] == len(NBS_2027_WEEKDAYS) == 12
+
+
+def test_nbs_2027_calendar_locked_and_weekday_cross_checked():
+    """CL-20270101-05：2027 年 CPI/PPI 逐月同日 09:30，公告中文星期逐条对拍。"""
+    assert NBS_CAL_2027 != NBS_CAL_LATEST and NBS_CAL_2027 != NBS_CAL_2026
+    assert "t20261227_1966161.html" in NBS_CAL_2027
+    assert "t20261229_1966201.html" in NBS_CAL_2027_ANNOUNCEMENT["cross_check_url"]
+    rows_2027 = [r for r in NBS_OFFICIAL_SAMPLE if r["published_at"].startswith("2027-")]
+    assert len(rows_2027) == 24
+    cpi = {r["report_period"]: r["published_at"] for r in rows_2027
+           if r["series_code"] == "NBS_CPI"}
+    ppi = {r["report_period"]: r["published_at"] for r in rows_2027
+           if r["series_code"] == "NBS_PPI"}
+    assert len(cpi) == len(ppi) == 12 and cpi == ppi
+    # 公告注2：N 月行发布上月数据，1/9 对应 report_period=2026-12
+    assert cpi["2026-12"] == "2027-01-09 09:30"
+    assert cpi["2027-11"] == "2027-12-09 09:30"
+    assert {r["published_at"][:10] for r in rows_2027} == set(NBS_2027_WEEKDAYS)
+    assert all(r["evidence_url"] == NBS_CAL_2027 for r in rows_2027)
+    for day, want in NBS_2027_WEEKDAYS.items():
+        assert _WEEKDAY_CN[datetime.fromisoformat(day).weekday()] == want
+    # 默认规则对 2027 全部不匹配，禁直接入库
+    assert all(derive("STATS_GOV", r["report_period"] + "-01",
+                      rule=OFFICIAL_RULE_BY_SERIES[r["series_code"]])["published_at"][:19]
+               != r["published_at"] for r in rows_2027)
 
 
 def test_customs_default_rules_are_drafts_forbidden_to_store():
@@ -149,6 +180,22 @@ def test_guard_pinpoints_full_lock_and_detects_tamper_or_missing():
     ok_s, _, obs_s, _ = _c_fund_publish_calendar_verified(
         Ctx(session=_CalendarSession([r for r in clean if r[0] == "STATS_GOV"])))
     assert not ok_s and "src_ok=False" in obs_s
+
+    # CL-20270101-05：漏写 2027 年任一条 CPI / 篡改 2027 发布日期 → 守卫必须 FAIL
+    missing_2027 = [r for r in clean
+                    if not (r[0] == "STATS_GOV" and r[1] == "NBS_CPI"
+                            and r[3].startswith("2027-01-09"))]
+    ok_27m, _, obs_27m, _ = _c_fund_publish_calendar_verified(
+        Ctx(session=_CalendarSession(missing_2027)))
+    assert not ok_27m and "lock_missing=1 lock_extra=0" in obs_27m
+    tampered_2027 = [list(r) for r in clean]
+    for r in tampered_2027:
+        if r[0] == "STATS_GOV" and r[1] == "NBS_PPI" and r[3].startswith("2027-12-09"):
+            r[3] = "2027-12-10 09:30:00"
+            break
+    ok_27t, _, obs_27t, _ = _c_fund_publish_calendar_verified(
+        Ctx(session=_CalendarSession([tuple(r) for r in tampered_2027])))
+    assert not ok_27t and "lock_missing=1 lock_extra=1" in obs_27t
 
 
 def test_sha_payload_uses_exact_five_keys():
