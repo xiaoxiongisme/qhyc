@@ -17,13 +17,26 @@ TimescaleDB 2.17.1 实测不允许对启用压缩的 hypertable 加 CHECK 约束
 
 用法（容器内执行）
 ------------------
-    python scripts/ops/audit_chunk_baseline.py            # 只读校验
-    python scripts/ops/audit_chunk_baseline.py --apply     # 落基线留证
+    python scripts/ops/audit_chunk_baseline.py                        # 全量只读校验
+    python scripts/ops/audit_chunk_baseline.py --apply                 # 一次性全量落基线
+    python scripts/ops/audit_chunk_baseline.py --incremental --apply   # 增量审计新压缩块并登记
+
+CL-20270102-02 根因修复
+----------------------
+TimescaleDB 压缩策略每 12h 运行，03:30 低峰脚本也会压缩存量 chunk；
+旧版只有一次性全量 --apply，无调度，导致新压缩块永久处于「未审计」态，
+L1-SESSION-GRID / DATA-NO-VOLUME-SENTINEL / DATA-OHLC-SELF-CONSISTENT /
+DATA-CHUNK-BASELINE-PINNED 同时 fail-loud。
+新增 --incremental：只针对尚未在 ops.dq_chunk_baseline 登记的已压缩 chunk，
+**直接按 chunk 物理表名**执行脏行谓词（脏行立即 fail-loud、不写库），
+校验通过才登记该 chunk，避免每次重复全表扫 3.8 亿行。由 crontab
+cron_audit_chunk_baseline 每 30 分钟调用，压缩后 ≤30 分钟完成基线补审。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -35,6 +48,8 @@ sys.path.insert(0, str(_REPO_ROOT))
 from app.core.db import session_scope  # noqa: E402
 
 CL_REF = "CL-20261226-13"
+INCREMENTAL_CL_REF = "CL-20270102-02"
+_CHUNK_NAME_RE = re.compile(r"^_[a-z0-9_]+$")
 
 VOLUME_TABLES = (
     "l0_raw.minute_bar",
@@ -66,10 +81,78 @@ CHECKS = {
 }
 
 
+def _register_baseline(s, hs: str, ht: str, check_type: str,
+                       cs: str, cn: str, cl_ref: str) -> None:
+    s.execute(text("""
+        INSERT INTO ops.dq_chunk_baseline
+            (hypertable_schema, hypertable_name, check_type,
+             chunk_schema, chunk_name, cl_ref)
+        VALUES (:hs, :ht, :ct, :cs, :cn, :ref)
+        ON CONFLICT (hypertable_schema, hypertable_name,
+                     check_type, chunk_schema, chunk_name)
+        DO UPDATE SET verified_at = now(),
+                      cl_ref = EXCLUDED.cl_ref
+    """), {"hs": hs, "ht": ht, "ct": check_type,
+           "cs": cs, "cn": cn, "ref": cl_ref})
+
+
+def _assert_clean(s, target: str, pred: str, params: dict,
+                  check_type: str) -> None:
+    bad = s.execute(text(f"SELECT 1 FROM {target} WHERE {pred} LIMIT 1"), params).scalar()
+    if bad is not None:
+        raise RuntimeError(
+            f"FAIL-LOUD: {target} 存在 {check_type} 脏行，拒绝登记基线")
+
+
+def _incremental(s, selected: dict, syms: list[str], do_apply: bool) -> list[dict]:
+    """只审计未登记的已压缩 chunk，逐块物理表校验，脏行 fail-loud。"""
+    report: list[dict] = []
+    for check_type, (tables, pred) in selected.items():
+        for t in tables:
+            hs, ht = t.split(".", 1)
+            params = ({"syms": syms, "labs": L1_GRID_BAD_LABELS[ht]}
+                      if check_type == "l1_session_grid" else {})
+            t0 = time.monotonic()
+            chunks = s.execute(text("""
+                SELECT ch.chunk_schema, ch.chunk_name
+                FROM timescaledb_information.chunks ch
+                LEFT JOIN ops.dq_chunk_baseline b
+                  ON b.hypertable_schema = ch.hypertable_schema
+                 AND b.hypertable_name = ch.hypertable_name
+                 AND b.chunk_schema = ch.chunk_schema
+                 AND b.chunk_name = ch.chunk_name
+                 AND b.check_type = :ct
+                WHERE ch.hypertable_schema = :hs
+                  AND ch.hypertable_name = :ht
+                  AND ch.is_compressed
+                  AND b.chunk_name IS NULL
+                ORDER BY ch.chunk_name
+            """), {"hs": hs, "ht": ht, "ct": check_type}).fetchall()
+            audited: list[str] = []
+            for cs, cn in chunks:
+                if not _CHUNK_NAME_RE.match(cn) or not _CHUNK_NAME_RE.match(cs):
+                    raise RuntimeError(f"FAIL-LOUD: 非法 chunk 标识符 {cs}.{cn}")
+                target = f"{cs}.{cn}"
+                _assert_clean(s, target, pred, params, check_type)
+                audited.append(cn)
+                if do_apply:
+                    _register_baseline(s, hs, ht, check_type, cs, cn,
+                                       INCREMENTAL_CL_REF)
+            report.append({
+                "check": check_type, "table": t,
+                "audited_new_chunks": len(audited),
+                "chunks": audited, "clean": True,
+                "ms": round((time.monotonic() - t0) * 1000, 1),
+            })
+    return report
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--apply", action="store_true",
                     help="写入 ops.dq_chunk_baseline；默认只读校验不写库")
+    ap.add_argument("--incremental", action="store_true",
+                    help="只审计未登记的已压缩 chunk（逐块物理表校验，不重扫历史）")
     ap.add_argument("--only", choices=tuple(CHECKS),
                     help="只审计指定校验类型（增量补齐，避免重跑已审类型）")
     ap.add_argument("--statement-timeout", type=int, default=1800000)
@@ -87,44 +170,33 @@ def main() -> None:
                 "ORDER BY 1")).fetchall()
             syms = sorted({v + suf for (v,) in vs for suf in ("888", "8888")})
         selected = {args.only: CHECKS[args.only]} if args.only else CHECKS
-        for check_type, (tables, pred) in selected.items():
-            for t in tables:
-                hs, ht = t.split(".", 1)
-                params = {}
-                if check_type == "l1_session_grid":
-                    params = {"syms": syms, "labs": L1_GRID_BAD_LABELS[ht]}
-                t0 = time.monotonic()
-                bad = s.execute(
-                    text(f"SELECT 1 FROM {t} WHERE {pred} LIMIT 1"), params).scalar()
-                if bad is not None:
-                    raise RuntimeError(
-                        f"FAIL-LOUD: {t} 存在 {check_type} 脏行，拒绝登记基线")
-                chunks = s.execute(text("""
-                    SELECT chunk_schema, chunk_name
-                    FROM timescaledb_information.chunks
-                    WHERE hypertable_schema = :hs
-                      AND hypertable_name = :ht
-                      AND is_compressed
-                """), {"hs": hs, "ht": ht}).fetchall()
-                if args.apply:
-                    for cs, cn in chunks:
-                        s.execute(text("""
-                            INSERT INTO ops.dq_chunk_baseline
-                                (hypertable_schema, hypertable_name, check_type,
-                                 chunk_schema, chunk_name, cl_ref)
-                            VALUES (:hs, :ht, :ct, :cs, :cn, :ref)
-                            ON CONFLICT (hypertable_schema, hypertable_name,
-                                         check_type, chunk_schema, chunk_name)
-                            DO UPDATE SET verified_at = now(),
-                                          cl_ref = EXCLUDED.cl_ref
-                        """), {"hs": hs, "ht": ht, "ct": check_type,
-                               "cs": cs, "cn": cn, "ref": CL_REF})
-                report.append({
-                    "check": check_type, "table": t,
-                    "compressed_chunks": len(chunks), "clean": True,
-                    "ms": round((time.monotonic() - t0) * 1000, 1),
-                })
-    print(json.dumps({"apply": args.apply, "cl_ref": CL_REF,
+        if args.incremental:
+            report = _incremental(s, selected, syms, args.apply)
+        else:
+            for check_type, (tables, pred) in selected.items():
+                for t in tables:
+                    hs, ht = t.split(".", 1)
+                    params = ({"syms": syms, "labs": L1_GRID_BAD_LABELS[ht]}
+                              if check_type == "l1_session_grid" else {})
+                    t0 = time.monotonic()
+                    _assert_clean(s, t, pred, params, check_type)
+                    chunks = s.execute(text("""
+                        SELECT chunk_schema, chunk_name
+                        FROM timescaledb_information.chunks
+                        WHERE hypertable_schema = :hs
+                          AND hypertable_name = :ht
+                          AND is_compressed
+                    """), {"hs": hs, "ht": ht}).fetchall()
+                    if args.apply:
+                        for cs, cn in chunks:
+                            _register_baseline(s, hs, ht, check_type, cs, cn, CL_REF)
+                    report.append({
+                        "check": check_type, "table": t,
+                        "compressed_chunks": len(chunks), "clean": True,
+                        "ms": round((time.monotonic() - t0) * 1000, 1),
+                    })
+    print(json.dumps({"apply": args.apply, "incremental": args.incremental,
+                      "cl_ref": INCREMENTAL_CL_REF if args.incremental else CL_REF,
                       "tables": report}, ensure_ascii=False, indent=2))
 
 

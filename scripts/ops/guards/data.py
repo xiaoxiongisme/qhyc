@@ -1930,11 +1930,13 @@ def _c_data_l0_upsert_schema_pinned(c: Ctx) -> tuple[bool, str, str, str]:
 def _c_data_chunk_baseline_pinned(c: Ctx) -> tuple[bool, str, str, str]:
     """CL-20261226-13：chunk 生命周期分层审计接线与防全表扫回退。
 
-    钉住三件事：① 所有相关已压缩 chunk 均有一次性全量审计留证；
+    钉住四件事：① 所有相关已压缩 chunk 均有一次性全量审计留证；
     ② 两个存量守卫真实走 _chunk_lifecycle_check 且旧全表扫写法不回流；
-    ③ 采集侧入口对负量/INT64 溢出有防线（根因层防复发）。
+    ③ 采集侧入口对负量/INT64 溢出有防线（根因层防复发）；
+    ④ CL-20270102-02：压缩→增量基线审计 cron 接线且近期成功，
+       避免新压缩块永久「未审计」致 4 条守卫反复 fail-loud。
     """
-    label = "守卫 chunk 生命周期分层与压缩块基线钉住（CL-20261226-13）"
+    label = "守卫 chunk 生命周期分层与压缩块基线钉住（CL-20261226-13/CL-20270102-02）"
     from .common import guard_source
     bad: list[str] = []
     has_tbl = c.scalar(
@@ -1975,8 +1977,41 @@ def _c_data_chunk_baseline_pinned(c: Ctx) -> tuple[bool, str, str, str]:
         encoding="utf-8")
     if "n_bad_vol" not in mc or "9_223_372_036_854_775_807" not in mc:
         bad.append("采集侧负量/INT64 溢出入口防线缺失")
+    # CL-20270102-02：增量审计工具与 cron 接线（当下可判定，不靠历史窗口凑数）
+    root = Path(__file__).resolve().parents[2]
+    audit_src = (root / "scripts/ops/audit_chunk_baseline.py").read_text(encoding="utf-8")
+    if '"--incremental"' not in audit_src or "_incremental(" not in audit_src:
+        bad.append("audit_chunk_baseline.py 缺 --incremental 增量审计路径")
+    if "FAIL-LOUD" not in audit_src or "def _assert_clean" not in audit_src:
+        bad.append("增量审计缺脏行 fail-loud 前置校验（可能未经校验直接登记基线）")
+    cron_row = c.rows(
+        "SELECT enabled::text, executor FROM ops.scheduled_task "
+        "WHERE task_id='cron_audit_chunk_baseline'")
+    if not cron_row or str(cron_row[0][0]).lower() not in ("true", "t"):
+        bad.append("cron_audit_chunk_baseline 字典未登记或已禁用")
+    elif str(cron_row[0][1]) != "crontab":
+        bad.append("cron_audit_chunk_baseline executor 非 crontab")
+    last_run = c.rows("""
+        SELECT started_at, exit_code, status
+        FROM ops.scheduled_task_run
+        WHERE task_id='cron_audit_chunk_baseline'
+          AND status='success' AND exit_code=0
+        ORDER BY started_at DESC LIMIT 1
+    """)
+    fresh = False
+    if not last_run:
+        bad.append("cron_audit_chunk_baseline 无成功执行流水（压缩后无人补审基线）")
+    else:
+        age_min = c.scalar("""
+            SELECT extract(epoch FROM now() - CAST(:ts AS timestamptz))/60.0
+        """, ts=last_run[0][0])
+        fresh = age_min is not None and float(age_min) <= 120.0
+        if not fresh:
+            age_txt = f"{float(age_min):.1f}min" if age_min is not None else "未知"
+            bad.append(f"cron_audit_chunk_baseline 最近成功距今 {age_txt} > 120min")
     return (not bad), label, (
         f"漏审=0 / 分层调用={n_call}(文本{n_call_text}) / 旧全表扫={n_old - 1}(文本{n_old_text - 1})"
+        f" / 增量cron={'fresh' if fresh else 'STALE'}"
     ), "; ".join(bad)
 
 
