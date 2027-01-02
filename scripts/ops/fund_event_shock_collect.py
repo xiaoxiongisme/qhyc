@@ -236,6 +236,9 @@ def main() -> int:
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--check", action="store_true")
     ap.add_argument("--ingest-json", type=str, default="")
+    ap.add_argument("--backfill-before", type=str, default="",
+                    help="仅首次接入存量事件时使用：此 ISO 时刻前公开的候选按 backfill 入账；"
+                         "运行期禁止使用，以免真实超时逃过 2h SLA 断言")
     args = ap.parse_args()
     if args.check:
         print("FUND_EVENT_SHOCK_RESULT " + json.dumps(check_state(), ensure_ascii=False))
@@ -262,10 +265,16 @@ def main() -> int:
              "candidates": [{k: v for k, v in c.items() if k != "body"} for c in cands]},
             ensure_ascii=False, indent=2))
         return 0
-    res = write_candidates(cands, mode="collect")
+    cutoff = args.backfill_before
+    if cutoff:
+        datetime.fromisoformat(cutoff)  # 非法时间直接 fail-loud
+        for c in cands:
+            if c.get("published_at") and c["published_at"] <= cutoff:
+                c["backfill"] = True
+    res = write_candidates(cands, mode=("collect" + (f":backfill_before={cutoff}" if cutoff else "")))
     state = check_state()
     print("FUND_EVENT_SHOCK_RESULT " + json.dumps(
-        {"mode": "collect", **res, **state}, ensure_ascii=False))
+        {"mode": "collect", "backfill_before": cutoff or None, **res, **state}, ensure_ascii=False))
     return 0 if res["n_watch"] > 0 else 1
 
 
