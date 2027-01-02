@@ -165,7 +165,7 @@ def write_candidates(cands: list[dict], mode: str = "collect") -> dict:
                     (:event_id, :source_code, :url, :headline, :published_at,
                      :detected_at, :detected_at, :severity, :rule_ids, :varieties,
                      :status, :ingested_at, :lag_seconds, :backfill_flag, :sha, :run_mode)
-                ON CONFLICT (source_code, content_sha256) DO NOTHING
+                ON CONFLICT (event_id) DO NOTHING
             """), {
                 "event_id": card["event_id"],
                 "source_code": c.get("source_code", ""),
