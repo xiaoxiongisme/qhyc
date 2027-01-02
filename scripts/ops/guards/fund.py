@@ -315,3 +315,52 @@ def _c_fund_nbs_schedule_drift_checked(c: Ctx) -> tuple[bool, str, str, str]:
            "24 期齐全；巡检脚本禁自动改写锁定清单")
     obs = f"wired={wired} " + " | ".join(details)
     return all_ok, exp, obs, "CL-20270101-08 统计局日程表页面变更 vs 锁定清单哈希守卫"
+
+
+def _c_fund_event_shock_ingest_sla(c: Ctx) -> tuple[bool, str, str, str]:
+    """CL-20270102-01：L0-F 突发事件监测台账非空、HIT_HIGH 全入档且非回填 2h SLA 零违例。"""
+    from app.data.fund_event_shock import SHOCK_SLA_SECONDS, WATCH_FRESH_HOURS
+
+    src = (_ROOT / "scripts/ops/fund_event_shock_collect.py").read_text(
+        encoding="utf-8", errors="replace")
+    wired = ("fund_shadow.fund_event_watch" in src
+             and "fund_shadow.fund_archive_event" in src
+             and "build_event_card" in src
+             and "parse_published_at" in src
+             and "UPDATE fund_shadow.fund_archive_event" not in src
+             and "DELETE FROM fund_shadow.fund_archive_event" not in src)
+
+    (n_watch, n_high, n_missing, n_badkind, n_sla, n_badcard) = c.rows("""
+        SELECT count(*),
+               count(*) FILTER (WHERE w.status = 'HIT_HIGH'),
+               count(*) FILTER (WHERE w.status = 'HIT_HIGH' AND e.event_id IS NULL),
+               count(*) FILTER (WHERE w.status = 'HIT_HIGH'
+                    AND e.event_id IS NOT NULL AND e.event_kind <> 'shock_event'),
+               count(*) FILTER (WHERE w.status = 'HIT_HIGH' AND NOT w.backfill_flag
+                    AND (w.lag_seconds IS NULL OR w.lag_seconds < 0
+                         OR w.lag_seconds > :sla)),
+               count(*) FILTER (WHERE w.status = 'HIT_HIGH' AND e.event_id IS NOT NULL
+                    AND (e.source_grade IS NULL OR e.content_sha256 = ''
+                         OR e.published_at IS NULL OR e.collected_at IS NULL
+                         OR e.ingested_at IS NULL))
+          FROM fund_shadow.fund_event_watch w
+          LEFT JOIN fund_shadow.fund_archive_event e ON e.event_id = w.event_id
+    """, sla=SHOCK_SLA_SECONDS)[0]
+    n_shock, n_recent_run = c.rows("""
+        SELECT (SELECT count(*) FROM fund_shadow.fund_archive_event
+                 WHERE event_kind = 'shock_event'),
+               (SELECT count(*) FROM ops.scheduled_task_run
+                 WHERE task_id = 'cron_fund_event_shock_collect'
+                   AND status = 'success'
+                   AND started_at > now() - make_interval(hours => :fresh))
+    """, fresh=WATCH_FRESH_HOURS)[0]
+    ok = (wired and int(n_watch) > 0 and int(n_shock) > 0 and int(n_high) > 0
+          and int(n_missing) == 0 and int(n_badkind) == 0 and int(n_sla) == 0
+          and int(n_badcard) == 0 and int(n_recent_run) > 0)
+    exp = ("L0-F 采集链路接线且监测台账/真实 shock_event/HIT_HIGH 均非空（防空集假等价）；"
+           "HIT_HIGH 100% 入档且四时点/分级/哈希齐全；非回填入档滞后 ∈ [0,7200s]；"
+           "近 2h cron_fund_event_shock_collect 成功运行 >=1")
+    obs = (f"wired={wired} watch={n_watch} shock={n_shock} high={n_high} "
+           f"missing={n_missing} badkind={n_badkind} sla_breach={n_sla} "
+           f"badcard={n_badcard} recent_run={n_recent_run}")
+    return ok, exp, obs, "CL-20270102-01 重大供给冲击 2 小时入档守卫"

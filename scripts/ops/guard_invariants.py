@@ -408,6 +408,7 @@ from scripts.ops.guards.fund import (  # noqa: F401
     _c_fund_publish_calendar_verified,
     _c_fund_calendar_deviation_checked,
     _c_fund_nbs_schedule_drift_checked,
+    _c_fund_event_shock_ingest_sla,
 )
 
 
@@ -1215,6 +1216,9 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
      "block", _c_fund_calendar_deviation_checked),
     ("FUND-NBS-SCHEDULE-DRIFT-CHECKED", "统计局日程表页面哈希与锁定清单逐期一致（官方改期自动检出）",
      "block", _c_fund_nbs_schedule_drift_checked),
+    # CL-20270102-01 · L0-F 突发事件 2 小时入档闭环
+    ("FUND-EVENT-SHOCK-INGEST-SLA", "重大供给冲击监测台账非空、HIT_HIGH 全入档且 2h SLA 零违例",
+     "block", _c_fund_event_shock_ingest_sla),
     # CL-20261231-01：离场取价按交易会话回看，禁跨午休空桶计数与陈旧价平仓
     ("OPS-EXIT-PRICE-SESSION-AWARE", "离场合约参考价按交易会话回看（不跨休市、5/5 门不放松）",
      "block", _c_5m_exit_price_session_aware),
