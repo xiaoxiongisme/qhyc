@@ -846,11 +846,16 @@ def _c_v5x_stop_kind(c: Ctx) -> tuple[bool, str, str, str]:
 
 
 def _c_v5x_signal_backfill_wired(c: Ctx) -> tuple[bool, str, str, str]:
-    """V5X 漏扫补扫工具真实存在且接线正确（CL-20261211-03）。
+    """V5X 漏扫补扫工具真实存在且接线正确（CL-20261211-03；CL-20270101-07 退役态对齐）。
 
     要挡的失效模式：补扫脚本写了却没人能跑（缺 main/缺 scan_range）、或补扫
     被错误地做成「推送」而不是「只落库 replay」——历史 bar 价格过时，补推会
     误导下单。做源码级 AST/文本断言 + 行为级 dry-run 导入对拍。
+
+    CL-20270101-07：用户拍板 V5X 整体退役、S2 接管唯一策略后，调度字典行
+    ``v5x_backfill.enabled=false`` 是正确的物理下线态（与 CL-20261212-07 对
+    ``v5x_hourly_brief`` 的范式一致），不再判失败；缺行仍 FAIL（fail-closed），
+    「V5X 全停 + S2 全开」由 STRATEGY-PRIMARY-PUSH-S2 字典层独立钉死。
     """
     label = "V5X 漏扫补扫工具接线（scan_range/只落库/不推送）"
     bad: list[str] = []
@@ -883,16 +888,20 @@ def _c_v5x_signal_backfill_wired(c: Ctx) -> tuple[bool, str, str, str]:
         bad.append(f"补扫脚本导入/接线异常：{type(exc).__name__}: {exc}")
     # CL-20261211-04：脚本存在 ≠ 常态化跑起来。必须同时钉住调度接线与判据时刻，
     # 否则「写了工具但没人跑」「判据停在旧入库时刻」两类静默失效仍会复发。
-    # ① 调度字典：v5x_backfill 已登记且 enabled；
+    # ① 调度字典：v5x_backfill 行必须存在（保可恢复性）；CL-20270101-07
+    #    V5X 整体退役后 enabled=f 是合法物理下线态（resync 据此移除作业），
+    #    仿 CL-20261212-07 对 v5x_hourly_brief 的处理不判失败。
+    #    「V5X 三作业全禁用」由 STRATEGY-PRIMARY-PUSH-S2 字典层独立钉死，
+    #    二者组合闭环；缺行仍 FAIL，防物理删行绕过守卫。
     try:
         rows = c.rows("SELECT enabled, executor FROM ops.scheduled_task "
                       "WHERE task_id = 'v5x_backfill'")
         if not rows:
-            bad.append("ops.scheduled_task 缺 v5x_backfill（补扫未纳入调度）")
-        elif not rows[0][0]:
-            bad.append("v5x_backfill.enabled=false（补扫被字典关停）")
-        else:
+            bad.append("ops.scheduled_task 缺 v5x_backfill（补扫未纳入调度/破坏可恢复性）")
+        elif rows[0][0]:
             obs.append(f"sched=on/{rows[0][1]}")
+        else:
+            obs.append("DB 行存在 disabled(V5X已下线)")
     except Exception as exc:                                  # noqa: BLE001
         bad.append(f"调度字典查询失败：{type(exc).__name__}: {exc}")
     # ② scheduler.py AST：真实注册 _v5x_backfill_job 作业（防「字典有行、代码没接线」）
@@ -1816,8 +1825,10 @@ def _c_strategy_primary_push_s2(c: Ctx) -> tuple[bool, str, str, str]:
       1. 开关层：v5x_live_enabled=off 且 fusion_v34_live_enabled=off；
          five_min_s2_push_enabled / sim_enabled = on；near_enabled = off
          （CL-20261214-02：模拟盘阶段接近预警停推，用户拍板只留开仓/离场回执）。
-      2. 字典层：v5x 自动推送任务（v5x_hourly_brief）enabled=f，
-         S2 四段任务（brief/eod/scan）enabled=t —— 防「关开关没关字典」。
+      2. 字典层（CL-20270101-07 扩展至 V5X 全部自动作业）：v5x_hourly_brief /
+         v5x_close_scan / v5x_backfill / v5x_snapshot 四行必须存在且 enabled=f
+         （缺行也 FAIL，防物理删行绕过守卫、保 V5X 可恢复性）；S2 四段任务
+         （brief/eod/scan）enabled=t —— 防「关开关没关字典」或「V5X 作业复活」。
       3. 接线层：scheduler 源码里 S2 四段 job 注册 + 主开关门控 +
          brief.py 账本驱动（execution_order / 到价≠成交文案），
          防「推送源名义切了、实则没接线」。
@@ -1851,14 +1862,20 @@ def _c_strategy_primary_push_s2(c: Ctx) -> tuple[bool, str, str, str]:
     try:
         rows = c.rows(
             "SELECT task_id, enabled FROM ops.scheduled_task WHERE task_id IN "
-            "('v5x_hourly_brief','five_min_s2_brief','five_min_s2_eod','five_min_s2_scan')")
+            "('v5x_hourly_brief','v5x_close_scan','v5x_backfill','v5x_snapshot',"
+            "'five_min_s2_brief','five_min_s2_eod','five_min_s2_scan')")
         tk = {str(r[0]): bool(r[1]) for r in rows}
-        if tk.get("v5x_hourly_brief", False):
-            bad.append("字典 v5x_hourly_brief 仍 enabled=True（resync 会重新注册 V5X 推送）")
+        # CL-20270101-07：V5X 整体退役后四条自动作业全部应禁用且行必须存在
+        for k in ("v5x_hourly_brief", "v5x_close_scan", "v5x_backfill", "v5x_snapshot"):
+            if k not in tk:
+                bad.append(f"字典缺 {k} 行（物理删行破坏可恢复性/绕过守卫）")
+            elif tk[k]:
+                bad.append(f"字典 {k} 仍 enabled=True（resync 会重新注册 V5X 作业）")
         for k in ("five_min_s2_brief", "five_min_s2_eod", "five_min_s2_scan"):
             if not tk.get(k, False):
                 bad.append(f"字典 {k} 未 enabled=True（S2 推送链被移除）")
-        obs.append(f"v5x_brief={'on' if tk.get('v5x_hourly_brief') else 'off'}"
+        retired = ("v5x_hourly_brief", "v5x_close_scan", "v5x_backfill", "v5x_snapshot")
+        obs.append(f"v5x={'on' if any(tk.get(k) for k in retired) else 'off'}"
                    f" s2={'on' if all(tk.get(k) for k in ('five_min_s2_brief','five_min_s2_eod','five_min_s2_scan')) else 'off'}")
     except Exception as exc:  # noqa: BLE001
         bad.append(f"字典层查询失败 {type(exc).__name__}: {exc}")

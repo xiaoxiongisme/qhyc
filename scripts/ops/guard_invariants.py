@@ -814,7 +814,10 @@ INVARIANTS: list[tuple[str, str, str, Callable[[Ctx], tuple]]] = [
     # CL-20261211-03：漏扫补扫 / 分口径盈亏 / 中性文案三件套。
     # 12-11 实证：应出 142 条仅落库 101（漏 65 条净 -7,325）；-8,797 混入
     # 3 条从未推送的 replay；13 笔 trail 中 11 笔实亏却被标「锁盈」。
-    ("V5X-SIGNAL-COMPLETENESS", "V5X 漏扫补扫接入调度 + 日线判据时刻对齐入库",
+    # CL-20270101-07：V5X 整体退役、S2 接管唯一策略后，v5x_backfill.enabled=f
+    # 是正确下线态（缺行仍 FAIL）；「V5X 四作业全禁用」由 STRATEGY-PRIMARY-PUSH-S2
+    # 字典层独立钉死，二者组合闭环（仿 CL-20261212-07 范式）。
+    ("V5X-SIGNAL-COMPLETENESS", "V5X 补扫接线 + 日线判据对齐（退役允许字典禁用）",
      "block", _c_v5x_signal_backfill_wired),
     ("V5X-PNL-SCOPE-LABEL", "V5X 累计盈亏分 live/replay 两口径展示",
      "block", _c_v5x_pnl_scope_label),
