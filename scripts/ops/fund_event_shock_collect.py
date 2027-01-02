@@ -147,6 +147,7 @@ def write_candidates(cands: list[dict], mode: str = "collect") -> dict:
                 title=c.get("title", ""), body=c.get("body", ""), url=c.get("url", ""),
                 source_code=c.get("source_code", ""), published_at=pub,
                 varieties=c.get("varieties") or cls["varieties"] or ["MA"],
+                event_date=c.get("event_date"),
                 fact_a=c.get("fact_a") or c.get("title", ""),
                 mechanism_c=c.get("mechanism_c", ""),
                 unexplained_residual=c.get("unexplained_residual", ""),
